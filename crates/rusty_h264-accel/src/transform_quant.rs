@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn dct_matches_reference() {
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let (mut src, mut pred) = ([0u8; 64], [0u8; 64]);
             for y in 0..8 {
                 for x in 0..8 {
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn idct_rec_matches_reference() {
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let mut pred = [0u8; 64];
             let mut dct = [0i16; 64];
             for i in 0..64 {
@@ -241,7 +241,7 @@ mod tests {
             m
         }
         let mut witnesses = 0;
-        for seed in 0..512i32 {
+        for seed in 0..crate::test_rounds(512) as i32 {
             let mut m = [0i32; 16];
             for (i, v) in m.iter_mut().enumerate() {
                 *v = ((i as i32 * 71 + seed * 137) % 2048) - 1024;
@@ -587,7 +587,7 @@ mod arm_tests {
     #[test]
     fn neon_trio_matches_scalar_full_range() {
         let mut st = 0x4242u64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut ff = [0i16; 8];
             let mut mf = [0i16; 8];
             for i in 0..8 {
@@ -605,6 +605,9 @@ mod arm_tests {
             let mut a = input;
             let mut b = input;
             quant_four_4x4_scalar(&mut a, &ff, &mf);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::quant_four_4x4_neon(&mut b, &ff, &mf) };
             assert_eq!(a, b, "quant round {round}");
 
@@ -617,6 +620,9 @@ mod arm_tests {
             let mut da = [0i16; 64];
             let mut db = [0i16; 64];
             dct_four_t4_scalar(&mut da, &src, 8, &pred, 8);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::dct_four_t4_neon(&mut db, &src, 8, &pred, 8) };
             assert_eq!(da, db, "dct round {round}");
 
@@ -627,6 +633,9 @@ mod arm_tests {
             let mut ra = [0u8; 64];
             let mut rb = [0u8; 64];
             idct_four_t4_rec_scalar(&mut ra, 8, &pred, 8, &coeffs);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::idct_four_t4_rec_neon(&mut rb, 8, &pred, 8, &coeffs) };
             assert_eq!(ra, rb, "idct round {round}");
         }
@@ -645,7 +654,7 @@ mod x86_tests {
     #[test]
     fn quant_sse2_matches_scalar_full_range() {
         let mut st = 0x1234u64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut ff = [0i16; 8];
             let mut mf = [0i16; 8];
             for i in 0..8 {
@@ -675,7 +684,7 @@ mod x86_tests {
     #[test]
     fn dct_sse2_matches_scalar() {
         let mut st = 0xbeefu64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut src = [0u8; 64];
             let mut pred = [0u8; 64];
             for i in 0..64 {
@@ -700,7 +709,7 @@ mod x86_tests {
     #[test]
     fn idct_sse2_matches_scalar_full_range() {
         let mut st = 0xfeedu64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut pred = [0u8; 64];
             let mut dct = [0i16; 64];
             for i in 0..64 {

@@ -591,6 +591,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "1.0 s native: exhaustive engine sweep, hours under Miri; native on every PR")]
     fn byte_engine_matches_spec_engine() {
         // Short streams (0..=40 symbols) put the flush inside the spec's
         // initial outstanding run; long ones exercise carries through runs of
@@ -620,6 +621,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         for &qp in &[0, 12, 26, 37, 51] {
             for &(idc, is_i) in &[(0u32, true), (0, false), (1, false), (2, false)] {

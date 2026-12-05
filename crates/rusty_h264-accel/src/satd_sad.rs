@@ -835,7 +835,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..6_000usize {
+        for round in 0..crate::test_rounds(6_000) {
             let (sa, sb) = (16 + (next() % 23) as usize, 16 + (next() % 19) as usize);
             let mut a = vec![0u8; 15 * sa + 16];
             let mut b = vec![0u8; 15 * sb + 16];
@@ -869,7 +869,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..20_000usize {
+        for round in 0..crate::test_rounds(20_000) {
             let (sa, sb) = (4 + (next() % 29) as usize, 4 + (next() % 31) as usize);
             let (oa, ob) = ((next() % 7) as usize, (next() % 5) as usize);
             let mut a = vec![0u8; oa + 3 * sa + 4];
@@ -935,7 +935,7 @@ mod dispatch_tests {
     fn satd_dispatch_matches_scalar_all_shapes() {
         let mut st = 0x777u64;
         let (sa, sb) = (24usize, 20usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut a = vec![0u8; sa * 20];
             let mut b = vec![0u8; sb * 20];
             for v in a.iter_mut() {
@@ -969,7 +969,7 @@ mod dispatch_tests {
     fn sum_sq_matches_scalar() {
         let mut st = 0x51u64;
         let stride = 37usize;
-        for round in 0..300usize {
+        for round in 0..crate::test_rounds(300) {
             let mut b = vec![0u8; stride * 16];
             for v in b.iter_mut() {
                 *v = match round % 3 {
@@ -1021,7 +1021,7 @@ mod dispatch_tests {
     fn sad_avg_matches_scalar() {
         let mut st = 0x5eedu64;
         let (ss, rs) = (24usize, 40usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut s = vec![0u8; ss * 17];
             let mut a = vec![0u8; rs * 17];
             let mut b = vec![0u8; rs * 17];

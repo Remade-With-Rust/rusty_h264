@@ -241,7 +241,7 @@ mod tests {
         // Magnitudes from typical residuals up to values that saturate the i16
         // narrowing and the final clamp, plus extremes that wrap the i32 sums.
         for &mag in &[0i32, 1, 8, 64, 512, 4096, 1 << 15, 1 << 20, i32::MAX] {
-            for _ in 0..200 {
+            for _ in 0..crate::test_rounds(200) {
                 let coeffs: [i32; 64] = core::array::from_fn(|_| {
                     let v = lcg(&mut s) as i32;
                     if mag == i32::MAX {

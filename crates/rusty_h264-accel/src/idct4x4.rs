@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn idct4x4_add_matches_scalar() {
         let mut seed = 7u32;
-        for trial in 0..4000 {
+        for trial in 0..crate::test_rounds(4000) {
             // Magnitude ladder: small residuals, dequant-sized, then i16-overflowing.
             let mag: i32 = [4, 64, 1024, 40_000, 300_000][trial % 5];
             let mut co = [0i32; 16];
@@ -463,7 +463,7 @@ mod fused_tests {
     }
     fn run<const AC: bool>() {
         let mut seed = 99u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) {
             let mag: i32 = [3, 40, 700, 30_000][trial % 4];
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
@@ -499,7 +499,7 @@ mod fused_tests {
     /// it on this host, so it is called directly here.
     fn run_composed<const AC: bool>() {
         let mut seed = 4242u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) {
             let mag: i32 = [3, 40, 700, 30_000][trial % 4];
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
@@ -618,7 +618,7 @@ mod dc_tests {
     #[test]
     fn luma_dc_from_scan_matches_scalar() {
         let mut seed = 3u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) as i32 {
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

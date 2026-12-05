@@ -1113,6 +1113,7 @@ mod tests {
     // the coding path routed through `fmath`, the `libm` build is what a chip
     // reproduces, and this pins it to the same vector on every host.
     #[test]
+    #[cfg_attr(miri, ignore = "47 ms native: ~1 h under Miri; native on every PR")]
     fn signal_probes_golden() {
         // This golden hashes lv f64 BITS, so it pins the LIBM arm (the
         // reference arithmetic); the poly arm is compared against it below.

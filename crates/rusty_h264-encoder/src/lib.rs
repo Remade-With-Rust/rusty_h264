@@ -2286,6 +2286,7 @@ mod tests {
     /// every reference's cache empty; the same configuration on
     /// `Preset::Balanced` fills it.
     #[test]
+    #[cfg_attr(miri, ignore = "70 ms native: multi-frame encode, ~1 h under Miri; native on every PR")]
     fn fast_preset_never_builds_the_half_pel_cache() {
         let (w, h) = (64, 48);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();
@@ -2368,6 +2369,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "55 ms native: two full encodes, ~1 h under Miri; native on every PR")]
     fn encode_all_matches_sequential_cqp() {
         // GOP-parallel batch encoding must be byte-identical to frame-by-frame
         // sequential encoding at constant QP (GOPs are independent).
@@ -2397,6 +2399,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.16 s native: two full encodes, hours under Miri; native on every PR")]
     fn encode_all_matches_sequential_quality_preset() {
         // Same invariant on the QUALITY preset, whose per-frame dispatch decisions
         // (b2_mgain SAD/mv-cost routing) once lived in a process-global and RACED
@@ -2495,6 +2498,7 @@ mod tests {
     /// scroll beside a static sidebar, and checks every reconstruction
     /// bit-exact against the decoder (encoder recon == decoder output).
     #[test]
+    #[cfg_attr(miri, ignore = "1.2 s native: multi-frame 1080p-class encode, ~1 day under Miri; native on every PR")]
     fn scroll_is_found_by_the_fast_search() {
         let (w, h) = (640usize, 352usize);
         let viewport = Some((w * 3 / 10, h / 10, w * 9 / 10, h * 8 / 10));
@@ -2560,6 +2564,7 @@ mod tests {
     /// the encoder actually EMITS for every profile, with and without B-frames
     /// where the profile allows them, and that the P-frames still decode.
     #[test]
+    #[cfg_attr(miri, ignore = "0.18 s native: multi-frame encode + decode, hours under Miri; native on every PR")]
     fn pps_weighted_prediction_follows_the_profile() {
         let (w, h) = (64usize, 48usize);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();

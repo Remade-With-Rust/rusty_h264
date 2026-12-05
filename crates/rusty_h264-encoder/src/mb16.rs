@@ -2582,6 +2582,7 @@ mod source_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.13 s native: exhaustive per-pixel sweep, hours under Miri; native on every PR")]
     fn clamp_plane_matches_per_pixel_oracle() {
         let mut s: u32 = 0xDEAD_BEEF;
         let mut rnd = || {

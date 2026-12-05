@@ -880,6 +880,7 @@ mod tests {
     /// full-res, 8 half-res), on random, saturated, flat and checkerboard
     /// content at odd strides and offsets.
     #[test]
+    #[cfg_attr(miri, ignore = "0.23 s native: randomised SIMD sweep, hours under Miri; the kernels run under Miri in rusty_h264-accel")]
     fn intra_cost_kernels_match_scalar() {
         let mut st = 0x6c07_8965u32;
         let mut next = move || {
@@ -990,6 +991,7 @@ mod tests {
     /// they are set before the first call) so the golden pins the ARITHMETIC,
     /// not a veto's early-out zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "21 ms native: ~20 min under Miri; native on every PR")]
     fn gop_qp_offsets_golden() {
         std::env::set_var("RFF_MBTREE_GRAIN", "0");
         std::env::set_var("RFF_MBTREE_RESMIN", "0");

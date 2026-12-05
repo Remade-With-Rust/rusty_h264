@@ -656,6 +656,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         // Sweep QP, init model, and many random scripts: every code path
         // (LPS/MPS transitions across all 64 states, bypass, terminate, renorm).

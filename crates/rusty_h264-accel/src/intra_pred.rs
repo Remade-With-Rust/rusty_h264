@@ -184,7 +184,7 @@ mod tests {
     fn i16x16_pred_matches_asm_all_modes() {
         let mut st = 0xabcdu64;
         let stride = 64usize;
-        for round in 0..500usize {
+        for round in 0..crate::test_rounds(500) {
             let mut recb = A([0u8; 64 * 64]);
             for v in recb.0.iter_mut() {
                 *v = lcg(&mut st) as u8;
@@ -206,7 +206,7 @@ mod tests {
     fn chroma8x8_pred_matches_asm_both_modes() {
         let mut st = 0x9999u64;
         let stride = 48usize;
-        for round in 0..500usize {
+        for round in 0..crate::test_rounds(500) {
             let mut recb = A([0u8; 48 * 48]);
             for v in recb.0.iter_mut() {
                 *v = lcg(&mut st) as u8;

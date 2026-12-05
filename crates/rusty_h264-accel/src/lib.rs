@@ -29,6 +29,27 @@
 //! openh264 asm is BSD-2 licensed; attribution lives in `vendor/LICENSE.openh264`.
 #![allow(non_snake_case)]
 
+/// Iteration budget for the randomised kernel-vs-scalar-twin tests: the full
+/// count natively, a sample under Miri (H-23).
+///
+/// Miri interprets every SIMD intrinsic, and on this crate that is roughly
+/// 40,000x native: the whole suite at full counts would take ~11 hours, so it
+/// would never run. A 1/250 sample (at least 8 rounds) keeps EVERY test and so
+/// every kernel and every dispatch arm under the interpreter, which is what
+/// Miri is for -- out-of-bounds pointer arithmetic, uninitialised reads,
+/// misaligned loads -- while the full randomised counts keep running natively
+/// on every PR. The first Miri run of this crate (2026-12-04) found real UB in
+/// `avg2d` this way.
+#[cfg(test)]
+pub(crate) const fn test_rounds(native: usize) -> usize {
+    if cfg!(miri) {
+        let r = native / 250;
+        if r < 8 { 8 } else { r }
+    } else {
+        native
+    }
+}
+
 // --- portable: every architecture --------------------------------------------------
 pub mod census;
 mod chroma_mc;
