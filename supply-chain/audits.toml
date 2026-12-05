@@ -1,7 +1,32 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.bytemuck]]
+who = "Claude (AI audit agent, Opus 5.5)"
+criteria = "safe-to-deploy"
+delta = "1.22.0 -> 1.25.0"
+notes = "Delta reviewed 2026-12-04. New unsafe impls: AnyBitPattern for [MaybeUninit<T>; N] (T: AnyBitPattern, sound by the existing MaybeUninit impl), ZeroableInOption for fn-pointer types incl. C-unwind/system-unwind and x86-32-only stdcall (Option<fn> is null-niche, so all-zero is None), Pod/Zeroable for core::simd::Simd and AVX-512 types (plain data). New optional dep rustversion only behind nightly_portable_simd. No new I/O, FFI, or build script. Machine review: awaiting owner countersign."
+
+[[trusted.libc]]
+criteria = "safe-to-deploy"
+user-id = 55123 # rust-lang-owner
+start = "2024-08-15"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). rust-lang/libc; rust-lang-owner is trusted by isrg, mozilla and bytecode-alliance (imported). Reached only via rusty_alloc."
+
+[[trusted.libm]]
+criteria = "safe-to-deploy"
+user-id = 55123 # rust-lang-owner
+start = "2024-10-26"
+end = "2027-12-05"
+notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). rust-lang/libm (compiler-builtins family); rust-lang-owner is trusted by isrg, mozilla and bytecode-alliance (imported). Optional dependency (`libm` feature, no_std float maths)."
+
+[[trusted.once_cell]]
+criteria = "safe-to-deploy"
+user-id = 2699 # Alex Kladov (matklad)
+start = "2019-05-07"
+end = "2027-12-05"
+notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). matklad's once_cell; imported audits already cover every delta from 1.12.0 up to the locked version, so this trust stands in for the one missing full audit of the 1.12.0 base."
 
 [[trusted.portable-atomic]]
 criteria = "safe-to-deploy"
@@ -9,3 +34,101 @@ trusted-publisher = "github:taiki-e/portable-atomic"
 start = "2026-07-17"
 end = "2027-10-08"
 notes = "Owner decision 2026-10-08 (Tim Almond): trust portable-atomic's GitHub trusted-publishing workflow; target-gated dependency of rusty_alloc 2.x (targets without 64-bit atomics)."
+
+[[trusted.rusty_alloc]]
+criteria = "safe-to-deploy"
+user-id = 427321 # farmer_timmm (Ttimmahlax)
+start = "2026-08-06"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). First-party: same crates.io owner as rusty_h264 itself (Remade-With-Rust / Mata Network)."
+
+[[trusted.rusty_alloc-api]]
+criteria = "safe-to-deploy"
+user-id = 427321 # farmer_timmm (Ttimmahlax)
+start = "2026-08-06"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). First-party: same crates.io owner as rusty_h264 itself (Remade-With-Rust / Mata Network)."
+
+[[trusted.safe_arch]]
+criteria = "safe-to-deploy"
+user-id = 7211 # Lokathor (Lokathor)
+start = "2020-04-29"
+end = "2027-12-05"
+notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's safe_arch, the intrinsic layer under `wide`. Google has audited exactly 0.7.4 under its ub-risk-1 criterion (imported, but not mappable to safe-to-deploy)."
+
+[[trusted.wide]]
+criteria = "safe-to-deploy"
+user-id = 7211 # Lokathor (Lokathor)
+start = "2019-09-21"
+end = "2027-12-05"
+notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's wide, the portable SIMD layer of rusty_h264-common. Google has audited exactly 0.7.33 under its ub-risk-2 criterion (imported, but not mappable to safe-to-deploy)."
+
+[[trusted.windows-sys]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-11-15"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows-targets]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-09"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_aarch64_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-01"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_aarch64_msvc]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-11-05"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_i686_gnu]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-10-28"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_i686_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2024-04-02"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_i686_msvc]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-10-27"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_x86_64_gnu]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-10-28"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_x86_64_gnullvm]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2022-09-01"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."
+
+[[trusted.windows_x86_64_msvc]]
+criteria = "safe-to-deploy"
+user-id = 64539 # Kenny Kerr (kennykerr)
+start = "2021-10-27"
+end = "2027-12-05"
+notes = "Mirrors the entry the owner already accepted for the sibling rusty_mp3 store (remade_ffmpeg_rs, 2026-10-04/08). Microsoft's windows-rs maintainer; trusted by isrg, zcash, mozilla and bytecode-alliance (imported). Generated FFI bindings, reached only via rusty_alloc on Windows targets."

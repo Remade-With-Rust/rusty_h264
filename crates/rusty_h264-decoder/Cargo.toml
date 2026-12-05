@@ -53,22 +53,16 @@ census = ["rusty_h264-common/census"]
 [dev-dependencies]
 # Used only by the fuzz test to generate valid seed streams to mutate.
 rusty_h264-encoder = { workspace = true, features = ["std"] }
-# `sim_sxs` ONLY (the headful side-by-side viewer). A dev-dependency, so it is
-# absent from the published crate and from every consumer's build: the shipped
-# decoder gains no window system. minifb talks to the OS window API directly and
-# builds no C.
-minifb = "0.28"
+# The two headful viewers (`sim_sxs`, `sim_oppy`) moved to `bench/examples/`
+# on 2026-12-04 together with their `minifb` dev-dependency. minifb pulled a
+# ~70-crate window-system tree (wayland, x11, sdl2, wasm-bindgen, ...) into this
+# workspace's lock: none of it ever shipped, but every one of those crates sat in
+# the `cargo vet` / `cargo audit` scope (H-10, H-09) as an exemption or an
+# ignored advisory. `bench/` is its own workspace, so the viewers keep working
+# and the codec workspace's supply chain is now just what ships.
 
 # The examples are host tools (files, timers, windows); none is part of the
 # `no_std` surface.
-[[example]]
-name = "sim_sxs"
-required-features = ["asm", "std"]
-
-[[example]]
-name = "sim_oppy"
-required-features = ["asm", "std"]
-
 [[example]]
 name = "corpus"
 required-features = ["std"]

@@ -8,20 +8,13 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-  # RUSTSEC-2024-0384 -- `instant` 0.1.13 is unmaintained.
-  #
-  # NOT IN ANY SHIPPED ARTIFACT. It arrives via `minifb` 0.28, which is a
-  # DEV-dependency of rusty_h264-decoder used only by the side-by-side viewer
-  # example. `cargo tree --workspace --edges normal` returns zero hits for
-  # `instant`, so no published crate and no release binary contains it.
-  #
-  # Accepted: 2026-09-07. Review: 2026-12-07. Removal path: drop `minifb` in
-  # favour of a viewer behind an optional feature, or wait for minifb to move
-  # to `web-time`. An unmaintained advisory on a dev-only dependency is a
-  # maintenance signal, not an exposure.
-  { id = "RUSTSEC-2024-0384", reason = "dev-only via minifb (viewer example); never in a shipped artifact. Review 2026-12-07." },
-]
+# EMPTY since 2026-12-04. The one accepted advisory, RUSTSEC-2024-0384
+# (`instant` unmaintained), arrived via `minifb`, the dev-dependency of the
+# headful viewer examples. Its own removal path was "drop minifb": the viewers
+# moved to the separate `bench/` workspace, `instant` left this lock, and the
+# ignore went with it. An ignore list that is empty is the goal state -- any
+# future entry needs a dated reason and a review date, as this one had.
+ignore = []
 
 [licenses]
 version = 2
