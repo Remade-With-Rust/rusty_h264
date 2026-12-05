@@ -91,16 +91,26 @@ mod x86 {
     /// Rows `0..h`, columns `0..w` of all three blocks are in bounds at their strides.
     #[inline(always)]
     pub(super) unsafe fn avg_2d_avx2(
-        mut d: *mut u8,
+        d0: *mut u8,
         ds: usize,
-        mut a: *const u8,
+        a0: *const u8,
         as_: usize,
-        mut b: *const u8,
+        b0: *const u8,
         bs: usize,
         w: usize,
         h: usize,
     ) {
-        for _ in 0..h {
+        // Row bases are computed from the block origin, never by advancing a
+        // pointer one stride past the LAST row: `ptr.add` must stay inside the
+        // allocation even when the result is never dereferenced, and the old
+        // `d = d.add(ds)` after row h-1 stepped past the end of a plane whose
+        // final row is shorter than a full stride (UB; found by Miri, 2026-12-04;
+        // regression: `avg_2d_last_row_tight` below). For r < h, r * stride <=
+        // (h - 1) * stride <= len - w, so every base here is in bounds.
+        for r in 0..h {
+            let d = d0.add(r * ds);
+            let a = a0.add(r * as_);
+            let b = b0.add(r * bs);
             let mut x = 0;
             while x + 32 <= w {
                 let va = _mm256_loadu_si256(a.add(x) as *const __m256i);
@@ -124,9 +134,6 @@ mod x86 {
                 *d.add(x) = ((*a.add(x) as u16 + *b.add(x) as u16 + 1) >> 1) as u8;
                 x += 1;
             }
-            d = d.add(ds);
-            a = a.add(as_);
-            b = b.add(bs);
         }
     }
 }
@@ -166,6 +173,27 @@ mod tests {
                 avg_2d_scalar(&mut d2, ds, &a, as_, &b, bs, w, h);
                 assert_eq!(d1, d2, "w={w} h={h}");
             }
+        }
+    }
+
+    /// Regression for the Miri finding of 2026-12-04: every plane is exactly
+    /// `(h - 1) * stride + w` bytes, so the last row ends the allocation. The old
+    /// kernel advanced each row pointer by a full stride after the last row,
+    /// which is out-of-bounds pointer arithmetic (UB) even though nothing is read
+    /// there. Run under `cargo miri test` to see the difference; natively it
+    /// asserts the result still matches the scalar twin.
+    #[test]
+    fn avg_2d_last_row_tight() {
+        let mut s = 11u32;
+        for (w, h, stride) in [(5usize, 3usize, 8usize), (16, 2, 40), (33, 4, 48), (1, 2, 64)] {
+            let len = (h - 1) * stride + w;
+            let a: Vec<u8> = (0..len).map(|_| lcg(&mut s) as u8).collect();
+            let b: Vec<u8> = (0..len).map(|_| lcg(&mut s) as u8).collect();
+            let mut d1 = vec![0u8; len];
+            let mut d2 = vec![0u8; len];
+            avg_2d(&mut d1, stride, &a, stride, &b, stride, w, h);
+            avg_2d_scalar(&mut d2, stride, &a, stride, &b, stride, w, h);
+            assert_eq!(d1, d2, "w={w} h={h} stride={stride}");
         }
     }
 }
