@@ -167,6 +167,11 @@ fn mc_satd(
     mv: (i32, i32),
 ) -> i64 {
     SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // H-05: bounded geometry (`geom`), so the window tests and offsets below
+    // carry no overflow tests. `bs` is a block size (8 or 16).
+    use crate::{geom, MAX_SAMPLE_DIM};
+    let (cw, ch) = (geom(cw, MAX_SAMPLE_DIM), geom(ch, MAX_SAMPLE_DIM));
+    let (bx0, by0, bs) = (geom(bx0, MAX_SAMPLE_DIM), geom(by0, MAX_SAMPLE_DIM), geom(bs, 16));
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block
@@ -880,6 +885,7 @@ mod tests {
     /// full-res, 8 half-res), on random, saturated, flat and checkerboard
     /// content at odd strides and offsets.
     #[test]
+    #[cfg_attr(miri, ignore = "0.23 s native: randomised SIMD sweep, hours under Miri; the kernels run under Miri in rusty_h264-accel")]
     fn intra_cost_kernels_match_scalar() {
         let mut st = 0x6c07_8965u32;
         let mut next = move || {
@@ -990,6 +996,7 @@ mod tests {
     /// they are set before the first call) so the golden pins the ARITHMETIC,
     /// not a veto's early-out zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "21 ms native: ~20 min under Miri; native on every PR")]
     fn gop_qp_offsets_golden() {
         std::env::set_var("RFF_MBTREE_GRAIN", "0");
         std::env::set_var("RFF_MBTREE_RESMIN", "0");

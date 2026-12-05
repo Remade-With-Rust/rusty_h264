@@ -165,6 +165,33 @@ pub struct Engine {
 /// `.min(459)` cmp+cmov that ran on every bin. Entries 460.. are never read.
 pub type Ctx = [u8; 512];
 
+// OVERFLOW-CHECKED BUILDS (hardening gate H-05). The register arithmetic below
+// is spelled `wrapping_*` and its shift counts masked, because every one of
+// these operations is exact by the invariants documented on the fields and
+// the overflow test the checked profile would add to each bin (several per
+// bin, ~150M bins per 1080p clip) proved nothing the invariants do not:
+//
+// (Shifts use `wrapping_shl`, whose amount masking is exactly what the
+// unchecked build does anyway: zero cost there, no shift test when checked.)
+//
+// * `range` is in `256..=510` between bins (renorm restores it), so
+//   `range - lps` (`lps <= 240`) and `range - 2` cannot borrow, and
+//   `leading_zeros(range) - 23` (range in `2..=510` after the subtraction) is
+//   the renorm count in `0..=7`;
+// * `cnt` stays in `REFILL_AT - 8 ..= 40` (refill when below `REFILL_AT`,
+//   each bin consumes at most 7), so `cnt - n` and `cnt + 32` stay tiny, and
+//   the refill insert shift `OFF - 32 - cnt` is in `2..=9`;
+// * on a conforming stream `codIOffset < codIRange <= 510`, so `low < 2^50`
+//   and the sign-trick subtraction `scaled - low - 1` stays far inside i64;
+//   `low -= scaled & mask` subtracts only on the LPS path, where
+//   `low >= scaled` is exactly what selected it.
+//
+// A NON-conforming stream can break the offset invariant (a 9-bit initial
+// offset of 510/511 is forbidden by 9.3.1.2 but representable), after which
+// these registers are garbage whatever the arithmetic does; the wrapping
+// forms keep that garbage a wrong picture, which is the decoder's contract on
+// hostile input (fuzzed panic-free), instead of a panic.
+
 impl Engine {
     /// Appends 32 fresh stream bits directly below the current buffer fill
     /// (zero-filled past the end of the data). Only called when `cnt <
@@ -180,13 +207,19 @@ impl Engine {
         // derive `p + 3 < len` from it -- and it added a panic path at every
         // inlined refill site (+3,000 instrs in the slice loop). The range `get`
         // is two compares and zero panic paths; keep it.
-        let v = match data.get(self.byte_pos..self.byte_pos + 4) {
+        // `get(p..)` then `get(..4)`: the same window as `get(p..p + 4)` with no
+        // `p + 4` to overflow-test at each of the ~115 inlined refill sites
+        // (H-05). Still two compares and zero panic paths.
+        let v = match data.get(self.byte_pos..).and_then(|s| s.get(..4)) {
             Some(c) => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
             None => refill_tail(data, self.byte_pos),
         };
-        self.low |= (v as u64) << ((OFF as i32 - 32 - self.cnt) as u32);
-        self.byte_pos += 4;
-        self.cnt += 32;
+        // insert shift in 2..=9 (cnt < REFILL_AT): see the H-05 note above.
+        self.low |= (v as u64).wrapping_shl((OFF as i32).wrapping_sub(32).wrapping_sub(self.cnt) as u32);
+        // `byte_pos` counts bytes consumed: reaching 2^64 would take 2^62
+        // refills, so the add cannot wrap (H-05: no per-refill test).
+        self.byte_pos = self.byte_pos.wrapping_add(4);
+        self.cnt = self.cnt.wrapping_add(32);
     }
 
     /// Renormalization (spec 9.3.3.2.2): keep `range >= 256`. BRANCHLESS shift
@@ -195,10 +228,14 @@ impl Engine {
     /// a branch would mispredict); the refill is ONE shift of the fused register.
     #[inline(always)]
     fn renorm(&mut self, data: &[u8]) {
-        let n = self.range.leading_zeros() - 23;
-        self.range <<= n;
-        self.low <<= n;
-        self.cnt -= n as i32;
+        // n in 0..=7 (range in 2..=510 here): see the H-05 note above.
+        // `wrapping_shl` is the plain shift the unchecked build emits (its
+        // amount masking is a no-op for n <= 7), minus the checked build's
+        // shift-amount test -- so this costs nothing in either profile.
+        let n = self.range.leading_zeros().wrapping_sub(23);
+        self.range = self.range.wrapping_shl(n);
+        self.low = self.low.wrapping_shl(n);
+        self.cnt = self.cnt.wrapping_sub(n as i32);
         if self.cnt < REFILL_AT {
             self.refill(data);
         }
@@ -228,14 +265,14 @@ impl Engine {
             "renorm invariant broken: range={}",
             self.range
         );
-        self.range -= lps;
+        self.range = self.range.wrapping_sub(lps);
         // mask = !0 when `offset >= range` (the LPS path), else 0 -- the sign
         // trick in 64 bits against the SCALED range (values stay below 2^51).
         let scaled = (self.range as u64) << OFF;
-        let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
+        let mask64 = ((scaled as i64).wrapping_sub(self.low as i64).wrapping_sub(1) >> 63) as u64;
         let mask = mask64 as u32;
         // LPS: offset -= range; range = lps.  MPS: both unchanged.
-        self.low -= scaled & mask64;
+        self.low = self.low.wrapping_sub(scaled & mask64);
         self.range = self.range.wrapping_add(lps.wrapping_sub(self.range) & mask);
         // Both transitions arrived with the lps load; pick by mask with a
         // shift (mask & 8 = 8 exactly on the LPS path).
@@ -257,7 +294,7 @@ impl Engine {
         bin_census::BYPASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("B", self);
         self.low <<= 1;
-        self.cnt -= 1;
+        self.cnt = self.cnt.wrapping_sub(1);
         if self.cnt < REFILL_AT {
             self.refill(data);
         }
@@ -265,8 +302,8 @@ impl Engine {
         // suffix bits), so the `if low >= scaled` branch mispredicted ~half the
         // time. Same sign-mask select the decision path uses.
         let scaled = (self.range as u64) << OFF;
-        let mask = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        self.low -= scaled & mask;
+        let mask = ((scaled as i64).wrapping_sub(self.low as i64).wrapping_sub(1) >> 63) as u64;
+        self.low = self.low.wrapping_sub(scaled & mask);
         (mask & 1) as u32
     }
 
@@ -283,10 +320,10 @@ impl Engine {
         tr("B", self);
         debug_assert!(self.cnt >= 1, "sign bypass needs a buffered bit");
         self.low <<= 1;
-        self.cnt -= 1;
+        self.cnt = self.cnt.wrapping_sub(1);
         let scaled = (self.range as u64) << OFF;
-        let mask = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        self.low -= scaled & mask;
+        let mask = ((scaled as i64).wrapping_sub(self.low as i64).wrapping_sub(1) >> 63) as u64;
+        self.low = self.low.wrapping_sub(scaled & mask);
         (mask & 1) as u32
     }
 
@@ -297,7 +334,7 @@ impl Engine {
         #[cfg(feature = "profile")]
         bin_census::TERMINATES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("T", self);
-        self.range -= 2;
+        self.range = self.range.wrapping_sub(2);
         if self.low >= (self.range as u64) << OFF {
             true
         } else {
@@ -656,6 +693,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         // Sweep QP, init model, and many random scripts: every code path
         // (LPS/MPS transitions across all 64 states, bypass, terminate, renorm).

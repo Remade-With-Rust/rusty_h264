@@ -11,8 +11,8 @@ longer has (SKILL.md §3.1)
 (scope triage: the skill's `COMPLIANCE.md` §1)
 **Architect**: [Tim Almond](https://github.com/Remade-With-Rust) — accountable for this unit's security design; rendered
 at the foot of the block in every README and mirror
-**Audit depth**: deep (tools executed: cargo audit, cargo deny, clippy -D warnings, geiger, careful, cyclonedx, auditable, vet, fuzz build, miri attempt, PE header read)
-**Audited**: 2026-09-07 by Claude (use-protection-please v1, depth=deep) · **Next review**: 2026-12-07
+**Audit depth**: deep (2026-12-04 tools executed: cargo deny 0.19.9, cargo audit 0.22.2, cargo vet 0.10.2, Miri nightly-2026-11-10 on every published crate, cargo-fuzz 0.13.2 campaign on GitHub Actions, release vs release-checked A/B; 2026-09-07: clippy -D warnings, geiger, careful, cyclonedx, auditable, PE header read)
+**Audited**: 2026-12-04 by Claude (use-protection-please v1, depth=deep; re-audit in place for 1.0.0) · **Next review**: 2027-03-04
 
 > Source of truth for this unit's hardening status. The README's status table is
 > **generated from this file** — edit here, then run:
@@ -58,8 +58,8 @@ Evidence; excluded from the totals).
 | ID | Gate | Status | Evidence | Target |
 |---|---|---|---|---|
 | H-07 | ★ `Cargo.lock` committed | Completed | `git ls-files --error-unmatch Cargo.lock` succeeds. It was in `.gitignore`; that line is replaced by a comment explaining why a workspace with a shipped binary tracks it -- without it, `cargo audit`/`cargo vet` describe a moving target. | |
-| H-08 | ★ `deny.toml` policy present and enforced | Completed | `deny.toml` covers advisories + licenses + bans + sources. `cargo deny check` run 2026-09-07: **advisories ok, bans ok, licenses ok, sources ok**. `allow-wildcard-paths` is on with a written reason: the two version-less path deps are DEV-dependencies that exist to break a publish cycle. | |
-| H-09 | ★ Vulnerability scan clean (`cargo audit`) | Completed | `cargo audit --deny warnings` exits 0 (2026-09-07). The single finding, RUSTSEC-2024-0384 (`instant` unmaintained), is ignored in BOTH `deny.toml` and `.cargo/audit.toml` with a dated justification: it arrives via `minifb`, a dev-dependency of the viewer example, and `cargo tree --workspace --edges normal` returns zero hits, so it is in no shipped artifact. Review 2026-12-07. | |
+| H-08 | ★ `deny.toml` policy present and enforced | Completed | **Re-run 2026-12-04: `cargo deny check` -> advisories ok, bans ok, licenses ok, sources ok**, with the advisory ignore list now EMPTY. Found and fixed on the way: `pin-project-lite` 0.2.17 had been yanked (advisories FAILED) -- it, and RUSTSEC-2024-0384's `instant`, arrived only via the viewer examples' `minifb`, which left the workspace (moved to `bench/`). Policy unchanged: advisories + licenses + bans + sources; `allow-wildcard-paths` stays on for the version-less path dev-dependency that breaks the decoder/encoder publish cycle. CI: `supply-chain` job in `hardening.yml`. |  |
+| H-09 | ★ Vulnerability scan clean (`cargo audit`) | Completed | **Re-run 2026-12-04: `cargo audit --deny warnings` exit 0 over the 27-package lock, ignore list EMPTY** (`.cargo/audit.toml`). The one accepted advisory of 2026-09-07 (RUSTSEC-2024-0384, `instant`, dev-only via `minifb`) is gone with `minifb`. CI: `supply-chain` job per PR plus the weekly cron. |  |
 | H-10 | ★ `cargo vet` coverage complete | N/A | Out of tier: gate applies to critical-path units only; this unit is `utility`. | |
 | H-11 | Unsafe inventory measured and trending down (geiger) | N/A | Not a Cargo package; it holds the corpus the other units' tests consume, and builds no artifact. | |
 | H-12 | ★ SBOM generated and published with releases | N/A | Not a Cargo package; it holds the corpus the other units' tests consume, and builds no artifact. | |
@@ -132,11 +132,11 @@ Evidence; excluded from the totals).
 
 | ID | Gate | Status | Evidence | Target |
 |---|---|---|---|---|
-| H-37 | CI runs the hardening gate on every PR | Completed | `.github/workflows/hardening.yml` runs clippy (`-D warnings`), cargo-deny, cargo-audit, semgrep, miri, the fuzz regression, the SBOM build and a README-table freshness check, on every push and PR plus a weekly cron. `permissions: contents: read` by default. TWO honest exceptions, both written into the workflow: **rustfmt is advisory (`continue-on-error`)** because the codebase is hand-formatted -- measured at 686 diffs at rustfmt's default width, 1,121 at 110 and 1,461 at 140, so no width matches it and reformatting would expand DSP butterflies across five lines; and **actions are pinned to tags, not SHAs**, because the SHAs could not be verified from this machine and an invented digest is worse than an honest tag. The resolving command is in the file. | |
+| H-37 | CI runs the hardening gate on every PR | Completed | **2026-12-04:** every action in every workflow is now pinned to a resolved commit SHA (tag kept in a comment; R-006 closed), and the gate grew three jobs: `vet` (cargo vet --locked, H-10), a `miri` matrix over every published crate (H-23), and `fuzz-campaign.yml` (daily 30-minute campaign, H-27). The README check renders the published crates with absolute links (`tools/render_hardening_all.sh`). Earlier: `.github/workflows/hardening.yml` runs clippy (`-D warnings`), cargo-deny, cargo-audit, semgrep, miri, the fuzz regression, the SBOM build and a README-table freshness check, on every push and PR plus a weekly cron. `permissions: contents: read` by default. TWO honest exceptions, both written into the workflow: **rustfmt is advisory (`continue-on-error`)** because the codebase is hand-formatted -- measured at 686 diffs at rustfmt's default width, 1,121 at 110 and 1,461 at 140, so no width matches it and reformatting would expand DSP butterflies across five lines; and **actions are pinned to tags, not SHAs**, because the SHAs could not be verified from this machine and an invented digest is worse than an honest tag. The resolving command is in the file. |  |
 | H-38 | Releases signed, attested, and changelogged for security | N/A | Not a Cargo package; it holds the corpus the other units' tests consume, and builds no artifact. | |
 | H-39 | ★ `SECURITY.md` with a coordinated disclosure process | Completed | `SECURITY.md` at the repo root: private reporting channel, a fallback contact, response windows (3 days ack / 10 days assessment / 30 days fix for High+), a 90-day coordinated-disclosure policy, and an explicit in/out-of-scope list that names decoder panics and `-accel` memory safety as in scope and dev-only dependencies as out. | |
 | H-40 | Advisory monitoring and scheduled re-audit | Completed | Three cadences, all written down in `docs/security-operations.md` §3: **weekly** cron in `hardening.yml` re-runs deny+audit against a tree nobody touched (the advisory DB moves even when the repo does not); **monthly** grouped Dependabot with review required; **quarterly** full 41-gate re-audit in place. The one accepted advisory carries a 2026-12-07 review date in both config files. | |
-| H-41 | ★ Residual risks listed and accepted; waivers time-bounded | Completed | The residual-risk register below is populated with six risks, each carrying an owner, a written acceptance and a review date, and the waiver table carries one time-bounded waiver. Every open gate above appears there or is named in its own Evidence cell. | |
+| H-41 | ★ Residual risks listed and accepted; waivers time-bounded | Incomplete | **Register complete, acceptance PENDING (2026-12-04).** Every risk below and both waivers now carry an owner (Tim Almond) and a review or expiry date, and every open gate above appears there or in its own Evidence cell. But the two waivers (H-05, H-27) and the new R-007 were written by this audit and are PROPOSED: nobody has accepted them, and the older rows' acceptance was recorded only as 'Architect'. This row turns Completed when Tim Almond records acceptance in the register (one edit). | on owner acceptance |
 
 ### Phase 12 — Compliance controls
 
@@ -164,27 +164,33 @@ Only in play when a framework is declared in scope above. With none in scope, ev
 
 ## Scheduled work
 
-In execution order. Cheapest-first is usually correct: configuration gates clear in
-minutes and unblock the outcome gates behind them.
+Remaining work, in proposed order. Owner and Target are proposals of the 2026-12-04 audit
+until the project lead accepts them.
 
 | # | Gates | Work | Owner | Target | Notes |
 |---|---|---|---|---|---|
-| 1 | | | | | |
+| 1 | H-41 | Accept (or amend) the two proposed waivers and the residual-risk register, including R-007's trust entries | Tim Almond (proposed) | 2026-12-11 (proposed) | one edit to this file in each unit; flips H-41 to Completed |
+| 2 | H-27 | Daily `fuzz-campaign.yml` accrues 30 days with zero open crashers; retire the waiver | Tim Almond (proposed) | 2027-01-15 (proposed) | automatic once merged; the schedule only fires from the default branch |
+| 3 | H-05 | Spell the hot loops' deliberate modular arithmetic `wrapping_*`, re-measure `release-checked`, re-enable `overflow-checks` if the cost falls to noise | Tim Almond (proposed) | 2027-06-04 (proposed) | waiver expiry |
+| 4 | H-24 | ASan/TSan over the critical-path test suites on a Linux runner | | | not v1.0-blocking; the fuzz campaign already runs under ASan |
+| 5 | H-30 | Kani harnesses for the `-accel` kernels' bounds | | | not v1.0-blocking |
 
 ---
 
 ## Residual risk register
 
-Every open risk carries an owner, an acceptance, and a review date (H-41).
+Every open risk carries an owner, an acceptance, and a review date (H-41). Rows re-reviewed
+2026-12-04; acceptance of the re-reviewed register is PROPOSED, pending the owner.
 
 | ID | Risk | Likelihood | Impact | Mitigation status | Accepted by | Review date |
 |---|---|---|---|---|---|---|
-| R-001 | A memory-safety bug in a `rusty_h264-accel` SIMD kernel, driven by crafted input | Low | **High** -- it is the only `unsafe` in the workspace, so it is the only path to memory corruption | Partial: every kernel has a scalar-twin oracle, all `unsafe` blocks are SAFETY-commented, 68-stream byte-identity gates every change. NOT formally verified (H-30), and no sanitizer run (H-24) | Architect | 2026-12-07 |
-| R-002 | A malformed bitstream reaches a code path that panics | Low | Medium -- denial of service in the host process | Strong: decoder is `forbid(unsafe_code)` with **zero** production panic sites, enforced by `clippy::unwrap_used`; mutation fuzzer in CI; three coverage-guided targets added | Architect | 2026-12-07 |
-| R-003 | A narrowing `as` cast truncates an attacker-influenced length | Low | Medium | Partial: `overflow-checks` is on but does NOT cover narrowing casts; 447 `as usize` / 288 `as u8` remain unreviewed (H-17). Mitigated by `forbid(unsafe_code)` turning a bad index into a bounds check, not an OOB access | Architect | 2026-12-07 |
-| R-004 | A compromised or malicious dependency version | Low | **High** -- code execution in every consumer | Partial: 16-crate production surface, `Cargo.lock` tracked, `deny.toml` restricts sources to crates.io, weekly `cargo audit`. But `cargo vet` shows all 9 production deps **exempted rather than audited** (H-10) | Architect | 2026-12-07 |
-| R-005 | Deep decoder state (multi-slice, MMCO, B-pyramid) holds a bug that random mutation never reaches | Medium | Medium | Partial: coverage-guided targets exist and are seeded, but have no campaign behind them yet (H-27). A real instance of this class was found on 2026-09-07 by a hand-written multi-slice fixture, not by fuzzing | Architect | 2026-12-07 |
-| R-006 | A GitHub Action tag is moved by an attacker, compromising CI | Low | **High** -- CI has repo write via the default token | Open: actions are pinned to TAGS, not SHAs, because the SHAs could not be verified from the audit host. `permissions: contents: read` limits blast radius. Resolving command is in the workflow | Architect | 2026-10-07 |
+| R-001 | A memory-safety bug in a `rusty_h264-accel` SIMD kernel, driven by crafted input | Low | **High** -- it is the only `unsafe` in the workspace, so it is the only path to memory corruption | Stronger: every kernel's scalar-twin suite now runs under Miri per PR, on both the SSE2 and AVX2 arms, and the first runs found and fixed two real UB classes (`avg_2d` pointer formed past its plane; SSSE3/SSE4.1 ops behind the SSE2-only dispatch on plain x86-64 builds); 86/86 `unsafe` blocks SAFETY-commented; 68-stream byte-identity; the fuzz campaign drives the kernels under ASan. Still no formal proof (H-30) | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending (was 'Architect') | 2027-03-04 |
+| R-002 | A malformed bitstream reaches a code path that panics | Low | Medium -- denial of service in the host process | Strong: decoder `forbid(unsafe_code)` with zero production panic sites (clippy-enforced); per-PR mutation fuzzer; coverage-guided campaign 2026-12-04 (see H-27), daily from merge | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending (was 'Architect') | 2027-03-04 |
+| R-003 | A narrowing `as` cast truncates an attacker-influenced length | Low | Medium | Partial: the 10 casts on bitstream-read values were reviewed (one real defect fixed 2026-09-07); overflow checks are off in `release` (H-05 waiver) but on in CI and in the fuzz campaign; `forbid(unsafe_code)` turns a bad index into a bounds check, not an OOB access | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending (was 'Architect') | 2027-03-04 |
+| R-004 | A compromised or malicious dependency version | Low | **High** -- code execution in every consumer | Strong: the lock is the 20-crate shipped closure, `cargo vet` 20/20 certified with 0 exemptions and enforced per PR, sources restricted to crates.io, `cargo audit`/`deny` per PR + weekly. Residue: trust entries are certification by proxy (see R-007) | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending (was 'Architect') | 2027-03-04 |
+| R-005 | Deep decoder state (multi-slice, MMCO, B-pyramid) holds a bug that random mutation never reaches | Medium | Medium | Partial: three coverage-guided targets with seeded corpora; first 30-minute campaign run 2026-12-04, 0 crashes; daily accrual starts at merge (H-27 waiver) | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending (was 'Architect') | 2027-01-15 |
+| R-006 | A GitHub Action tag is moved by an attacker, compromising CI | Low | **High** -- CI has repo write via the default token | **Closed 2026-12-04**: every `uses:` in every workflow is pinned to a resolved commit SHA. The one exception is the org's own reusable `portfolio-test.yml@main` (first-party) | Owner Tim Almond; closure PROPOSED 2026-12-04, pending | 2027-03-04 |
+| R-007 | A trusted publisher ships a malicious release that `cargo vet` accepts without review | Low | **High** | Proposed acceptance: trust entries for `libm` (rust-lang-owner), `once_cell` (matklad), `wide` and `safe_arch` (Lokathor) have no owner precedent and are marked PROPOSED in `supply-chain/audits.toml`; the rest mirror entries the owner already accepted for the sibling rusty_mp3 store. All expire 2027-12-05. Mitigated by the lock (an update is a reviewed PR), Dependabot review, and `cargo audit` | Owner Tim Almond; acceptance PROPOSED 2026-12-04, pending | 2027-03-04 |
 
 ---
 
@@ -194,7 +200,8 @@ Time-bounded only. An expired waiver is an `Incomplete` gate, not a `Completed` 
 
 | Gate | Reason | Granted by | Expires |
 |---|---|---|---|
-| H-27 | >=30 days of coverage-guided fuzzing cannot exist on day 1: the targets were written 2026-09-07. The per-PR regression run over the seeded corpus is the interim control | Architect | 2026-10-07 -- by which point either a campaign has run or OSS-Fuzz onboarding is scheduled |
+| H-05 | `overflow-checks` stays off in the shipped `release` profile. MEASURED 2026-12-04 (`release` vs `release-checked`, under rusty_alloc, CPU time, ABBA): **decode 1.105x slower (15/15, z=3.87), encode 1.281x slower (11/11, z=3.32)**, output byte-identical. Compensating controls: (a) `forbid(unsafe_code)` on every bitstream-touching crate, so a wrapped value is a bounds-checked error, not an OOB access; (b) CI runs the full suite under `release-checked` (checks on) every PR; (c) the fuzz campaign builds with overflow checks on. Follow-up that removes the trade: spell the hot loops' modular arithmetic `wrapping_*`, then re-enable | **PROPOSED 2026-12-04 -- awaiting acceptance by Tim Almond (owner)** | 2027-06-04 (proposed) |
+| H-27 | >= 30 days of continuous fuzzing cannot exist on the day the campaign starts. First campaign 2026-12-04: 30 minutes per target under ASan with overflow checks, 0 crashes (see H-27). Interim controls: the daily `fuzz-campaign.yml` from merge (corpus carried between runs), the per-PR 120 s regression run, and the in-tree mutation fuzzer. The previous H-27 waiver (to 2026-10-07) had lapsed | **PROPOSED 2026-12-04 -- awaiting acceptance by Tim Almond (owner)** | 2027-01-15 (proposed) |
 
 ---
 
@@ -208,3 +215,4 @@ Append one line per pass; never rewrite history. The trend is the point.
 | 2026-09-07 | deep | Claude (use-protection-please v1, depth=deep) | 10 / 0 / 0 | 6 of 6 | Pass 2: the hardening work. 100% of in-scope gates closed. |
 |---|---|---|---|---|---|
 | 2026-09-07 | deep (tools executed: cargo audit, cargo deny, clippy -D warnings, geiger, careful, cyclonedx, auditable, vet, fuzz build, miri attempt, PE header read) | Claude (use-protection-please v1, depth=deep) | | | first pass |
+5 of 6 | 1.0 pass: re-reviewed, no change to this unit's own gates; H-41 reopened pending acceptance (shared register) |

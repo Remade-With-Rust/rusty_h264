@@ -287,18 +287,22 @@ fn global_mc_residual(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
     // coarse argmin `best` (the refine window's centre) nor the minimum `bc`,
     // which is this function's output. `m0` (zero shift) bounds the coarse scan
     // strictly, so a shift tying the minimum is never dropped.
+    // OVERFLOW (H-05): same shape and proof as `gop_bi_residual`'s SAD -- at
+    // most one |difference| <= 255 per sampled pixel of a frame below
+    // `MAX_FRAME_PIXELS` (< 2^26), so `s < 2^34` and the wrapping add never
+    // wraps; per-row slices replace the per-sample index arithmetic.
     let sad = |dx: isize, dy: isize, bound: u64| -> u64 {
+        debug_assert!(cw * ch <= crate::MAX_FRAME_PIXELS);
         let mut s = 0u64;
         let mut y = 16;
         while y < ch - 16 {
-            let cbase = (y * cw) as isize;
-            let rbase = (y as isize + dy) * cw as isize + dx;
-            let mut x = 16isize;
-            while x < (cw - 16) as isize {
-                let c = sy[(cbase + x) as usize] as i32;
-                let r = ref_y[(rbase + x) as usize] as i32;
-                s += (c - r).unsigned_abs() as u64;
-                x += 8;
+            let cbase = y * cw;
+            let rbase = ((y as isize + dy) * cw as isize + dx) as usize;
+            let crow = &sy[cbase + 16..cbase + cw - 16];
+            let rrow = &ref_y[rbase + 16..rbase + cw - 16];
+            // every 8th sample: the first of each 8-chunk (see gop_bi_residual)
+            for (c, r) in crow.chunks(8).zip(rrow.chunks(8)) {
+                s = s.wrapping_add((c[0] as i32 - r[0] as i32).unsigned_abs() as u64);
             }
             if s >= bound {
                 return u64::MAX;
@@ -353,13 +357,18 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
     let mut vs: Vec<i64> = Vec::with_capacity(mb_w * mb_h);
     for my in 0..mb_h {
         for mx in 0..mb_w {
+            // OVERFLOW (H-05): 64 samples of 0..=255, so `sum <= 16_320` and
+            // `sq <= 4_161_600`; the wrapping ops cannot wrap in i64 (or even
+            // i32). The block is sliced once so the per-sample index is a
+            // small in-block offset.
             let (mut sum, mut sq) = (0i64, 0i64);
+            let blk = &sy[my * 16 * cw + mx * 16..];
             for r in (0..16).step_by(2) {
-                let row = (my * 16 + r) * cw + mx * 16;
+                let row = &blk[r * cw..][..16];
                 for c in (0..16).step_by(2) {
-                    let v = sy[row + c] as i64;
-                    sum += v;
-                    sq += v * v;
+                    let v = row[c] as i64;
+                    sum = sum.wrapping_add(v);
+                    sq = sq.wrapping_add(v * v);
                 }
             }
             let n = 64i64;
@@ -388,6 +397,10 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
 ///   populated luma bins — palette concentration. Rendered content draws from a
 ///   small palette (→ 1.0); natural exposure spreads mass across the range.
 fn flat_hist(sy: &[u8], cw: usize, ch: usize) -> (f64, f64) {
+    // OVERFLOW (H-05): `hist`, `runs` and `px` count sampled pixels of a frame
+    // below `MAX_FRAME_PIXELS` (< 2^26), so none can wrap; the wrapping adds
+    // only keep the overflow-checked build's per-pixel branch out of this loop.
+    debug_assert!(cw * ch <= crate::MAX_FRAME_PIXELS);
     let mut hist = [0u64; 256];
     let (mut runs, mut px) = (0u64, 0u64);
     let mut y = 0;
@@ -395,13 +408,13 @@ fn flat_hist(sy: &[u8], cw: usize, ch: usize) -> (f64, f64) {
         let row = &sy[y * cw..y * cw + cw];
         let mut prev = 0x100u32; // sentinel: no run continues across a row seam
         for &p in row {
-            hist[p as usize] += 1;
+            hist[p as usize] = hist[p as usize].wrapping_add(1);
             if p as u32 != prev {
-                runs += 1;
+                runs = runs.wrapping_add(1);
                 prev = p as u32;
             }
         }
-        px += cw as u64;
+        px = px.wrapping_add(cw as u64);
         y += 4;
     }
     let mut bins = hist;
@@ -1113,6 +1126,7 @@ mod tests {
     // the coding path routed through `fmath`, the `libm` build is what a chip
     // reproduces, and this pins it to the same vector on every host.
     #[test]
+    #[cfg_attr(miri, ignore = "47 ms native: ~1 h under Miri; native on every PR")]
     fn signal_probes_golden() {
         // This golden hashes lv f64 BITS, so it pins the LIBM arm (the
         // reference arithmetic); the poly arm is compared against it below.

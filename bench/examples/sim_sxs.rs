@@ -10,9 +10,9 @@
 //! stream, in one window, with a third panel showing the pixel difference.
 //!
 //! ```text
-//! cargo run --release -p rusty_h264-decoder --features asm --example sim_sxs -- main
-//! cargo run --release -p rusty_h264-decoder --features asm --example sim_sxs -- high
-//! cargo run --release -p rusty_h264-decoder --features asm --example sim_sxs -- <s.264> [scale=N] [max=N]
+//! cargo run --release --manifest-path bench/Cargo.toml --example sim_sxs -- main
+//! cargo run --release --manifest-path bench/Cargo.toml --example sim_sxs -- high
+//! cargo run --release --manifest-path bench/Cargo.toml --example sim_sxs -- <s.264> [scale=N] [max=N]
 //! ```
 //!
 //! Add `nowin` to skip the window and just print the pixel verdict (CI-shaped;

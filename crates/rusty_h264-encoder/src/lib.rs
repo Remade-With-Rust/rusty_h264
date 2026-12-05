@@ -189,12 +189,12 @@ fn estimate_luma_weights(
         // `x < w == row.len()` lets LLVM discharge the indexing, where the
         // multiplied form re-proved bounds per sample.
         let row = &frame.y[y * frame.width..][..w];
-        let mut x = 0;
-        while x < w {
-            let p = row[x];
-            sc += p as u64;
-            cur.push(p);
-            x += 4;
+        // every 4th sample = the first of each 4-chunk. OVERFLOW (H-05): `sc`
+        // sums at most one sample per pixel of a frame below
+        // `MAX_FRAME_PIXELS` (< 2^26), so it stays below 2^34.
+        for c in row.chunks(4) {
+            sc = sc.wrapping_add(c[0] as u64);
+            cur.push(c[0]);
         }
         y += 4;
     }
@@ -208,12 +208,10 @@ fn estimate_luma_weights(
             let mut y = 0;
             while y < h {
                 let row = &r.y[y * cw..][..w]; // w <= cw by construction
-                let mut x = 0;
-                while x < w {
-                    let p = row[x];
-                    sr += p as u64;
-                    rbuf.push(p);
-                    x += 4;
+                // same sampling and bound as `sc` above (H-05)
+                for c in row.chunks(4) {
+                    sr = sr.wrapping_add(c[0] as u64);
+                    rbuf.push(c[0]);
                 }
                 y += 4;
             }
@@ -232,8 +230,9 @@ fn estimate_luma_weights(
             for (&c, &rr) in cur.iter().zip(rbuf.iter()) {
                 let (c, rr) = (c as i32, rr as i32);
                 let rw = (((rr * lw + 32) >> 6) + lo).clamp(0, 255);
-                sad_u += c.abs_diff(rr) as u64;
-                sad_w += c.abs_diff(rw) as u64;
+                // one |difference| <= 255 per sample (H-05: < 2^34, as `sc`)
+                sad_u = sad_u.wrapping_add(c.abs_diff(rr) as u64);
+                sad_w = sad_w.wrapping_add(c.abs_diff(rw) as u64);
             }
             if sad_w * 100 < sad_u * 99 {
                 (lw, lo)
@@ -779,6 +778,20 @@ pub fn set_subpel_pattern(p: u32) {
     crate::mb16::SUBPEL_PAT.store(p, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Largest frame the encoder accepts, in macroblocks: the decoder's own SPS
+/// ceiling (`rusty_h264_common::geom::MAX_FRAME_MBS`, ≈ 4x Level 5.2's MaxFS
+/// of 36,864). See `Encoder::new`.
+pub(crate) const MAX_FRAME_MBS: u64 = rusty_h264_common::geom::MAX_FRAME_MBS as u64;
+
+/// Largest luma sample count of an accepted frame (`MAX_FRAME_MBS * 256`,
+/// below 2^26). The range bound the overflow-free pixel sums rely on.
+pub(crate) const MAX_FRAME_PIXELS: usize = (MAX_FRAME_MBS as usize) * 256;
+
+// Geometry range hints (H-05): every coordinate and plane width of a frame
+// `Encoder::new` accepted is bounded by `MAX_FRAME_MBS`; see
+// `rusty_h264_common::geom`.
+pub(crate) use rusty_h264_common::geom::{geom, MAX_MB_DIM, MAX_SAMPLE_DIM};
+
 impl Encoder {
     /// Creates an encoder, validating that the configuration is within the
     /// implemented subset.
@@ -836,6 +849,16 @@ impl Encoder {
             return Err(EncodeError::Unsupported(
                 "dimensions must be positive and even",
             ));
+        }
+        // The same finite frame-size ceiling the decoder enforces on an SPS
+        // (`MAX_FRAME_MBS`, ~4x Level 5.2's MaxFS): a stream above it is one our
+        // own decoder refuses. It is also the range proof that lets the
+        // whole-frame pixel sums and counters in the analysis passes skip their
+        // overflow tests (H-05): a frame holds at most 147,456 * 256 < 2^26 luma
+        // samples, so a sum of samples stays below 2^34 and a per-row sum
+        // below 2^32.
+        if (cfg.width.div_ceil(16) as u64) * (cfg.height.div_ceil(16) as u64) > MAX_FRAME_MBS {
+            return Err(EncodeError::Unsupported("frame too large"));
         }
         let sps = Sps::from_config(&cfg);
         let pps = Pps::from_config(&cfg);
@@ -2142,18 +2165,26 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
     // non-negative terms, so the full sum would be >= that partial sum >= bound;
     // every caller only asks `c < bc` of a candidate that could not reach the
     // bound, so the argmin, and every `best` update along the way, are unchanged.
+    // OVERFLOW (H-05): `s` sums at most one |difference| <= 255 per sampled
+    // pixel of a frame below `MAX_FRAME_PIXELS` (< 2^26) samples, so it stays
+    // below 2^34 and the wrapping add never wraps; it is spelled that way so
+    // the overflow-checked build carries no per-sample branch. The row slices
+    // (`cur` from 16, `rf` shifted by `dx`, `|dx|, |dy| <= 15` per the caller)
+    // replace the per-sample `(base + x) as usize` arithmetic with the same
+    // indices, bounds-checked once per row.
     let sad = |cur: &[u8], rf: &[u8], dx: isize, dy: isize, bound: u64| -> u64 {
+        debug_assert!(w * h <= MAX_FRAME_PIXELS);
         let mut s = 0u64;
         let mut y = 16;
         while y < h - 16 {
-            let cbase = (y * w) as isize;
-            let rbase = ((y as isize + dy) * w as isize) + dx;
-            let mut x = 16isize;
-            while x < (w - 16) as isize {
-                let c = cur[(cbase + x) as usize] as i32;
-                let r = rf[(rbase + x) as usize] as i32;
-                s += (c - r).unsigned_abs() as u64;
-                x += 8;
+            let cbase = y * w;
+            let rbase = ((y as isize + dy) * w as isize + dx) as usize;
+            let crow = &cur[cbase + 16..cbase + w - 16];
+            let rrow = &rf[rbase + 16..rbase + w - 16];
+            // every 8th sample: the first of each 8-chunk (`zip().step_by(8)`
+            // measured slower -- its `nth` does not fold)
+            for (c, r) in crow.chunks(8).zip(rrow.chunks(8)) {
+                s = s.wrapping_add((c[0] as i32 - r[0] as i32).unsigned_abs() as u64);
             }
             if s >= bound {
                 return u64::MAX;
@@ -2286,6 +2317,7 @@ mod tests {
     /// every reference's cache empty; the same configuration on
     /// `Preset::Balanced` fills it.
     #[test]
+    #[cfg_attr(miri, ignore = "70 ms native: multi-frame encode, ~1 h under Miri; native on every PR")]
     fn fast_preset_never_builds_the_half_pel_cache() {
         let (w, h) = (64, 48);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();
@@ -2368,6 +2400,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "55 ms native: two full encodes, ~1 h under Miri; native on every PR")]
     fn encode_all_matches_sequential_cqp() {
         // GOP-parallel batch encoding must be byte-identical to frame-by-frame
         // sequential encoding at constant QP (GOPs are independent).
@@ -2397,6 +2430,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.16 s native: two full encodes, hours under Miri; native on every PR")]
     fn encode_all_matches_sequential_quality_preset() {
         // Same invariant on the QUALITY preset, whose per-frame dispatch decisions
         // (b2_mgain SAD/mv-cost routing) once lived in a process-global and RACED
@@ -2495,6 +2529,7 @@ mod tests {
     /// scroll beside a static sidebar, and checks every reconstruction
     /// bit-exact against the decoder (encoder recon == decoder output).
     #[test]
+    #[cfg_attr(miri, ignore = "1.2 s native: multi-frame 1080p-class encode, ~1 day under Miri; native on every PR")]
     fn scroll_is_found_by_the_fast_search() {
         let (w, h) = (640usize, 352usize);
         let viewport = Some((w * 3 / 10, h / 10, w * 9 / 10, h * 8 / 10));
@@ -2560,6 +2595,7 @@ mod tests {
     /// the encoder actually EMITS for every profile, with and without B-frames
     /// where the profile allows them, and that the P-frames still decode.
     #[test]
+    #[cfg_attr(miri, ignore = "0.18 s native: multi-frame encode + decode, hours under Miri; native on every PR")]
     fn pps_weighted_prediction_follows_the_profile() {
         let (w, h) = (64usize, 48usize);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();

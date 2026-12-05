@@ -29,6 +29,91 @@
 //! openh264 asm is BSD-2 licensed; attribution lives in `vendor/LICENSE.openh264`.
 #![allow(non_snake_case)]
 
+/// Iteration budget for the randomised kernel-vs-scalar-twin tests: the full
+/// count natively, a sample under Miri (H-23).
+///
+/// Miri interprets every SIMD intrinsic, and on this crate that is roughly
+/// 40,000x native: the whole suite at full counts would take ~11 hours, so it
+/// would never run. A 1/250 sample (at least 8 rounds) keeps EVERY test and so
+/// every kernel and every dispatch arm under the interpreter, which is what
+/// Miri is for -- out-of-bounds pointer arithmetic, uninitialised reads,
+/// misaligned loads -- while the full randomised counts keep running natively
+/// on every PR. The first Miri run of this crate (2026-12-04) found real UB in
+/// `avg2d` this way.
+#[cfg(test)]
+pub(crate) const fn test_rounds(native: usize) -> usize {
+    if cfg!(miri) {
+        let r = native / 250;
+        if r < 8 { 8 } else { r }
+    } else {
+        native
+    }
+}
+
+/// Strided row addressing for the SIMD kernels (hardening gate H-05).
+///
+/// Every kernel in this crate is an `unsafe fn` whose contract is that each
+/// address it forms lies inside one live allocation, and every safe entry point
+/// establishes that before calling in with an overflow-CHECKED bound such as
+/// `assert!(src.len() >= off + (h - 1) * ts + w)`. A row offset `k * stride`
+/// (plus the in-row terms) is therefore at most that bound minus one, which is
+/// below `isize::MAX` because it indexes a real allocation: the product cannot
+/// wrap, and testing it again for every row of every block re-tests a fact the
+/// wrapper already proved. Measured, that re-test was most of what
+/// `overflow-checks = true` cost the encoder's SATD/SAD/MC kernels. `at` forms
+/// the row pointer with the product computed once, unchecked; the debug build
+/// keeps the overflow test as a `debug_assert!` so the proof stays exercised.
+pub(crate) mod rows {
+    /// A raw pointer that can be offset by an element count.
+    pub(crate) trait Ptr: Copy {
+        /// `self.add(n)`.
+        ///
+        /// # Safety
+        /// As [`pointer::add`]: the result must stay inside the allocation.
+        unsafe fn plus(self, n: usize) -> Self;
+    }
+    impl<T> Ptr for *const T {
+        #[inline(always)]
+        unsafe fn plus(self, n: usize) -> Self {
+            // SAFETY: forwarded contract of `pointer::add`.
+            unsafe { self.add(n) }
+        }
+    }
+    impl<T> Ptr for *mut T {
+        #[inline(always)]
+        unsafe fn plus(self, n: usize) -> Self {
+            // SAFETY: forwarded contract of `pointer::add`.
+            unsafe { self.add(n) }
+        }
+    }
+
+    /// `p + k * stride` elements: row `k` of a buffer whose rows are `stride`
+    /// apart. See the module docs for why the product cannot wrap.
+    ///
+    /// # Safety
+    /// The result must lie inside the allocation `p` points into (the
+    /// caller's existing kernel contract; this adds no new requirement).
+    #[inline(always)]
+    pub(crate) unsafe fn at<P: Ptr>(p: P, k: usize, stride: usize) -> P {
+        debug_assert!(
+            k.checked_mul(stride).is_some_and(|o| o <= isize::MAX as usize),
+            "row offset {k} * {stride} overflows: the safe wrapper's bound check is missing"
+        );
+        // SAFETY: in-allocation by the caller's contract (module docs).
+        unsafe { p.plus(k.wrapping_mul(stride)) }
+    }
+
+    /// `len >= K * stride + tail`, decided without forming `K * stride`: exact,
+    /// because `len - tail >= K*s` iff `(len - tail) / K >= s` for integers. The
+    /// entry-point bounds asserts use it, so the per-call bound has no
+    /// overflow test of its own -- and, unlike the multiplied form built
+    /// without overflow checks, it cannot wrap into a false "fits".
+    #[inline(always)]
+    pub(crate) fn fit<const K: usize>(len: usize, stride: usize, tail: usize) -> bool {
+        len.checked_sub(tail).is_some_and(|r| r / K >= stride)
+    }
+}
+
 // --- portable: every architecture --------------------------------------------------
 pub mod census;
 mod chroma_mc;

@@ -228,20 +228,26 @@ pub fn luma16x16_pred(
                     left[i as usize] as i32
                 }
             };
+            // OVERFLOW (H-05): samples are 0..=255, so |h|, |v| <= 255 * 36 =
+            // 9180, |b|, |c| <= 717, 0 <= a <= 8160 and every ramp value lies
+            // within -11_456..=19_648: the wrapping ops never wrap. They keep
+            // the overflow-checked build's branches out of the 256-sample ramp.
             let mut h = 0i32;
             let mut v = 0i32;
             for xp in 0..8i32 {
-                h += (xp + 1) * (tp(8 + xp as isize) - tp(6 - xp as isize));
+                h = h.wrapping_add((xp + 1).wrapping_mul(tp(8 + xp as isize) - tp(6 - xp as isize)));
             }
             for yp in 0..8i32 {
-                v += (yp + 1) * (lf(8 + yp as isize) - lf(6 - yp as isize));
+                v = v.wrapping_add((yp + 1).wrapping_mul(lf(8 + yp as isize) - lf(6 - yp as isize)));
             }
             let a = 16 * (left[15] as i32 + top[15] as i32);
             let b = (5 * h + 32) >> 6;
             let c = (5 * v + 32) >> 6;
+            debug_assert!(b.abs() <= 717 && c.abs() <= 717);
             for y in 0..16i32 {
+                let row = a.wrapping_add(c.wrapping_mul(y - 7)).wrapping_add(16);
                 for x in 0..16i32 {
-                    let val = (a + b * (x - 7) + c * (y - 7) + 16) >> 5;
+                    let val = row.wrapping_add(b.wrapping_mul(x - 7)) >> 5;
                     out[(y * 16 + x) as usize] = clip_u8(val);
                 }
             }
@@ -515,21 +521,26 @@ pub fn chroma8x8_pred(
                     left[k as usize] as i32
                 }
             };
+            // OVERFLOW (H-05): |h|, |v| <= 2550, |b|, |c| <= 1355, 0 <= a <=
+            // 8160: every ramp value lies within -10_840..=19_016, so the
+            // wrapping ops never wrap.
             let mut h = 0i32;
             let mut v = 0i32;
             for xp in 0..4i32 {
-                h += (xp + 1) * (top[(4 + xp) as usize] as i32 - tt(2 - xp));
+                h = h.wrapping_add((xp + 1).wrapping_mul(top[(4 + xp) as usize] as i32 - tt(2 - xp)));
             }
             for yp in 0..4i32 {
-                v += (yp + 1) * (left[(4 + yp) as usize] as i32 - ll(2 - yp));
+                v = v.wrapping_add((yp + 1).wrapping_mul(left[(4 + yp) as usize] as i32 - ll(2 - yp)));
             }
             let a = 16 * (left[7] as i32 + top[7] as i32);
             let b = (17 * h + 16) >> 5;
             let c = (17 * v + 16) >> 5;
+            debug_assert!(b.abs() <= 1355 && c.abs() <= 1355);
             let mut out = [0u8; 64];
             for y in 0..8i32 {
+                let row = a.wrapping_add(c.wrapping_mul(y - 3)).wrapping_add(16);
                 for x in 0..8i32 {
-                    out[(y * 8 + x) as usize] = clip_u8((a + b * (x - 3) + c * (y - 3) + 16) >> 5);
+                    out[(y * 8 + x) as usize] = clip_u8(row.wrapping_add(b.wrapping_mul(x - 3)) >> 5);
                 }
             }
             out

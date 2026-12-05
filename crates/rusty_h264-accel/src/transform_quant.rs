@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn dct_matches_reference() {
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let (mut src, mut pred) = ([0u8; 64], [0u8; 64]);
             for y in 0..8 {
                 for x in 0..8 {
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn idct_rec_matches_reference() {
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let mut pred = [0u8; 64];
             let mut dct = [0i16; 64];
             for i in 0..64 {
@@ -241,7 +241,7 @@ mod tests {
             m
         }
         let mut witnesses = 0;
-        for seed in 0..512i32 {
+        for seed in 0..crate::test_rounds(512) as i32 {
             let mut m = [0i32; 16];
             for (i, v) in m.iter_mut().enumerate() {
                 *v = ((i as i32 * 71 + seed * 137) % 2048) - 1024;
@@ -406,7 +406,7 @@ mod x86 {
         let mfv = _mm_loadu_si128(mf.as_ptr() as *const __m128i);
         let zero = _mm_setzero_si128();
         for i in 0..8 {
-            let p = dct.as_mut_ptr().add(i * 8) as *mut __m128i;
+            let p = crate::rows::at(dct.as_mut_ptr(), i, 8) as *mut __m128i;
             let c = _mm_loadu_si128(p);
             let a = _mm_max_epi16(c, _mm_sub_epi16(zero, c)); // |c| (u16 view exact)
             let lvl = _mm_mulhi_epu16(_mm_add_epi16(a, ffv), mfv);
@@ -466,9 +466,9 @@ mod x86 {
     /// Store one transform row-pair reg `[Lrow | Rrow]` into block-major output.
     #[inline(always)]
     unsafe fn store_row_pair(dct: *mut i16, kl: usize, kr: usize, row: usize, v: __m128i) {
-        _mm_storel_epi64(dct.add(kl * 16 + row * 4) as *mut __m128i, v);
+        _mm_storel_epi64(crate::rows::at(crate::rows::at(dct, kl, 16), row, 4) as *mut __m128i, v);
         _mm_storel_epi64(
-            dct.add(kr * 16 + row * 4) as *mut __m128i,
+            crate::rows::at(crate::rows::at(dct, kr, 16), row, 4) as *mut __m128i,
             _mm_unpackhi_epi64(v, v),
         );
     }
@@ -480,10 +480,10 @@ mod x86 {
         // 4..8 feed blocks 2 and 3 (`SUBBLOCKS` order).
         for (pair, (kl, kr)) in [(0usize, (0usize, 1usize)), (1, (2, 3))] {
             let base = pair * 4;
-            let r0 = load_resid_row(src.as_ptr().add(base * ss), pred.as_ptr().add(base * ps));
-            let r1 = load_resid_row(src.as_ptr().add((base + 1) * ss), pred.as_ptr().add((base + 1) * ps));
-            let r2 = load_resid_row(src.as_ptr().add((base + 2) * ss), pred.as_ptr().add((base + 2) * ps));
-            let r3 = load_resid_row(src.as_ptr().add((base + 3) * ss), pred.as_ptr().add((base + 3) * ps));
+            let r0 = load_resid_row(crate::rows::at(src.as_ptr(), base, ss), crate::rows::at(pred.as_ptr(), base, ps));
+            let r1 = load_resid_row(crate::rows::at(src.as_ptr(), base + 1, ss), crate::rows::at(pred.as_ptr(), base + 1, ps));
+            let r2 = load_resid_row(crate::rows::at(src.as_ptr(), base + 2, ss), crate::rows::at(pred.as_ptr(), base + 2, ps));
+            let r3 = load_resid_row(crate::rows::at(src.as_ptr(), base + 3, ss), crate::rows::at(pred.as_ptr(), base + 3, ps));
             // Column pass (lane-wise), then transpose, then the row pass (also
             // lane-wise on the transposed data), then transpose back to raster.
             let (c0, c1, c2, c3) = fwd_pass(r0, r1, r2, r3);
@@ -544,8 +544,8 @@ mod x86 {
         const SUB: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
         let zero = _mm_setzero_si128();
         for (k, (ox, oy)) in SUB.iter().enumerate() {
-            let lo = _mm_loadu_si128(dct.as_ptr().add(k * 16) as *const __m128i);
-            let hi = _mm_loadu_si128(dct.as_ptr().add(k * 16 + 8) as *const __m128i);
+            let lo = _mm_loadu_si128(crate::rows::at(dct.as_ptr(), k, 16) as *const __m128i);
+            let hi = _mm_loadu_si128(crate::rows::at(dct.as_ptr(), k, 16).add(8) as *const __m128i);
             let r0 = widen_lo(lo);
             let r1 = widen_lo(_mm_unpackhi_epi64(lo, lo));
             let r2 = widen_lo(hi);
@@ -559,7 +559,7 @@ mod x86 {
             let round = _mm_set1_epi32(32);
             for (dy, m) in [b0, b1, b2, b3].into_iter().enumerate() {
                 let v = _mm_srai_epi32(_mm_add_epi32(m, round), 6);
-                let pp = pred.as_ptr().add((oy + dy) * ps + ox);
+                let pp = crate::rows::at(pred.as_ptr(), oy + dy, ps).add(*ox);
                 let p32 = {
                     let p8 = _mm_cvtsi32_si128((pp as *const i32).read_unaligned());
                     _mm_unpacklo_epi16(_mm_unpacklo_epi8(p8, zero), zero)
@@ -569,7 +569,7 @@ mod x86 {
                 let p16 = _mm_packs_epi32(sum, sum);
                 let p8 = _mm_packus_epi16(p16, p16);
                 let out = _mm_cvtsi128_si32(p8) as u32;
-                (rec.as_mut_ptr().add((oy + dy) * rs + ox) as *mut u32).write_unaligned(out);
+                (crate::rows::at(rec.as_mut_ptr(), oy + dy, rs).add(*ox) as *mut u32).write_unaligned(out);
             }
         }
     }
@@ -587,7 +587,7 @@ mod arm_tests {
     #[test]
     fn neon_trio_matches_scalar_full_range() {
         let mut st = 0x4242u64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut ff = [0i16; 8];
             let mut mf = [0i16; 8];
             for i in 0..8 {
@@ -605,6 +605,9 @@ mod arm_tests {
             let mut a = input;
             let mut b = input;
             quant_four_4x4_scalar(&mut a, &ff, &mf);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::quant_four_4x4_neon(&mut b, &ff, &mf) };
             assert_eq!(a, b, "quant round {round}");
 
@@ -617,6 +620,9 @@ mod arm_tests {
             let mut da = [0i16; 64];
             let mut db = [0i16; 64];
             dct_four_t4_scalar(&mut da, &src, 8, &pred, 8);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::dct_four_t4_neon(&mut db, &src, 8, &pred, 8) };
             assert_eq!(da, db, "dct round {round}");
 
@@ -627,6 +633,9 @@ mod arm_tests {
             let mut ra = [0u8; 64];
             let mut rb = [0u8; 64];
             idct_four_t4_rec_scalar(&mut ra, 8, &pred, 8, &coeffs);
+            // SAFETY: every operand is a fixed-size array of exactly the width this
+            // kernel loads, so each access is in bounds by construction; NEON is the
+            // aarch64 baseline (these tests are compiled for aarch64 only).
             unsafe { super::arm::idct_four_t4_rec_neon(&mut rb, 8, &pred, 8, &coeffs) };
             assert_eq!(ra, rb, "idct round {round}");
         }
@@ -645,7 +654,7 @@ mod x86_tests {
     #[test]
     fn quant_sse2_matches_scalar_full_range() {
         let mut st = 0x1234u64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut ff = [0i16; 8];
             let mut mf = [0i16; 8];
             for i in 0..8 {
@@ -675,7 +684,7 @@ mod x86_tests {
     #[test]
     fn dct_sse2_matches_scalar() {
         let mut st = 0xbeefu64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut src = [0u8; 64];
             let mut pred = [0u8; 64];
             for i in 0..64 {
@@ -700,7 +709,7 @@ mod x86_tests {
     #[test]
     fn idct_sse2_matches_scalar_full_range() {
         let mut st = 0xfeedu64;
-        for round in 0..2000usize {
+        for round in 0..crate::test_rounds(2000) {
             let mut pred = [0u8; 64];
             let mut dct = [0i16; 64];
             for i in 0..64 {
@@ -742,7 +751,7 @@ mod arm {
         let ffv = vreinterpretq_u16_s16(vld1q_s16(ff.as_ptr()));
         let mfv = vreinterpretq_u16_s16(vld1q_s16(mf.as_ptr()));
         for i in 0..8 {
-            let p = dct.as_mut_ptr().add(i * 8);
+            let p = crate::rows::at(dct.as_mut_ptr(), i, 8);
             let c = vld1q_s16(p);
             let a = vreinterpretq_u16_s16(vabsq_s16(c));
             let s = vaddq_u16(a, ffv);
@@ -801,8 +810,8 @@ mod arm {
 
     #[inline(always)]
     unsafe fn store_row_pair(dct: *mut i16, kl: usize, kr: usize, row: usize, v: int16x8_t) {
-        vst1_s16(dct.add(kl * 16 + row * 4), vget_low_s16(v));
-        vst1_s16(dct.add(kr * 16 + row * 4), vget_high_s16(v));
+        vst1_s16(crate::rows::at(crate::rows::at(dct, kl, 16), row, 4), vget_low_s16(v));
+        vst1_s16(crate::rows::at(crate::rows::at(dct, kr, 16), row, 4), vget_high_s16(v));
     }
 
     pub(super) unsafe fn dct_four_t4_neon(
@@ -810,10 +819,10 @@ mod arm {
     ) {
         for (pair, (kl, kr)) in [(0usize, (0usize, 1usize)), (1, (2, 3))] {
             let base = pair * 4;
-            let r0 = load_resid_row(src.as_ptr().add(base * ss), pred.as_ptr().add(base * ps));
-            let r1 = load_resid_row(src.as_ptr().add((base + 1) * ss), pred.as_ptr().add((base + 1) * ps));
-            let r2 = load_resid_row(src.as_ptr().add((base + 2) * ss), pred.as_ptr().add((base + 2) * ps));
-            let r3 = load_resid_row(src.as_ptr().add((base + 3) * ss), pred.as_ptr().add((base + 3) * ps));
+            let r0 = load_resid_row(crate::rows::at(src.as_ptr(), base, ss), crate::rows::at(pred.as_ptr(), base, ps));
+            let r1 = load_resid_row(crate::rows::at(src.as_ptr(), base + 1, ss), crate::rows::at(pred.as_ptr(), base + 1, ps));
+            let r2 = load_resid_row(crate::rows::at(src.as_ptr(), base + 2, ss), crate::rows::at(pred.as_ptr(), base + 2, ps));
+            let r3 = load_resid_row(crate::rows::at(src.as_ptr(), base + 3, ss), crate::rows::at(pred.as_ptr(), base + 3, ps));
             let (c0, c1, c2, c3) = fwd_pass(r0, r1, r2, r3);
             let (t0, t1, t2, t3) = transpose_pair(c0, c1, c2, c3);
             let (o0, o1, o2, o3) = fwd_pass(t0, t1, t2, t3);
@@ -863,7 +872,7 @@ mod arm {
     ) {
         const SUB: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
         for (k, (ox, oy)) in SUB.iter().enumerate() {
-            let base = dct.as_ptr().add(k * 16);
+            let base = crate::rows::at(dct.as_ptr(), k, 16);
             let r0 = vmovl_s16(vld1_s16(base));
             let r1 = vmovl_s16(vld1_s16(base.add(4)));
             let r2 = vmovl_s16(vld1_s16(base.add(8)));
@@ -876,7 +885,7 @@ mod arm {
             let round = vdupq_n_s32(32);
             for (dy, m) in [b0, b1, b2, b3].into_iter().enumerate() {
                 let v = vshrq_n_s32::<6>(vaddq_s32(m, round));
-                let pp = pred.as_ptr().add((oy + dy) * ps + ox);
+                let pp = crate::rows::at(pred.as_ptr(), oy + dy, ps).add(*ox);
                 let pw = pp.cast::<u32>().read_unaligned();
                 let p8 = vreinterpret_u8_u32(vset_lane_u32::<0>(pw, vdup_n_u32(0)));
                 let p32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(p8))));
@@ -885,7 +894,7 @@ mod arm {
                 let p16 = vqmovn_s32(sum);
                 let out8 = vqmovun_s16(vcombine_s16(p16, p16));
                 let out = vget_lane_u32::<0>(vreinterpret_u32_u8(out8));
-                rec.as_mut_ptr().add((oy + dy) * rs + ox).cast::<u32>().write_unaligned(out);
+                crate::rows::at(rec.as_mut_ptr(), oy + dy, rs).add(*ox).cast::<u32>().write_unaligned(out);
             }
         }
     }

@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-common-v0.17.4...rusty_h264-common-v1.0.0) - 2026-12-04
+
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+
+### Security
+
+- 1.0.0 hardening pass (use-protection-please, deep re-audit; see
+  `docs/plans/use-protection-please.md`). The v1.0 gates are closed with
+  evidence except three that cannot close on day one, each written up with
+  measured numbers: overflow checks in release (H-05) and 30 days of
+  continuous fuzzing (H-27) as time-bounded waivers, and the residual-risk
+  register (H-41), all three PROPOSED and awaiting the owner's acceptance:
+  - `cargo vet`: 20/20 crates of the shipped closure certified, 0 exemptions
+    (was 15 audited / 88 exempted); enforced per PR.
+  - Miri on every published crate's suite, per PR.
+  - A daily 30-minute coverage-guided fuzz campaign per decoder entry point,
+    corpus carried between runs.
+  - `cargo deny` / `cargo audit` clean with empty ignore lists; every GitHub
+    Action pinned to a commit SHA.
+
+### Changed
+
+- The `global-alloc` feature no longer installs rusty_alloc under `cfg(miri)`,
+  so suites that inherit the feature can run under Miri (native builds are
+  unchanged).
+
 ## [0.17.4](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-common-v0.17.3...rusty_h264-common-v0.17.4) - 2026-11-23
 
 ### Other
