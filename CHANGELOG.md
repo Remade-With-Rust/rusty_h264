@@ -4,7 +4,45 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [1.0.0] - unreleased (publishes when the 1.0 release PR merges)
+
+All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
+`-accel`) move to 1.0.0 together. No public API changes.
+
+### Security
+
+- **The 1.0.0 hardening pass** (use-protection-please, deep re-audit of all
+  eight units). Per-unit status lives in each `docs/plans/use-protection-please.md`
+  and the README tables rendered from them.
+  - **`cargo vet`: 20/20 certified, 0 exemptions** (was 15 audited, 88
+    exempted). The headful viewers and their `minifb` dev-dependency moved to
+    the separate `bench/` workspace, so the codec workspace's lock is exactly
+    the shipped closure; every remaining crate is covered by an audit or a
+    trust entry, and a `vet` job enforces it per PR. Four trust entries without
+    an owner precedent are marked PROPOSED.
+  - **Miri on every published crate**, per PR (was `-common` only). The first
+    run of `rusty_h264-accel` found real UB, fixed below.
+  - **Continuous fuzzing**: `fuzz-campaign.yml` runs each decoder entry point
+    for 30 minutes daily under ASan with overflow checks, carrying the corpus
+    between runs.
+  - `cargo deny` and `cargo audit` clean with **empty ignore lists**
+    (RUSTSEC-2024-0384 left with `minifb`); `pin-project-lite` 0.2.17, yanked
+    upstream, left the lock the same way.
+  - Every GitHub Action pinned to a commit SHA (was tags).
+  - Overflow checks in release re-measured: decode 1.105x, encode 1.281x, output
+    byte-identical. Still off in `release`; the waiver (proposed) carries the
+    numbers and the compensating controls.
+
+### Fixed
+
+- **`rusty_h264-accel`: out-of-bounds pointer arithmetic in `avg_2d` (AVX2).**
+  After the last row the kernel advanced each plane pointer by a full stride,
+  past the end of any plane whose final row is shorter than the stride. That is
+  undefined behaviour even though nothing was read there; no out-of-bounds
+  load or store occurred and output never changed. Found by Miri; regression
+  test `avg2d::tests::avg_2d_last_row_tight`.
+
+## [0.17.3] - 2026-11-19
 
 ### Fixed
 

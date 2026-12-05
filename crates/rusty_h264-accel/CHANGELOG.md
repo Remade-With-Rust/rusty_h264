@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-accel-v0.17.4...rusty_h264-accel-v1.0.0) - 2026-12-04
+
+### Security
+
+- 1.0.0 hardening pass (use-protection-please, deep re-audit; see
+  `docs/plans/use-protection-please.md`). The v1.0 gates are closed with
+  evidence except three that cannot close on day one, each written up with
+  measured numbers: overflow checks in release (H-05) and 30 days of
+  continuous fuzzing (H-27) as time-bounded waivers, and the residual-risk
+  register (H-41), all three PROPOSED and awaiting the owner's acceptance:
+  - `cargo vet`: 20/20 crates of the shipped closure certified, 0 exemptions
+    (was 15 audited / 88 exempted); enforced per PR.
+  - Miri on every published crate's suite, per PR.
+  - A daily 30-minute coverage-guided fuzz campaign per decoder entry point,
+    corpus carried between runs.
+  - `cargo deny` / `cargo audit` clean with empty ignore lists; every GitHub
+    Action pinned to a commit SHA.
+
+### Fixed
+
+- `avg_2d` (AVX2): the row loop advanced each plane pointer one stride past the
+  last row, out-of-bounds pointer arithmetic (undefined behaviour) whenever a
+  plane's final row was shorter than a full stride. No out-of-bounds load or
+  store occurred and the output never changed; found by the first Miri run of
+  this crate. Row bases are now computed from the block origin; regression test
+  `avg2d::tests::avg_2d_last_row_tight`.
+
 ## [0.17.2](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-accel-v0.17.1...rusty_h264-accel-v0.17.2) - 2026-11-09
 
 ### Other

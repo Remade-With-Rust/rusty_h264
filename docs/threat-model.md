@@ -1,8 +1,20 @@
 # Threat model — rs_h264
 
-**Last reviewed**: 2026-09-07 (against the tree at v0.16.0 + the panic-elimination
-commit 8335d92). **Next review**: 2026-12-07, or at the next major feature or
+**Last reviewed**: 2026-12-04, for 1.0.0 (against the tree at v0.17.4 + the 1.0
+hardening branch). **Next review**: 2027-03-04, or at the next major feature or
 dependency change, whichever is sooner.
+
+**2026-12-04 review.** No new input surface, adversary or asset since
+2026-09-07; the model stands. What changed is the evidence behind it: the
+highest-severity class named here -- out-of-bounds access in the `-accel` SIMD
+kernels -- now runs under Miri on every PR, and that first run found one real
+instance of it (out-of-bounds *pointer arithmetic* in `avg_2d`, no access
+made; fixed, regression-tested). The production dependency surface is now
+fully certified by `cargo vet` (20 crates, 0 exemptions), and the dev-only
+`minifb` tree left the workspace entirely.
+
+Previously reviewed 2026-09-07 (against the tree at v0.16.0 + the
+panic-elimination commit 8335d92).
 
 This is a STRIDE pass over an offline video codec. The scope is deliberately
 narrow because the system is: it converts bytes to pixels and back, opens no
