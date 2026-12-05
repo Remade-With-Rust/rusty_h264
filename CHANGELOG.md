@@ -8,7 +8,9 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 
 All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
 `-accel`) move to 1.0.0 together. One breaking change: `global-alloc` is
-no longer a default feature (below); no other public API changes.
+no longer a default feature (below); one tightening: `Encoder::new` refuses
+frames above the decoder's frame-size ceiling (below); no other public API
+changes.
 
 ### Breaking
 
@@ -42,9 +44,34 @@ no longer a default feature (below); no other public API changes.
   - Overflow checks in release re-measured: decode 1.105x, encode 1.281x, output
     byte-identical. Still off in `release`; the waiver (proposed) carries the
     numbers and the compensating controls.
+  - **Overflow-checked build made cheaper (H-05 follow-up, first pass).**
+    Arithmetic the overflow-checked profile re-tested although the code had
+    already proven it is now spelled so the proof is visible or the test is
+    unnecessary, each site with its range argument in a comment and a
+    `debug_assert!`: strided row addressing in the SIMD kernels (one
+    overflow-checked bound per entry point already covers every row), the
+    CABAC engines' register arithmetic, the bi-prediction blends, the encoder's
+    whole-frame analysis sums, and macroblock geometry (`rusty_h264_common::geom`).
+    Output byte-identical in both profiles, and the unchecked build is not
+    measurably slower. Checked-vs-unchecked cost, N=20 paired: decode
+    1.130x -> 1.038x (real 720p), 1.163x -> 1.051x (synthetic); encode
+    1.309x -> 1.074x (real), 1.333x -> 1.084x (synthetic). Still above the
+    ~1-1.5% noise floor, so `overflow-checks` stays off for now.
+
+### Changed
+
+- **`rusty_h264-encoder`: `Encoder::new` refuses frames above 147,456
+  macroblocks** (`EncodeError::Unsupported("frame too large")`) -- the same
+  ceiling the decoder has always enforced on an SPS (about 4x Level 5.2's
+  MaxFS), so the encoder no longer emits streams its own decoder rejects. It
+  also bounds every whole-frame pixel sum the encoder's analysis passes take.
 
 ### Fixed
 
+- **`rusty_h264-decoder`: B-direct colocated-zero test on an `i16::MIN`
+  motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
+  (overflow-checked) on a vector of -32768; it is now a range test. No
+  conforming stream can carry such a vector, so decoded output is unchanged.
 - **`rusty_h264-accel`: out-of-bounds pointer arithmetic in `avg_2d` (AVX2).**
   After the last row the kernel advanced each plane pointer by a full stride,
   past the end of any plane whose final row is shorter than the stride. That is

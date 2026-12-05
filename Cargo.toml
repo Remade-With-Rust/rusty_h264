@@ -70,6 +70,14 @@ codegen-units = 1
 # encode **1.281x** slower (11/11, z=3.32), output byte-identical. Still too
 # costly to ship; the H-05 waiver (proposed) carries these numbers.
 #
+# FOLLOW-UP IN PROGRESS 2026-12-05 (the "proper fix" below, first pass): the
+# re-tested-arithmetic hot spots were proven and respelled, output
+# byte-identical. Measured with an in-memory driver under rusty_alloc (self-timed,
+# 1-core pin, ABBA with a null arm, N=20, against the unchanged unchecked
+# release): decode 1.130x -> 1.038x (real 720p) and 1.163x -> 1.051x
+# (synthetic); encode 1.309x -> 1.074x (real) and 1.333x -> 1.084x
+# (synthetic). Null-arm floor ~1-1.5%: not there yet, so this stays `false`.
+#
 # Why shipping without it is defensible HERE specifically, and would not be in C:
 # every crate that touches a bitstream is `#![forbid(unsafe_code)]`, so a wrapped
 # value cannot become an out-of-bounds access. It becomes a bounds-checked panic
