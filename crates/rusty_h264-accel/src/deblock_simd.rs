@@ -250,25 +250,25 @@ macro_rules! dispatch {
 /// Luma, horizontal edge (filter vertically), bS<4. `p3` points at the p3 row.
 #[inline(never)]
 pub fn deblock_luma_lt4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
-    assert!(p3.len() >= 7 * stride + 16);
+    assert!(crate::rows::fit::<7>(p3.len(), stride, 16));
     dispatch!(luma_lt4_v, luma_lt4_v_scalar, DBLK_LUMA_LT4_V, (p3, stride, alpha, beta, tc));
 }
 /// Luma, horizontal edge, bS==4.
 #[inline(never)]
 pub fn deblock_luma_eq4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(p3.len() >= 7 * stride + 16);
+    assert!(crate::rows::fit::<7>(p3.len(), stride, 16));
     dispatch!(luma_eq4_v, luma_eq4_v_scalar, DBLK_LUMA_EQ4_V, (p3, stride, alpha, beta));
 }
 /// Luma, vertical edge (filter horizontally), bS<4. `p4` points at column p3 of row 0.
 #[inline(never)]
 pub fn deblock_luma_lt4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
-    assert!(p4.len() >= 15 * stride + 8);
+    assert!(crate::rows::fit::<15>(p4.len(), stride, 8));
     dispatch!(luma_lt4_h, luma_lt4_h_scalar, DBLK_LUMA_LT4_H, (p4, stride, alpha, beta, tc));
 }
 /// Luma, vertical edge, bS==4.
 #[inline(never)]
 pub fn deblock_luma_eq4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(p4.len() >= 15 * stride + 8);
+    assert!(crate::rows::fit::<15>(p4.len(), stride, 8));
     dispatch!(luma_eq4_h, luma_eq4_h_scalar, DBLK_LUMA_EQ4_H, (p4, stride, alpha, beta));
 }
 
@@ -277,14 +277,14 @@ pub fn deblock_luma_eq4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32) {
 pub fn deblock_chroma_lt4_v(
     cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
 ) {
-    assert!(cb_p1.len() >= 3 * stride + 8 && cr_p1.len() >= 3 * stride + 8);
+    assert!(crate::rows::fit::<3>(cb_p1.len(), stride, 8) && crate::rows::fit::<3>(cr_p1.len(), stride, 8));
     chroma_lt4_v_one(cb_p1, stride, alpha, beta, tc);
     chroma_lt4_v_one(cr_p1, stride, alpha, beta, tc);
 }
 /// Chroma (both planes), horizontal edge, bS==4.
 #[inline(never)]
 pub fn deblock_chroma_eq4_v(cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(cb_p1.len() >= 3 * stride + 8 && cr_p1.len() >= 3 * stride + 8);
+    assert!(crate::rows::fit::<3>(cb_p1.len(), stride, 8) && crate::rows::fit::<3>(cr_p1.len(), stride, 8));
     chroma_eq4_v_one(cb_p1, stride, alpha, beta);
     chroma_eq4_v_one(cr_p1, stride, alpha, beta);
 }
@@ -296,14 +296,14 @@ pub fn deblock_chroma_eq4_v(cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, a
 pub fn deblock_chroma_lt4_h(
     cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
 ) {
-    assert!(cb_p1.len() >= 7 * stride + 4 && cr_p1.len() >= 7 * stride + 4);
+    assert!(crate::rows::fit::<7>(cb_p1.len(), stride, 4) && crate::rows::fit::<7>(cr_p1.len(), stride, 4));
     chroma_lt4_h_one(cb_p1, stride, alpha, beta, tc);
     chroma_lt4_h_one(cr_p1, stride, alpha, beta, tc);
 }
 /// Chroma (both planes), vertical edge, bS==4.
 #[inline(never)]
 pub fn deblock_chroma_eq4_h(cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(cb_p1.len() >= 7 * stride + 4 && cr_p1.len() >= 7 * stride + 4);
+    assert!(crate::rows::fit::<7>(cb_p1.len(), stride, 4) && crate::rows::fit::<7>(cr_p1.len(), stride, 4));
     chroma_eq4_h_one(cb_p1, stride, alpha, beta);
     chroma_eq4_h_one(cr_p1, stride, alpha, beta);
 }
@@ -575,7 +575,7 @@ mod sse2 {
     #[inline(always)]
     pub unsafe fn luma_lt4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
         let base = p3.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let ld16 = |p: *const u8| _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i));
         let st16 = |p: *mut u8, v: __m256i| {
             let pk = _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
@@ -601,8 +601,8 @@ mod sse2 {
         let base = p3.as_mut_ptr();
         let tcs = tc_lanes4_pair(tc);
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np1, np0, nq0, nq1) = lt4_core(
                 ld(r(1)), ld(r(2)), ld(r(3)), ld(r(4)), ld(r(5)), ld(r(6)),
                 a, b, if half == 0 { tcs.0 } else { tcs.1 },
@@ -616,8 +616,8 @@ mod sse2 {
         let (a, b) = (_mm_set1_epi16(alpha as i16), _mm_set1_epi16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np2, np1, np0, nq0, nq1, nq2) = eq4_core(
                 ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)),
                 ld(r(4)), ld(r(5)), ld(r(6)), ld(r(7)), a, b,
@@ -640,7 +640,7 @@ mod sse2 {
         // tc = tc0 + ap + aq can climb back to >= 0, so its `live` mask is
         // load-bearing. Removing it there fails `luma_v_matches_scalar`.
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         // chroma tc is tc0+1 and both p1/q1 are untouched, so lt4_core's p1/q1 outputs
         // are discarded; feeding p1/q1 as the p2/q2 slots keeps ap/aq inert (they only
         // gate the discarded outputs).
@@ -665,7 +665,7 @@ mod sse2 {
     pub unsafe fn chroma_eq4_v(p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
         let (a, b) = (_mm_set1_epi16(alpha as i16), _mm_set1_epi16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
         // WIN: (beta > d1) & (beta > d2) == beta > max(d1, d2). One compare and
         // one AND become one max. Both diffs are >= 0 and < 256, so signed max
@@ -730,7 +730,7 @@ mod sse2 {
             // stride multiples; the loads now do the same.
             let hb = base.add(h * 8 * stride);
             let rows: [__m128i; 8] = core::array::from_fn(|i| {
-                _mm_loadl_epi64(hb.add(i * stride) as *const __m128i)
+                _mm_loadl_epi64(crate::rows::at(hb, i, stride) as *const __m128i)
             });
             let mut v = transpose8(rows);
             // v[0] = (p3 | p2), v[1] = (p1 | p0), v[2] = (q0 | q1), v[3] = (q2 | q3)
@@ -761,8 +761,8 @@ mod sse2 {
             ]);
             for (k, w) in back.iter().enumerate() {
                 let r = k * 2;
-                _mm_storel_epi64(hb.add(r * stride) as *mut __m128i, *w);
-                _mm_storel_epi64(hb.add((r + 1) * stride) as *mut __m128i, _mm_srli_si128::<8>(*w));
+                _mm_storel_epi64(crate::rows::at(hb, r, stride) as *mut __m128i, *w);
+                _mm_storel_epi64(crate::rows::at(hb, r + 1, stride) as *mut __m128i, _mm_srli_si128::<8>(*w));
             }
         }
     }
@@ -791,7 +791,7 @@ mod sse2 {
     unsafe fn transpose_8x4(src: *const u8, stride: usize) -> (__m128i, __m128i) {
         let mut a = [_mm_setzero_si128(); 8];
         for (i, slot) in a.iter_mut().enumerate() {
-            *slot = _mm_cvtsi32_si128(src.add(i * stride).cast::<u32>().read_unaligned() as i32);
+            *slot = _mm_cvtsi32_si128(crate::rows::at(src, i, stride).cast::<u32>().read_unaligned() as i32);
         }
         let t0 = _mm_unpacklo_epi8(a[0], a[1]);
         let t1 = _mm_unpacklo_epi8(a[2], a[3]);
@@ -819,7 +819,7 @@ mod sse2 {
         let inter = _mm_unpacklo_epi8(a, _mm_srli_si128::<8>(a)); // (col1,col2) per row
         macro_rules! put {
             ($r:expr) => {
-                dst.add($r * stride + 1)
+                crate::rows::at(dst, $r, stride).add(1)
                     .cast::<u16>()
                     .write_unaligned(_mm_extract_epi16::<$r>(inter) as u16)
             };
@@ -842,7 +842,7 @@ mod sse2 {
                 2 => _mm_cvtsi128_si32(_mm_srli_si128::<8>(src)),
                 _ => _mm_cvtsi128_si32(_mm_srli_si128::<12>(src)),
             };
-            dst.add(r * stride).cast::<u32>().write_unaligned(lane as u32);
+            crate::rows::at(dst, r, stride).cast::<u32>().write_unaligned(lane as u32);
         }
     }
 
@@ -1218,8 +1218,8 @@ mod arm {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np1, np0, nq0, nq1) = lt4_core(
                 ld(r(1)), ld(r(2)), ld(r(3)), ld(r(4)), ld(r(5)), ld(r(6)),
                 a, b, tc_lanes(tc, 4, half * 2),
@@ -1233,8 +1233,8 @@ mod arm {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np2, np1, np0, nq0, nq1, nq2) = eq4_core(
                 ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)),
                 ld(r(4)), ld(r(5)), ld(r(6)), ld(r(7)), a, b,
@@ -1256,7 +1256,7 @@ mod arm {
         // load-bearing. Removing it there fails `luma_v_matches_scalar`.
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         // tcv is ALREADY tc0+1 (caller-applied); 0 marks bS==0.
         let tcv = tc_lanes(tc, 2, 0);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
@@ -1277,7 +1277,7 @@ mod arm {
     pub unsafe fn chroma_eq4_v(p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
         // WIN (NEON twin): same folded beta compare as the SSE2 path.
         let dmax = vmaxq_s16(absdiff(p1v, p0v), absdiff(q1v, q0v));
@@ -1321,7 +1321,7 @@ mod arm {
         for h in 0..2 {
             let mut a = [vdupq_n_u8(0); 8];
             for (i, slot) in a.iter_mut().enumerate() {
-                *slot = vcombine_u8(vld1_u8(src.add((h * 8 + i) * stride)), vdup_n_u8(0));
+                *slot = vcombine_u8(vld1_u8(crate::rows::at(src, h * 8 + i, stride)), vdup_n_u8(0));
             }
             let t0 = vzip1q_u8(a[0], a[1]);
             let t1 = vzip1q_u8(a[2], a[3]);
@@ -1338,7 +1338,7 @@ mod arm {
                 vreinterpretq_u8_u32(vzip2q_u32(vreinterpretq_u32_u8(u1), vreinterpretq_u32_u8(u3))),
             ];
             for (k, vk) in v.iter().enumerate() {
-                let d = dst.add((k * 2) * 16 + h * 8);
+                let d = crate::rows::at(crate::rows::at(dst, k * 2, 16), h, 8);
                 vst1_u8(d, vget_low_u8(*vk));
                 vst1_u8(d.add(16), vget_high_u8(*vk));
             }
@@ -1351,7 +1351,7 @@ mod arm {
         for h in 0..2 {
             let mut a = [vdupq_n_u8(0); 8];
             for (i, slot) in a.iter_mut().enumerate() {
-                *slot = vcombine_u8(vld1_u8(src.add(i * 16 + h * 8)), vdup_n_u8(0));
+                *slot = vcombine_u8(vld1_u8(crate::rows::at(crate::rows::at(src, i, 16), h, 8)), vdup_n_u8(0));
             }
             let t0 = vzip1q_u8(a[0], a[1]);
             let t1 = vzip1q_u8(a[2], a[3]);
@@ -1369,8 +1369,8 @@ mod arm {
             ];
             for (k, vk) in v.iter().enumerate() {
                 let r = h * 8 + k * 2;
-                vst1_u8(dst.add(r * stride), vget_low_u8(*vk));
-                vst1_u8(dst.add((r + 1) * stride), vget_high_u8(*vk));
+                vst1_u8(crate::rows::at(dst, r, stride), vget_low_u8(*vk));
+                vst1_u8(crate::rows::at(dst, r + 1, stride), vget_high_u8(*vk));
             }
         }
     }
@@ -1380,7 +1380,7 @@ mod arm {
     unsafe fn transpose_8x4(src: *const u8, stride: usize) -> (uint8x16_t, uint8x16_t) {
         let mut a = [vdupq_n_u8(0); 8];
         for (i, slot) in a.iter_mut().enumerate() {
-            let w = src.add(i * stride).cast::<u32>().read_unaligned();
+            let w = crate::rows::at(src, i, stride).cast::<u32>().read_unaligned();
             *slot = vreinterpretq_u8_u32(vsetq_lane_u32::<0>(w, vdupq_n_u32(0)));
         }
         let t0 = vzip1q_u8(a[0], a[1]);
@@ -1404,7 +1404,7 @@ mod arm {
         let inter = vreinterpretq_u16_u8(vzip1q_u8(a, hi64(a, a)));
         macro_rules! put {
             ($r:expr) => {
-                dst.add($r * stride + 1)
+                crate::rows::at(dst, $r, stride).add(1)
                     .cast::<u16>()
                     .write_unaligned(vgetq_lane_u16::<$r>(inter))
             };
@@ -1426,7 +1426,7 @@ mod arm {
             vgetq_lane_u32::<2>(r47), vgetq_lane_u32::<3>(r47),
         ];
         for (r, w) in words.into_iter().enumerate() {
-            dst.add(r * stride).cast::<u32>().write_unaligned(w);
+            crate::rows::at(dst, r, stride).cast::<u32>().write_unaligned(w);
         }
     }
 

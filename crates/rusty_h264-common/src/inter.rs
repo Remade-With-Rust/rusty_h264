@@ -11,7 +11,11 @@ use alloc::vec::Vec;
 /// Median of three values (`a + b + c − min − max`).
 #[inline]
 pub fn median3(a: i32, b: i32, c: i32) -> i32 {
-    a + b + c - a.min(b).min(c) - a.max(b).max(c)
+    // Compare-only form (H-05): the same value as `a + b + c - min - max` for
+    // every input (that sum is exact modulo 2^32 and its result, the median,
+    // always fits), with no arithmetic for the overflow-checked build to test.
+    // It was 66 overflow branches across its inlined call sites.
+    a.min(b).max(a.max(b).min(c))
 }
 
 /// A motion-vector predictor neighbor: whether the neighbor block is available

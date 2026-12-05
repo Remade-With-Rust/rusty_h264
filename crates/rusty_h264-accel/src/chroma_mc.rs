@@ -97,10 +97,10 @@ unsafe fn mc_chroma_w8_sse2(
         };
         let mut ab = pair(sp);
         for y in 0..height {
-            let cd = pair(sp.add((y + 1) * src_stride));
+            let cd = pair(crate::rows::at(sp, y + 1, src_stride));
             let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
             let r = _mm_mulhrs_epi16(v, k512);
-            _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
+            _mm_storel_epi64(crate::rows::at(dp, y, dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
             ab = cd;
         }
     }
@@ -116,14 +116,14 @@ unsafe fn mc_chroma_w8_sse2(
         let dp = dst.as_mut_ptr();
         let ld = |r: *const u8| -> __m128i { _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), z) };
         for y in 0..height {
-            let r0 = sp.add(y * src_stride);
-            let r1 = sp.add((y + 1) * src_stride);
+            let r0 = crate::rows::at(sp, y, src_stride);
+            let r1 = crate::rows::at(sp, y + 1, src_stride);
             let v = _mm_add_epi16(
                 _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
                 _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
             );
             let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
-            _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
+            _mm_storel_epi64(crate::rows::at(dp, y, dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
         }
     }
 }
@@ -157,11 +157,11 @@ unsafe fn mc_chroma_w4_sse2(
         };
         let mut ab = pair(sp);
         for y in 0..height {
-            let cd = pair(sp.add((y + 1) * src_stride));
+            let cd = pair(crate::rows::at(sp, y + 1, src_stride));
             let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
             let r = _mm_mulhrs_epi16(v, k512);
             let packed = _mm_packus_epi16(r, r);
-            dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+            crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
             ab = cd;
         }
     }
@@ -178,15 +178,15 @@ unsafe fn mc_chroma_w4_sse2(
             _mm_unpacklo_epi8(_mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32), z)
         };
         for y in 0..height {
-            let r0 = sp.add(y * src_stride);
-            let r1 = sp.add((y + 1) * src_stride);
+            let r0 = crate::rows::at(sp, y, src_stride);
+            let r1 = crate::rows::at(sp, y + 1, src_stride);
             let v = _mm_add_epi16(
                 _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
                 _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
             );
             let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
             let packed = _mm_packus_epi16(r, r);
-            dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+            crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
         }
     }
 }
@@ -207,7 +207,7 @@ unsafe fn mc_chroma_w8_neon(
     let sp = src.as_ptr();
     let dp = dst.as_mut_ptr();
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
         let r1 = r0.add(src_stride);
         let mut v = vmulq_n_u16(vmovl_u8(vld1_u8(r0)), wa);
         v = vmlaq_n_u16(v, vmovl_u8(vld1_u8(r0.add(1))), wb);
@@ -215,7 +215,7 @@ unsafe fn mc_chroma_w8_neon(
         v = vmlaq_n_u16(v, vmovl_u8(vld1_u8(r1.add(1))), wd);
         // rounding shift-right by 6 AND narrow to u8 in one op: (v + 32) >> 6.
         // Max is 16352 >> 6 == 255, so the truncating narrow cannot clip.
-        vst1_u8(dp.add(y * dst_stride), vrshrn_n_u16::<6>(v));
+        vst1_u8(crate::rows::at(dp, y, dst_stride), vrshrn_n_u16::<6>(v));
     }
 }
 
@@ -240,7 +240,7 @@ unsafe fn mc_chroma_w4_neon(
         vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(w)))
     };
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
         let r1 = r0.add(src_stride);
         let mut v = vmulq_n_u16(ld4(r0), wa);
         v = vmlaq_n_u16(v, ld4(r0.add(1)), wb);
@@ -248,7 +248,7 @@ unsafe fn mc_chroma_w4_neon(
         v = vmlaq_n_u16(v, ld4(r1.add(1)), wd);
         let narrowed = vrshrn_n_u16::<6>(v);
         let out = vget_lane_u32::<0>(vreinterpret_u32_u8(narrowed));
-        dp.add(y * dst_stride).cast::<u32>().write_unaligned(out);
+        crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(out);
     }
 }
 

@@ -219,9 +219,9 @@ mod x86 {
                 _mm256_castsi256_si128(res),
                 _mm256_extracti128_si256::<1>(res),
             );
-            let p16 = _mm_cvtepu8_epi16(_mm_loadl_epi64(pp.add(r * p_stride) as *const __m128i));
+            let p16 = _mm_cvtepu8_epi16(_mm_loadl_epi64(crate::rows::at(pp, r, p_stride) as *const __m128i));
             let s = _mm_adds_epi16(r16, p16);
-            _mm_storel_epi64(rp.add(r * r_stride) as *mut __m128i, _mm_packus_epi16(s, s));
+            _mm_storel_epi64(crate::rows::at(rp, r, r_stride) as *mut __m128i, _mm_packus_epi16(s, s));
         }
     }
 }

@@ -96,15 +96,15 @@ unsafe fn diff_row8x2(
 ) -> __m256i {
     let s = _mm_unpacklo_epi64(
         _mm_loadl_epi64(src as *const __m128i),
-        _mm_loadl_epi64(src.add(4 * ss) as *const __m128i),
+        _mm_loadl_epi64(crate::rows::at(src, 4, ss) as *const __m128i),
     );
     let pa = _mm_unpacklo_epi64(
         _mm_loadl_epi64(a as *const __m128i),
-        _mm_loadl_epi64(a.add(4 * st) as *const __m128i),
+        _mm_loadl_epi64(crate::rows::at(a, 4, st) as *const __m128i),
     );
     let pb = _mm_unpacklo_epi64(
         _mm_loadl_epi64(b as *const __m128i),
-        _mm_loadl_epi64(b.add(4 * st) as *const __m128i),
+        _mm_loadl_epi64(crate::rows::at(b, 4, st) as *const __m128i),
     );
     _mm256_sub_epi16(
         _mm256_cvtepu8_epi16(s),
@@ -142,10 +142,10 @@ pub(crate) unsafe fn satd_avg_w16(
     let mut acc = _mm256_setzero_si256();
     let mut r = 0;
     while r < h {
-        let d0 = diff_row16(src.add(r * ss), a.add(r * st), b.add(r * st));
-        let d1 = diff_row16(src.add((r + 1) * ss), a.add((r + 1) * st), b.add((r + 1) * st));
-        let d2 = diff_row16(src.add((r + 2) * ss), a.add((r + 2) * st), b.add((r + 2) * st));
-        let d3 = diff_row16(src.add((r + 3) * ss), a.add((r + 3) * st), b.add((r + 3) * st));
+        let d0 = diff_row16(crate::rows::at(src, r, ss), crate::rows::at(a, r, st), crate::rows::at(b, r, st));
+        let d1 = diff_row16(crate::rows::at(src, r + 1, ss), crate::rows::at(a, r + 1, st), crate::rows::at(b, r + 1, st));
+        let d2 = diff_row16(crate::rows::at(src, r + 2, ss), crate::rows::at(a, r + 2, st), crate::rows::at(b, r + 2, st));
+        let d3 = diff_row16(crate::rows::at(src, r + 3, ss), crate::rows::at(a, r + 3, st), crate::rows::at(b, r + 3, st));
         acc = hadamard4_abs_acc(d0, d1, d2, d3, acc);
         r += 4;
     }
@@ -166,10 +166,10 @@ pub(crate) unsafe fn satd_avg_w8(
     let mut acc = _mm256_setzero_si256();
     let mut r = 0;
     while r < h {
-        let d0 = diff_row8x2(src.add(r * ss), a.add(r * st), b.add(r * st), ss, st);
-        let d1 = diff_row8x2(src.add((r + 1) * ss), a.add((r + 1) * st), b.add((r + 1) * st), ss, st);
-        let d2 = diff_row8x2(src.add((r + 2) * ss), a.add((r + 2) * st), b.add((r + 2) * st), ss, st);
-        let d3 = diff_row8x2(src.add((r + 3) * ss), a.add((r + 3) * st), b.add((r + 3) * st), ss, st);
+        let d0 = diff_row8x2(crate::rows::at(src, r, ss), crate::rows::at(a, r, st), crate::rows::at(b, r, st), ss, st);
+        let d1 = diff_row8x2(crate::rows::at(src, r + 1, ss), crate::rows::at(a, r + 1, st), crate::rows::at(b, r + 1, st), ss, st);
+        let d2 = diff_row8x2(crate::rows::at(src, r + 2, ss), crate::rows::at(a, r + 2, st), crate::rows::at(b, r + 2, st), ss, st);
+        let d3 = diff_row8x2(crate::rows::at(src, r + 3, ss), crate::rows::at(a, r + 3, st), crate::rows::at(b, r + 3, st), ss, st);
         acc = hadamard4_abs_acc(d0, d1, d2, d3, acc);
         r += 8;
     }
@@ -195,15 +195,15 @@ unsafe fn sad_16x16_x4_avx2(
     let mut a01 = _mm256_setzero_si256();
     let mut a23 = _mm256_setzero_si256();
     for r in 0..h {
-        let s = _mm_loadu_si128(src.add(r * ss) as *const __m128i);
+        let s = _mm_loadu_si128(crate::rows::at(src, r, ss) as *const __m128i);
         let sb = _mm256_set_m128i(s, s);
         let p01 = _mm256_set_m128i(
-            _mm_loadu_si128(r1.add(r * rs) as *const __m128i),
-            _mm_loadu_si128(r0.add(r * rs) as *const __m128i),
+            _mm_loadu_si128(crate::rows::at(r1, r, rs) as *const __m128i),
+            _mm_loadu_si128(crate::rows::at(r0, r, rs) as *const __m128i),
         );
         let p23 = _mm256_set_m128i(
-            _mm_loadu_si128(r3.add(r * rs) as *const __m128i),
-            _mm_loadu_si128(r2.add(r * rs) as *const __m128i),
+            _mm_loadu_si128(crate::rows::at(r3, r, rs) as *const __m128i),
+            _mm_loadu_si128(crate::rows::at(r2, r, rs) as *const __m128i),
         );
         a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(sb, p01));
         a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(sb, p23));
@@ -236,27 +236,27 @@ unsafe fn satd_16x16_x4_avx2(
     let mut row = 0;
     while row < h {
         // Source band, loaded once for all four candidates.
-        let s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(row * ss) as *const __m128i));
-        let s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 1) * ss) as *const __m128i));
-        let s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 2) * ss) as *const __m128i));
-        let s3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 3) * ss) as *const __m128i));
+        let s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row, ss) as *const __m128i));
+        let s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 1, ss) as *const __m128i));
+        let s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 2, ss) as *const __m128i));
+        let s3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 3, ss) as *const __m128i));
         for k in 0..4 {
             let p = r[k];
             let d0 = _mm256_sub_epi16(
                 s0,
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add(row * rs) as *const __m128i)),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(p, row, rs) as *const __m128i)),
             );
             let d1 = _mm256_sub_epi16(
                 s1,
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add((row + 1) * rs) as *const __m128i)),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(p, row + 1, rs) as *const __m128i)),
             );
             let d2 = _mm256_sub_epi16(
                 s2,
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add((row + 2) * rs) as *const __m128i)),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(p, row + 2, rs) as *const __m128i)),
             );
             let d3 = _mm256_sub_epi16(
                 s3,
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add((row + 3) * rs) as *const __m128i)),
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(p, row + 3, rs) as *const __m128i)),
             );
             acc[k] = hadamard4_abs_acc(d0, d1, d2, d3, acc[k]);
         }
@@ -282,8 +282,8 @@ unsafe fn satd_8xh_x4_avx2(
         let mut s = [_mm256_setzero_si256(); 4];
         for (i, slot) in s.iter_mut().enumerate() {
             *slot = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(
-                _mm_loadl_epi64(src.add((row + i) * ss) as *const __m128i),
-                _mm_loadl_epi64(src.add((row + i + 4) * ss) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(src, row + i, ss) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(src, row + i + 4, ss) as *const __m128i),
             ));
         }
         for k in 0..4 {
@@ -291,8 +291,8 @@ unsafe fn satd_8xh_x4_avx2(
             let mut d = [_mm256_setzero_si256(); 4];
             for (i, slot) in d.iter_mut().enumerate() {
                 let c = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(
-                    _mm_loadl_epi64(p.add((row + i) * rs) as *const __m128i),
-                    _mm_loadl_epi64(p.add((row + i + 4) * rs) as *const __m128i),
+                    _mm_loadl_epi64(crate::rows::at(p, row + i, rs) as *const __m128i),
+                    _mm_loadl_epi64(crate::rows::at(p, row + i + 4, rs) as *const __m128i),
                 ));
                 *slot = _mm256_sub_epi16(s[i], c);
             }
@@ -319,8 +319,8 @@ unsafe fn satd_avg_8xh_x4_avx2(
         let mut s = [_mm256_setzero_si256(); 4];
         for (i, slot) in s.iter_mut().enumerate() {
             *slot = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(
-                _mm_loadl_epi64(src.add((row + i) * ss) as *const __m128i),
-                _mm_loadl_epi64(src.add((row + i + 4) * ss) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(src, row + i, ss) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(src, row + i + 4, ss) as *const __m128i),
             ));
         }
         for k in 0..4 {
@@ -329,12 +329,12 @@ unsafe fn satd_avg_8xh_x4_avx2(
             for (i, slot) in d.iter_mut().enumerate() {
                 let av = _mm_avg_epu8(
                     _mm_unpacklo_epi64(
-                        _mm_loadl_epi64(pa.add((row + i) * rs) as *const __m128i),
-                        _mm_loadl_epi64(pa.add((row + i + 4) * rs) as *const __m128i),
+                        _mm_loadl_epi64(crate::rows::at(pa, row + i, rs) as *const __m128i),
+                        _mm_loadl_epi64(crate::rows::at(pa, row + i + 4, rs) as *const __m128i),
                     ),
                     _mm_unpacklo_epi64(
-                        _mm_loadl_epi64(pb.add((row + i) * rs) as *const __m128i),
-                        _mm_loadl_epi64(pb.add((row + i + 4) * rs) as *const __m128i),
+                        _mm_loadl_epi64(crate::rows::at(pb, row + i, rs) as *const __m128i),
+                        _mm_loadl_epi64(crate::rows::at(pb, row + i + 4, rs) as *const __m128i),
                     ),
                 );
                 *slot = _mm256_sub_epi16(s[i], _mm256_cvtepu8_epi16(av));
@@ -437,14 +437,14 @@ unsafe fn sad_8xh_x4_avx2(
     let mut row = 0;
     while row < h {
         let s = _mm_unpacklo_epi64(
-            _mm_loadl_epi64(src.add(row * ss) as *const __m128i),
-            _mm_loadl_epi64(src.add((row + 1) * ss) as *const __m128i),
+            _mm_loadl_epi64(crate::rows::at(src, row, ss) as *const __m128i),
+            _mm_loadl_epi64(crate::rows::at(src, row + 1, ss) as *const __m128i),
         );
         let sb = _mm256_set_m128i(s, s);
         let pk = |p: *const u8| {
             _mm_unpacklo_epi64(
-                _mm_loadl_epi64(p.add(row * rs) as *const __m128i),
-                _mm_loadl_epi64(p.add((row + 1) * rs) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(p, row, rs) as *const __m128i),
+                _mm_loadl_epi64(crate::rows::at(p, row + 1, rs) as *const __m128i),
             )
         };
         let p01 = _mm256_set_m128i(pk(r[1]), pk(r[0]));
@@ -515,16 +515,16 @@ unsafe fn satd_avg_16x16_x4_avx2(
     let mut acc = [_mm256_setzero_si256(); 4];
     let mut row = 0;
     while row < h {
-        let s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add(row * ss) as *const __m128i));
-        let s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 1) * ss) as *const __m128i));
-        let s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 2) * ss) as *const __m128i));
-        let s3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.add((row + 3) * ss) as *const __m128i));
+        let s0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row, ss) as *const __m128i));
+        let s1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 1, ss) as *const __m128i));
+        let s2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 2, ss) as *const __m128i));
+        let s3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(crate::rows::at(src, row + 3, ss) as *const __m128i));
         for k in 0..4 {
             let (pa, pb) = (a[k], b[k]);
             let avg = |r: usize| {
                 _mm256_cvtepu8_epi16(_mm_avg_epu8(
-                    _mm_loadu_si128(pa.add(r * rs) as *const __m128i),
-                    _mm_loadu_si128(pb.add(r * rs) as *const __m128i),
+                    _mm_loadu_si128(crate::rows::at(pa, r, rs) as *const __m128i),
+                    _mm_loadu_si128(crate::rows::at(pb, r, rs) as *const __m128i),
                 ))
             };
             let d0 = _mm256_sub_epi16(s0, avg(row));

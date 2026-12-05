@@ -56,18 +56,25 @@ pub fn i16x16_luma_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stri
                     rec[base - 1 + y as usize * stride] as i32
                 }
             };
+            // OVERFLOW (H-05): samples are 0..=255, so |h|, |v| <= 255 * 36 =
+            // 9180, |b|, |c| <= (5 * 9180 + 32) >> 6 = 717, 0 <= a <= 8160, and
+            // every ramp value `a + b*(x-7) + c*(y-7) + 16` lies within
+            // -11_456..=19_648. Nothing here can wrap i32; the wrapping ops keep
+            // the overflow-checked build's branches out of the 256-sample ramp.
             let mut h = 0i32;
             let mut v = 0i32;
             for i in 0..8i32 {
-                h += (i + 1) * (px(8 + i as isize) - px(6 - i as isize));
-                v += (i + 1) * (py(8 + i as isize) - py(6 - i as isize));
+                h = h.wrapping_add((i + 1).wrapping_mul(px(8 + i as isize) - px(6 - i as isize)));
+                v = v.wrapping_add((i + 1).wrapping_mul(py(8 + i as isize) - py(6 - i as isize)));
             }
             let a = 16 * (px(15) + py(15));
             let b = (5 * h + 32) >> 6;
             let c = (5 * v + 32) >> 6;
+            debug_assert!(b.abs() <= 717 && c.abs() <= 717 && (0..=8160).contains(&a));
             for y in 0..16i32 {
+                let row = a.wrapping_add(c.wrapping_mul(y - 7)).wrapping_add(16);
                 for x in 0..16i32 {
-                    let p = (a + b * (x - 7) + c * (y - 7) + 16) >> 5;
+                    let p = row.wrapping_add(b.wrapping_mul(x - 7)) >> 5;
                     pred[(y * 16 + x) as usize] = p.clamp(0, 255) as u8;
                 }
             }
@@ -102,18 +109,23 @@ pub fn chroma8x8_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stride
                 rec[base - 1 + y as usize * stride] as i32
             }
         };
+        // OVERFLOW (H-05): |h|, |v| <= 255 * 10 = 2550, |b|, |c| <=
+        // (17 * 2550 + 16) >> 5 = 1355, 0 <= a <= 8160: every ramp value lies
+        // within -10_840..=19_016, so the wrapping ops never wrap.
         let mut h = 0i32;
         let mut v = 0i32;
         for i in 0..4i32 {
-            h += (i + 1) * (px(4 + i as isize) - px(2 - i as isize));
-            v += (i + 1) * (py(4 + i as isize) - py(2 - i as isize));
+            h = h.wrapping_add((i + 1).wrapping_mul(px(4 + i as isize) - px(2 - i as isize)));
+            v = v.wrapping_add((i + 1).wrapping_mul(py(4 + i as isize) - py(2 - i as isize)));
         }
         let a = 16 * (px(7) + py(7));
         let b = (17 * h + 16) >> 5;
         let c = (17 * v + 16) >> 5;
+        debug_assert!(b.abs() <= 1355 && c.abs() <= 1355 && (0..=8160).contains(&a));
         for y in 0..8i32 {
+            let row = a.wrapping_add(c.wrapping_mul(y - 3)).wrapping_add(16);
             for x in 0..8i32 {
-                let p = (a + b * (x - 3) + c * (y - 3) + 16) >> 5;
+                let p = row.wrapping_add(b.wrapping_mul(x - 3)) >> 5;
                 pred[(y * 8 + x) as usize] = p.clamp(0, 255) as u8;
             }
         }

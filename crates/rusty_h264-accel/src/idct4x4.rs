@@ -158,7 +158,7 @@ mod x86 {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(r01, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(r23, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(r23, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 
     #[inline(always)]
@@ -170,7 +170,7 @@ mod x86 {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(res, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(res, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(res, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 }
 
@@ -222,7 +222,7 @@ mod arm {
         let rp = rec.as_mut_ptr().add(r_off);
         for (k, o) in rows.iter().enumerate() {
             let res = vqmovn_s32(vrshrq_n_s32::<6>(*o));
-            add_row(res, pp.add(k * p_stride), rp.add(k * r_stride));
+            add_row(res, crate::rows::at(pp, k, p_stride), crate::rows::at(rp, k, r_stride));
         }
     }
 
@@ -231,7 +231,7 @@ mod arm {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         for k in 0..4 {
-            add_row(res, pp.add(k * p_stride), rp.add(k * r_stride));
+            add_row(res, crate::rows::at(pp, k, p_stride), crate::rows::at(rp, k, r_stride));
         }
     }
 }
@@ -450,7 +450,7 @@ mod x86_fused {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(r01, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(r23, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(r23, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 }
 
