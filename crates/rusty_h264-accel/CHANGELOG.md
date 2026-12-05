@@ -34,6 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this crate. Row bases are now computed from the block origin; regression test
   `avg2d::tests::avg_2d_last_row_tight`.
 
+- SSSE3/SSE4.1 instructions in the "SSE2" kernels without a feature check. The
+  chroma MC (`pmaddubsw`, `pmulhrsw`), luma MC rounding (`pmulhrsw`) and
+  deblocking helpers (`pabsw`, `pblendvb`, `pmovsxbw`) were reached through
+  the unconditional SSE2 dispatch, on the assumption that "the build is
+  x86-64-v3" -- true only inside this workspace. A consumer building for plain
+  x86-64 got those instructions unchecked: undefined behaviour, and an
+  illegal-instruction crash on an x86-64 CPU without SSSE3/SSE4.1 (e.g. AMD
+  K8/K10; SSE4.1 also Core 2 "Merom"). Each op is now behind
+  `cfg(target_feature = ...)` with an exact SSE2 equivalent; the v3 build is
+  unchanged. Found by Miri on the baseline build.
+
 ## [0.17.2](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-accel-v0.17.1...rusty_h264-accel-v0.17.2) - 2026-11-09
 
 ### Other

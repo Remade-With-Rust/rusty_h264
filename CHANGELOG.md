@@ -41,6 +41,15 @@ All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
   undefined behaviour even though nothing was read there; no out-of-bounds
   load or store occurred and output never changed. Found by Miri; regression
   test `avg2d::tests::avg_2d_last_row_tight`.
+- **`rusty_h264-accel`: SSSE3/SSE4.1 instructions behind an SSE2-only
+  dispatch.** Chroma MC (`pmaddubsw`/`pmulhrsw`), luma MC rounding
+  (`pmulhrsw`) and three deblocking helpers (`pabsw`, `pblendvb`, `pmovsxbw`)
+  ran unconditionally on x86-64 because "the build is x86-64-v3" -- true only
+  inside this workspace. Anyone building the published crate for plain x86-64
+  got undefined behaviour and, on a CPU without SSSE3/SSE4.1, an
+  illegal-instruction crash on the first P-frame or deblocked edge. Each op is
+  now behind `cfg(target_feature)` with an exact SSE2 equivalent; this
+  workspace's v3 build is unchanged. Found by Miri on the baseline build.
 
 ## [0.17.3] - 2026-11-19
 

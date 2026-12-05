@@ -71,29 +71,60 @@ unsafe fn mc_chroma_w8_sse2(
     height: usize,
 ) {
     use std::arch::x86_64::*;
-    // `pmaddubsw` form (kernel round 2026-09-05): the two source rows of the
-    // bilinear tap are INTERLEAVED as byte pairs (x[i], x[i+1]) and multiplied
-    // by the (wa, wb) / (wc, wd) weight pairs in one op each -- 2 madds + 1 add
-    // replace 4 `pmullw` + 3 adds and the four zero-extensions. Exact: every
-    // pair sum is <= 255 * 64 = 16320 (weights sum to 64), so the i16 result
-    // never saturates. ROW REUSE: row y+1 is loaded once and carried as next
-    // iteration's top row. `(v + 32) >> 6` is `pmulhrsw(v, 512)` exactly for
-    // v in 0..=16320.
-    let wab = _mm_set1_epi16(abcd[0] as i16 | ((abcd[1] as i16) << 8));
-    let wcd = _mm_set1_epi16(abcd[2] as i16 | ((abcd[3] as i16) << 8));
-    let k512 = _mm_set1_epi16(512);
-    let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let pair = |r: *const u8| -> __m128i {
-        _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), _mm_loadl_epi64(r.add(1) as *const __m128i))
-    };
-    let mut ab = pair(sp);
-    for y in 0..height {
-        let cd = pair(sp.add((y + 1) * src_stride));
-        let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
-        let r = _mm_mulhrs_epi16(v, k512);
-        _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
-        ab = cd;
+    // ISA NOTE (2026-12-04). `pmaddubsw`/`pmulhrsw` are SSSE3, not SSE2. They are
+    // only compiled in when the build itself enables SSSE3 (this workspace builds
+    // x86-64-v3 via .cargo/config.toml); a consumer building for the plain
+    // x86-64 baseline gets the SSE2 form below. Before this split both builds
+    // called the SSSE3 intrinsics unconditionally -- undefined behaviour, and an
+    // illegal-instruction crash on an x86-64 CPU without SSSE3. Found by Miri.
+    #[cfg(target_feature = "ssse3")]
+    {
+        // `pmaddubsw` form (kernel round 2026-09-05): the two source rows of the
+        // bilinear tap are INTERLEAVED as byte pairs (x[i], x[i+1]) and multiplied
+        // by the (wa, wb) / (wc, wd) weight pairs in one op each -- 2 madds + 1 add
+        // replace 4 `pmullw` + 3 adds and the four zero-extensions. Exact: every
+        // pair sum is <= 255 * 64 = 16320 (weights sum to 64), so the i16 result
+        // never saturates. ROW REUSE: row y+1 is loaded once and carried as next
+        // iteration's top row. `(v + 32) >> 6` is `pmulhrsw(v, 512)` exactly for
+        // v in 0..=16320.
+        let wab = _mm_set1_epi16(abcd[0] as i16 | ((abcd[1] as i16) << 8));
+        let wcd = _mm_set1_epi16(abcd[2] as i16 | ((abcd[3] as i16) << 8));
+        let k512 = _mm_set1_epi16(512);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let pair = |r: *const u8| -> __m128i {
+            _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), _mm_loadl_epi64(r.add(1) as *const __m128i))
+        };
+        let mut ab = pair(sp);
+        for y in 0..height {
+            let cd = pair(sp.add((y + 1) * src_stride));
+            let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
+            let r = _mm_mulhrs_epi16(v, k512);
+            _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
+            ab = cd;
+        }
+    }
+    #[cfg(not(target_feature = "ssse3"))]
+    {
+        // SSE2: zero-extend the four taps and `pmullw` them. Same arithmetic,
+        // same result (every product and sum is exact in i16; see above).
+        let z = _mm_setzero_si128();
+        let (wa, wb) = (_mm_set1_epi16(abcd[0] as i16), _mm_set1_epi16(abcd[1] as i16));
+        let (wc, wd) = (_mm_set1_epi16(abcd[2] as i16), _mm_set1_epi16(abcd[3] as i16));
+        let k32 = _mm_set1_epi16(32);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let ld = |r: *const u8| -> __m128i { _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), z) };
+        for y in 0..height {
+            let r0 = sp.add(y * src_stride);
+            let r1 = sp.add((y + 1) * src_stride);
+            let v = _mm_add_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
+                _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
+            );
+            let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
+            _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
+        }
     }
 }
 
@@ -107,27 +138,56 @@ unsafe fn mc_chroma_w4_sse2(
     height: usize,
 ) {
     use std::arch::x86_64::*;
-    // Same `pmaddubsw` + row-reuse shape as w8; 4-byte loads keep the read
-    // inside the 5-byte-per-row guarantee.
-    let wab = _mm_set1_epi16(abcd[0] as i16 | ((abcd[1] as i16) << 8));
-    let wcd = _mm_set1_epi16(abcd[2] as i16 | ((abcd[3] as i16) << 8));
-    let k512 = _mm_set1_epi16(512);
-    let sp = src.as_ptr();
-    let dp = dst.as_mut_ptr();
-    let pair = |r: *const u8| -> __m128i {
-        _mm_unpacklo_epi8(
-            _mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32),
-            _mm_cvtsi32_si128(r.add(1).cast::<u32>().read_unaligned() as i32),
-        )
-    };
-    let mut ab = pair(sp);
-    for y in 0..height {
-        let cd = pair(sp.add((y + 1) * src_stride));
-        let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
-        let r = _mm_mulhrs_epi16(v, k512);
-        let packed = _mm_packus_epi16(r, r);
-        dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
-        ab = cd;
+    // ISA NOTE: as in `mc_chroma_w8_sse2` -- the SSSE3 form only when the build
+    // enables SSSE3, the SSE2 form otherwise.
+    #[cfg(target_feature = "ssse3")]
+    {
+        // Same `pmaddubsw` + row-reuse shape as w8; 4-byte loads keep the read
+        // inside the 5-byte-per-row guarantee.
+        let wab = _mm_set1_epi16(abcd[0] as i16 | ((abcd[1] as i16) << 8));
+        let wcd = _mm_set1_epi16(abcd[2] as i16 | ((abcd[3] as i16) << 8));
+        let k512 = _mm_set1_epi16(512);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let pair = |r: *const u8| -> __m128i {
+            _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32),
+                _mm_cvtsi32_si128(r.add(1).cast::<u32>().read_unaligned() as i32),
+            )
+        };
+        let mut ab = pair(sp);
+        for y in 0..height {
+            let cd = pair(sp.add((y + 1) * src_stride));
+            let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
+            let r = _mm_mulhrs_epi16(v, k512);
+            let packed = _mm_packus_epi16(r, r);
+            dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+            ab = cd;
+        }
+    }
+    #[cfg(not(target_feature = "ssse3"))]
+    {
+        let z = _mm_setzero_si128();
+        let (wa, wb) = (_mm_set1_epi16(abcd[0] as i16), _mm_set1_epi16(abcd[1] as i16));
+        let (wc, wd) = (_mm_set1_epi16(abcd[2] as i16), _mm_set1_epi16(abcd[3] as i16));
+        let k32 = _mm_set1_epi16(32);
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // 4-byte loads: the 4-wide caller guarantees only 5 readable bytes a row.
+        let ld = |r: *const u8| -> __m128i {
+            _mm_unpacklo_epi8(_mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32), z)
+        };
+        for y in 0..height {
+            let r0 = sp.add(y * src_stride);
+            let r1 = sp.add((y + 1) * src_stride);
+            let v = _mm_add_epi16(
+                _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
+                _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
+            );
+            let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
+            let packed = _mm_packus_epi16(r, r);
+            dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+        }
     }
 }
 

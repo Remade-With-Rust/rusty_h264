@@ -184,11 +184,17 @@ mod x86 {
 
     /// `clip((v + 16) >> 5)` for 8 i16 lanes -> 8 packed u8. `packus` does the clip.
     /// `(v + 16) >> 5` == `pmulhrsw(v, 1024)` exactly for every tap value
-    /// (-2550..=10710): one SSSE3 op for the add+shift pair (the build is
-    /// x86-64-v3, so SSSE3 is a compile-time baseline here).
+    /// (-2550..=10710): one SSSE3 op for the add+shift pair -- but ONLY when the
+    /// build enables SSSE3 (this workspace builds x86-64-v3). A plain x86-64
+    /// build takes the SSE2 add + arithmetic shift. Until 2026-12-04 the SSSE3
+    /// op was called unconditionally: undefined behaviour, and an
+    /// illegal-instruction crash on a CPU without SSSE3 (found by Miri).
     #[inline]
         unsafe fn round_shift_pack(v: __m128i) -> __m128i {
+        #[cfg(target_feature = "ssse3")]
         let r = _mm_mulhrs_epi16(v, _mm_set1_epi16(1024));
+        #[cfg(not(target_feature = "ssse3"))]
+        let r = _mm_srai_epi16::<5>(_mm_add_epi16(v, _mm_set1_epi16(16)));
         _mm_packus_epi16(r, _mm_setzero_si128())
     }
 

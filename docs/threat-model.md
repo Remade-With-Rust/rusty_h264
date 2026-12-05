@@ -9,7 +9,10 @@ dependency change, whichever is sooner.
 highest-severity class named here -- out-of-bounds access in the `-accel` SIMD
 kernels -- now runs under Miri on every PR, and that first run found one real
 instance of it (out-of-bounds *pointer arithmetic* in `avg_2d`, no access
-made; fixed, regression-tested). The production dependency surface is now
+made; fixed, regression-tested), and on the plain x86-64 build a second:
+SSSE3/SSE4.1 instructions behind an SSE2-only dispatch -- an illegal-instruction
+crash (DoS) for any consumer on a CPU without them, reachable from any P-frame.
+Fixed with SSE2 equivalents. The production dependency surface is now
 fully certified by `cargo vet` (20 crates, 0 exemptions), and the dev-only
 `minifb` tree left the workspace entirely.
 

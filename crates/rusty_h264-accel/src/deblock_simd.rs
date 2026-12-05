@@ -34,8 +34,19 @@
 //! `-4*255 - 255 = -1275`. Everything fits `i16` with room to spare, so all lanes stay
 //! 16-bit and the final `packus` performs the `clip1` for free.
 //!
-//! SSE2 only — no `_mm_abs_epi16` (SSSE3); `|x|` is `max(x, -x)`, which SSE2 has for
-//! signed 16-bit.
+//! ## ISA (corrected 2026-12-04)
+//!
+//! The x86 module is named `sse2` and the dispatch takes it unconditionally,
+//! because SSE2 is the x86-64 baseline. A later kernel round reached for three
+//! newer ops -- `pabsw` (SSSE3), `pblendvb` and `pmovsxbw` (SSE4.1) -- reasoning
+//! that "the build is x86-64-v3". That holds only inside this workspace (its
+//! `.cargo/config.toml`); a consumer building the published crate for plain
+//! x86-64 got those instructions with no feature check: undefined behaviour,
+//! and an illegal-instruction crash on a CPU without them. Each one is now
+//! behind `cfg(target_feature = ...)` with an SSE2 equivalent (`|x|` as
+//! `max(x, -x)`, select as and/andnot/or, sign extension as unpack + `psraw`),
+//! so the v3 build is unchanged and the baseline build is SSE2 only, as this
+//! note always said. Found by Miri on the baseline build.
 
 // ---------------------------------------------------------------------------------
 // Scalar reference — mirrors the §8.7.2 per-line filters exactly, plus the tc<0
@@ -337,8 +348,18 @@ mod sse2 {
     /// |a - b| for signed 16-bit lanes, SSE2-only (no `_mm_abs_epi16`).
     #[inline(always)]
     unsafe fn absdiff(a: __m128i, b: __m128i) -> __m128i {
-        // SSSE3 `pabsw`: 2 ops instead of sub + neg + max (the build is x86-64-v3).
-        _mm_abs_epi16(_mm_sub_epi16(a, b))
+        // SSSE3 `pabsw`: 2 ops instead of sub + neg + max -- only when the build
+        // enables SSSE3 (this workspace builds x86-64-v3); SSE2 otherwise. See
+        // the module's ISA note.
+        #[cfg(target_feature = "ssse3")]
+        {
+            _mm_abs_epi16(_mm_sub_epi16(a, b))
+        }
+        #[cfg(not(target_feature = "ssse3"))]
+        {
+            let d = _mm_sub_epi16(a, b);
+            _mm_max_epi16(d, _mm_sub_epi16(_mm_setzero_si128(), d))
+        }
     }
     /// `v.clamp(-t, t)`
     #[inline(always)]
@@ -348,8 +369,16 @@ mod sse2 {
     /// select(mask, a, b) — mask lanes are all-ones or all-zero.
     #[inline(always)]
     unsafe fn sel(mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
-        // SSE4.1 `pblendvb`: one op for and/andnot/or (mask lanes are all-ones or zero).
-        _mm_blendv_epi8(b, a, mask)
+        // SSE4.1 `pblendvb`: one op for and/andnot/or (mask lanes are all-ones or
+        // zero) -- only when the build enables SSE4.1; SSE2 otherwise.
+        #[cfg(target_feature = "sse4.1")]
+        {
+            _mm_blendv_epi8(b, a, mask)
+        }
+        #[cfg(not(target_feature = "sse4.1"))]
+        {
+            _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b))
+        }
     }
 
     /// The eight lanes' worth of lt4 luma filtering. Returns the four updated rows.
@@ -452,6 +481,21 @@ mod sse2 {
     }
 
     /// Expand `tc[4]` to 8 i16 lanes, `per` columns per group, starting at group `g0`.
+    /// Sign-extend the low bytes of `v` to i16 lanes (`pmovsxbw`, SSE4.1, when
+    /// the build enables it; the SSE2 unpack + arithmetic shift otherwise --
+    /// the callers use only the low four lanes).
+    #[inline(always)]
+    unsafe fn sext_lo4_i8(v: __m128i) -> __m128i {
+        #[cfg(target_feature = "sse4.1")]
+        {
+            _mm_cvtepi8_epi16(v)
+        }
+        #[cfg(not(target_feature = "sse4.1"))]
+        {
+            _mm_srai_epi16::<8>(_mm_unpacklo_epi8(v, v))
+        }
+    }
+
     #[inline(always)]
     unsafe fn tc_lanes(tc: &[i8; 4], per: usize, g0: usize) -> __m128i {
         // In registers (kernel round 2026-09-05): the [i16; 8] round trip through
@@ -461,7 +505,7 @@ mod sse2 {
             _mm_unpacklo_epi64(_mm_set1_epi16(tc[g0] as i16), _mm_set1_epi16(tc[g0 + 1] as i16))
         } else {
             // per == 2: [t0,t0,t1,t1,t2,t2,t3,t3] from the four sign-extended bytes.
-            let x = _mm_cvtepi8_epi16(_mm_cvtsi32_si128(i32::from_le_bytes([tc[0] as u8, tc[1] as u8, tc[2] as u8, tc[3] as u8])));
+            let x = sext_lo4_i8(_mm_cvtsi32_si128(i32::from_le_bytes([tc[0] as u8, tc[1] as u8, tc[2] as u8, tc[3] as u8])));
             _mm_unpacklo_epi16(x, x)
         }
     }
@@ -476,7 +520,7 @@ mod sse2 {
     /// three unpacks for both halves.
     #[inline(always)]
     unsafe fn tc_lanes4_pair(tc: &[i8; 4]) -> (__m128i, __m128i) {
-        let x = _mm_cvtepi8_epi16(_mm_cvtsi32_si128(i32::from_le_bytes([
+        let x = sext_lo4_i8(_mm_cvtsi32_si128(i32::from_le_bytes([
             tc[0] as u8, tc[1] as u8, tc[2] as u8, tc[3] as u8,
         ])));
         let d = _mm_unpacklo_epi16(x, x); // [t0,t0,t1,t1,t2,t2,t3,t3]

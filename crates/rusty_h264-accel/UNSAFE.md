@@ -41,6 +41,21 @@ pointer may only ever be formed inside its allocation**, so row bases are
 `origin.add(r * stride)` for `r < h`, never a running `p = p.add(stride)` that
 outlives the loop.
 
+**Second correction (2026-12-04): the ISA obligation.** Obligation 1 below says
+the target feature is "established by `is_x86_feature_detected!`". For the
+`sse2` deblock module, chroma MC and the luma-MC rounding helper it was not:
+they are dispatched unconditionally because SSE2 is the x86-64 baseline, but a
+later kernel round put SSSE3 (`pabsw`, `pmaddubsw`, `pmulhrsw`) and SSE4.1
+(`pblendvb`, `pmovsxbw`) ops in them, justified as "the build is x86-64-v3".
+That is true only inside this workspace (`.cargo/config.toml`); the published
+crate built for plain x86-64 executed them unchecked -- UB, and SIGILL on a CPU
+without those extensions. Miri found it on the baseline build. Each op is now
+behind `cfg(target_feature = ...)` with an exact SSE2 equivalent, so the rule
+is: **an unconditionally dispatched kernel may use only what the build's own
+target features guarantee** -- `cfg(target_feature)`, never an assumption about
+how someone else compiles the crate. CI's Miri matrix runs the baseline build
+to keep it that way.
+
 The safety obligation is therefore always the same two-part one:
 
 1. **The target feature is present.** Established by `is_x86_feature_detected!`
