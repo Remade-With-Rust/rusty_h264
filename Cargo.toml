@@ -74,9 +74,16 @@ codegen-units = 1
 # re-tested-arithmetic hot spots were proven and respelled, output
 # byte-identical. Measured with an in-memory driver under rusty_alloc (self-timed,
 # 1-core pin, ABBA with a null arm, N=20, against the unchanged unchecked
-# release): decode 1.130x -> 1.038x (real 720p) and 1.163x -> 1.051x
-# (synthetic); encode 1.309x -> 1.074x (real) and 1.333x -> 1.084x
-# (synthetic). Null-arm floor ~1-1.5%: not there yet, so this stays `false`.
+# release). CORRECTED the same day: those first figures came from a driver
+# built WITHOUT this workspace's .cargo/config.toml (no x86-64-v3), so they
+# were not the shipped build. Re-measured with the workspace rustflags, after
+# the encoder speed ops (SATD_CALLS out of release, AVX2 subsampled SAD, the
+# skip gate, the lookahead revisit skip), checked head vs the pre-PR unchecked
+# release: encode ~parity to +3% (real 1.019x 12/20 then 1.041x 16/20;
+# synthetic 0.986x 9/20 then 1.027x 16/20), decode +3-4% (real 1.040x 14/20
+# and 1.036x 15/20; synthetic 1.030x 15/20 and 1.038x 13/20). The box was
+# loaded (null arm off by up to 5% in places), so encode is not resolvable as
+# above or below the floor; decode is above it. This stays `false`.
 #
 # Why shipping without it is defensible HERE specifically, and would not be in C:
 # every crate that touches a bitstream is `#![forbid(unsafe_code)]`, so a wrapped

@@ -53,10 +53,14 @@ changes.
     CABAC engines' register arithmetic, the bi-prediction blends, the encoder's
     whole-frame analysis sums, and macroblock geometry (`rusty_h264_common::geom`).
     Output byte-identical in both profiles, and the unchecked build is not
-    measurably slower. Checked-vs-unchecked cost, N=20 paired: decode
-    1.130x -> 1.038x (real 720p), 1.163x -> 1.051x (synthetic); encode
-    1.309x -> 1.074x (real), 1.333x -> 1.084x (synthetic). Still above the
-    ~1-1.5% noise floor, so `overflow-checks` stays off for now.
+    measurably slower. Plus encoder speed ops that pay for the rest:
+    the `mbtree_satd_calls` counter is profile-only now (it was a contended
+    atomic per lookahead candidate), an AVX2 subsampled SAD for the
+    global-motion / bi-residual probes, a whole-MB SAD gate in the P_Skip
+    free check, and a revisit skip in the lookahead diamond -- all
+    byte-identical. Checked head vs the pre-PR unchecked release, workspace
+    build flags, N=20 paired: encode about parity (+-3%, inside a loaded
+    box's noise), decode still +3-4%, so `overflow-checks` stays off for now.
 
 ### Changed
 
