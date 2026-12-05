@@ -1,4 +1,4 @@
-### In The Wild with 238,209 Active Installs
+### In The Wild with 239,378 Active Installs
 > [RAG Converter](https://ragconverter.com) uses `rusty_h264` for decoding, in wasm too.
 > It makes personal and work files AI-readable without them leaving the machine:
 > the whole conversion runs as WebAssembly in the browser tab, with nothing
