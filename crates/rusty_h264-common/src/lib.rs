@@ -2,12 +2,12 @@
 //!
 //! # Global allocator
 //!
-//! The `global-alloc` feature (on by **default**) installs [`rusty_alloc`] as the
-//! process-wide allocator so measured and shipped routes share one allocator.
+//! The opt-in `global-alloc` feature installs [`rusty_alloc`] as the
+//! process-wide allocator, the allocator this codec is measured under.
 //!
-//! `#[global_allocator]` is process-wide (exactly one per program). Downstream
-//! crates that declare their own allocator should depend on this crate with
-//! `default-features = false` (then re-enable `asm` / other features as needed).
+//! It is **off by default** (since 1.0.0): `#[global_allocator]` is
+//! process-wide (exactly one per program), and a library must not choose it
+//! for the program that uses it. Enable `global-alloc` from a binary only.
 //!
 //! This crate is the foundation both the encoder and decoder sit on. It is
 //! `#![forbid(unsafe_code)]`: the bit-twiddling core of an H.264 codec is

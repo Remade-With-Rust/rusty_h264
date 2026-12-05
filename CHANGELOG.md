@@ -7,7 +7,17 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 ## [1.0.0] - unreleased (publishes when the 1.0 release PR merges)
 
 All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
-`-accel`) move to 1.0.0 together. No public API changes.
+`-accel`) move to 1.0.0 together. One breaking change: `global-alloc` is
+no longer a default feature (below); no other public API changes.
+
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
 
 ### Security
 

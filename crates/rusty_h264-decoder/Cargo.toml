@@ -14,19 +14,20 @@ keywords = ["h264", "avc", "video", "codec", "decoder"]
 categories = ["multimedia::video", "multimedia::encoding"]
 
 [dependencies]
-# No default features: `global-alloc` is this crate's (and the facade's) default;
-# `std` rides on this crate's own `std` feature.
+# No default features: `std` and `asm` ride on this crate's own features;
+# `global-alloc` is opt-in.
 rusty_h264-common = { workspace = true, default-features = false }
 
 [features]
 # Bring-up symbol trace for the CABAC engine (`RH_CABAC_TRACE=1`): a per-bin
 # test + print arm, compiled out of the shipping decoder.
 cabac-trace = []
-# rusty_alloc AND the SIMD kernels on by default (asm default since 2026-08-27,
-# audit finding X2: `cargo test/bench -p rusty_h264-decoder` used to silently
-# exercise the scalar path). The facade disables these defaults and re-enables
-# via its own `global-alloc`/`asm`. Scalar arm: `--no-default-features`.
-default = ["std", "global-alloc", "asm"]
+# The SIMD kernels on by default (since 2026-08-27, audit finding X2:
+# `cargo test/bench -p rusty_h264-decoder` used to silently exercise the scalar
+# path). `global-alloc` is opt-in since 1.0.0; this crate's own tests, examples
+# and benches get rusty_alloc through the dev-dependency below.
+# Scalar arm: `--no-default-features`.
+default = ["std", "asm"]
 # `std`: frame-level multithreading (`decode_stream_threaded`, the EDC worker),
 # the `RS_H264_*` knobs and the debug dumps. Without it the crate is `no_std` +
 # `alloc`: the serial decoder, one thread, every knob at its default. Needs
@@ -51,6 +52,10 @@ knobs = ["rusty_h264-common/knobs"]
 census = ["rusty_h264-common/census"]
 
 [dev-dependencies]
+# Tests, examples and benches run under rusty_alloc, the allocator the codec
+# ships and is measured with (CLAUDE.md house rule); a dev-dependency never
+# reaches a downstream build, so the library itself stays allocator-neutral.
+rusty_h264-common = { workspace = true, default-features = false, features = ["global-alloc"] }
 # Used only by the fuzz test to generate valid seed streams to mutate.
 rusty_h264-encoder = { workspace = true, features = ["std"] }
 # The two headful viewers (`sim_sxs`, `sim_oppy`) moved to `bench/examples/`

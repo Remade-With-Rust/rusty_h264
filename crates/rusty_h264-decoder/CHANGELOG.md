@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-decoder-v0.17.4...rusty_h264-decoder-v1.0.0) - 2026-12-04
 
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+
 ### Security
 
 - 1.0.0 hardening pass (use-protection-please, deep re-audit; see

@@ -33,16 +33,16 @@ libm = { version = "0.2", optional = true }
 once_cell = { version = "1", default-features = false, features = ["race", "alloc"] }
 
 [features]
-# `global-alloc` AND `asm` are on by default (asm default since 2026-08-27: the
-# scalar-by-default codec crates were audit finding X2 — every per-crate build,
-# test and bench silently measured the scalar path). Downstream consumers who
-# install their own `#[global_allocator]` or want the pure-scalar codec should
-# depend with `default-features = false` (and opt back in as needed).
-default = ["std", "global-alloc", "asm"]
+# `asm` is on by default (since 2026-08-27: the scalar-by-default codec crates
+# were audit finding X2 — every per-crate build, test and bench silently
+# measured the scalar path). `global-alloc` is OFF by default since 1.0.0: a
+# library must not choose a downstream program's allocator. Binaries opt in.
+default = ["std", "asm"]
 # `std`: the stage profiler's clock and stderr prints. Without it the crate is
 # `no_std` + `alloc`.
 std = []
-# Install `rusty_alloc` as the process-wide allocator.
+# Install `rusty_alloc` as the process-wide allocator. Opt-in, for binaries
+# (the CLI, benches, examples) that want the allocator this codec is measured on.
 global-alloc = ["dep:rusty_alloc-api"]
 # Portable Rust SIMD kernels (x86-64 SSE2/AVX2, aarch64 NEON) — no assembler.
 asm = ["dep:rusty_h264-accel"]

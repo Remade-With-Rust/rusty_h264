@@ -17,8 +17,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# Same allocator as the shipped CLI (`rusty_alloc` via rusty_h264-common default).
-rusty_h264-common = { path = "../crates/rusty_h264-common" }
+# Same allocator as the shipped CLI: `rusty_alloc`, opted into explicitly
+# (`global-alloc` is no longer a library default as of 1.0.0).
+rusty_h264-common = { path = "../crates/rusty_h264-common", features = ["global-alloc"] }
 rusty_h264 = { path = "../crates/rusty_h264" }
 
 [dev-dependencies]
