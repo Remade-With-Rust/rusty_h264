@@ -167,6 +167,11 @@ fn mc_satd(
     mv: (i32, i32),
 ) -> i64 {
     SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // H-05: bounded geometry (`geom`), so the window tests and offsets below
+    // carry no overflow tests. `bs` is a block size (8 or 16).
+    use crate::{geom, MAX_SAMPLE_DIM};
+    let (cw, ch) = (geom(cw, MAX_SAMPLE_DIM), geom(ch, MAX_SAMPLE_DIM));
+    let (bx0, by0, bs) = (geom(bx0, MAX_SAMPLE_DIM), geom(by0, MAX_SAMPLE_DIM), geom(bs, 16));
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block

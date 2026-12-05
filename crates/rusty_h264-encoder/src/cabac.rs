@@ -213,9 +213,18 @@ impl CabacEncoder {
 
     /// EncodeDecision (§9.3.4.3.1) — code one context-adaptive bin and update the model.
     pub fn encode_decision(&mut self, ctx_idx: usize, bin: u32) {
+        // OVERFLOW (H-05): the register arithmetic of the bin coders is spelled
+        // `wrapping_*` and the renorm shifts masked because each operation is
+        // exact by the field invariants: `range` is in 256..=510 between symbols
+        // (so `range - lps`, lps <= 240, cannot borrow), the renorm shift is at
+        // most 6 (every LPS range is >= 6), `queue` is negative between symbols
+        // and grows by at most 7 per symbol before the slow path rebases it, so
+        // `low` stays below 2^50, and `bins` counts bins. The overflow-checked
+        // build would otherwise test every one of them on every bin.
+        //
         // Counted first so each path can END in the slow-path call: a tail
         // call needs no saved register and no stack frame (V5 brick 2).
-        self.bins += 1;
+        self.bins = self.bins.wrapping_add(1);
         // H-18: ONE bounds-checked slot borrow for the read AND the write-back
         // (was up to three separate indexings per bin). V5 brick 2: the slot
         // is the packed byte, so the table rows it indexes need no check.
@@ -226,13 +235,14 @@ impl CabacEncoder {
         #[cfg(feature = "prometheus-telemetry")]
         crate::telemetry::record(ctx_idx as u16, (s >> 1) as u8, (s & 1) as u8, bin as u8);
         let [lps, shift] = CTX_LPS[s][((self.range >> 6) & 3) as usize];
-        let range = self.range - lps as u32;
+        let shift = shift & 7; // <= 6 by the table; the mask is the proof
+        let range = self.range.wrapping_sub(lps as u32);
         if bin != (s & 1) as u32 {
             // LPS: the range becomes `lps` (>= 6), renormalised in one shift.
             *slot = CTX_NEXT[s][1];
-            self.low = (self.low + range as u64) << shift;
+            self.low = self.low.wrapping_add(range as u64) << shift;
             self.range = (lps as u32) << shift;
-            self.queue += shift as i32;
+            self.queue = self.queue.wrapping_add(shift as i32);
             if self.queue >= self.trigger {
                 self.slow();
             }
@@ -242,7 +252,7 @@ impl CabacEncoder {
             if range < 256 {
                 self.low <<= 1;
                 self.range = range << 1;
-                self.queue += 1;
+                self.queue = self.queue.wrapping_add(1);
                 if self.queue >= self.trigger {
                     self.slow();
                 }
@@ -254,15 +264,16 @@ impl CabacEncoder {
 
     /// EncodeBypass (§9.3.4.3.2) — code one equiprobable bin (no context).
     pub fn encode_bypass(&mut self, bin: u32) {
+        // Same invariants as `encode_decision` (H-05): nothing here can wrap.
         self.low <<= 1;
         if bin != 0 {
-            self.low += self.range as u64;
+            self.low = self.low.wrapping_add(self.range as u64);
         }
-        self.queue += 1;
+        self.queue = self.queue.wrapping_add(1);
         if self.queue >= self.trigger {
             self.slow();
         }
-        self.bins += 1;
+        self.bins = self.bins.wrapping_add(1);
     }
 
     /// Code `n` bypass bins of `val`, MSB first (unsigned bypass strings) — the
