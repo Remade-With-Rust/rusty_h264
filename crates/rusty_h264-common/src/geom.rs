@@ -24,11 +24,16 @@ pub const MAX_SAMPLE_DIM: usize = MAX_MB_DIM * 16;
 /// realistic padding; < 2^22).
 pub const MAX_STRIDE: usize = MAX_SAMPLE_DIM + 1024;
 
-/// `v.min(max)`: a no-op for every geometry value it is applied to, which
-/// makes the value's range visible to the optimiser. The `debug_assert!` keeps
-/// the claim that it is a no-op tested.
+/// `v & mask`, `mask` the all-ones value just covering `max`: a no-op for every
+/// geometry value it is applied to (each is `<= max`), which makes the value's
+/// range visible to the optimiser. The `debug_assert!` keeps the claim that it
+/// is a no-op tested.
+///
+/// A mask, not `v.min(max)`: callers pass a constant `max`, so this is ONE
+/// `and` -- the `min` form's compare + `cmov` measured as a small cost in the
+/// unchecked build on the per-neighbour lookups, where it buys nothing.
 #[inline(always)]
 pub fn geom(v: usize, max: usize) -> usize {
     debug_assert!(v <= max, "geometry value {v} above its ceiling {max}");
-    v.min(max)
+    v & ((max + 1).next_power_of_two() - 1)
 }

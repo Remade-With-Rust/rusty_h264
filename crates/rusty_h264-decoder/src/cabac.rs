@@ -171,6 +171,9 @@ pub type Ctx = [u8; 512];
 // the overflow test the checked profile would add to each bin (several per
 // bin, ~150M bins per 1080p clip) proved nothing the invariants do not:
 //
+// (Shifts use `wrapping_shl`, whose amount masking is exactly what the
+// unchecked build does anyway: zero cost there, no shift test when checked.)
+//
 // * `range` is in `256..=510` between bins (renorm restores it), so
 //   `range - lps` (`lps <= 240`) and `range - 2` cannot borrow, and
 //   `leading_zeros(range) - 23` (range in `2..=510` after the subtraction) is
@@ -212,7 +215,7 @@ impl Engine {
             None => refill_tail(data, self.byte_pos),
         };
         // insert shift in 2..=9 (cnt < REFILL_AT): see the H-05 note above.
-        self.low |= (v as u64) << ((OFF as i32).wrapping_sub(32).wrapping_sub(self.cnt) as u32 & 63);
+        self.low |= (v as u64).wrapping_shl((OFF as i32).wrapping_sub(32).wrapping_sub(self.cnt) as u32);
         // `byte_pos` counts bytes consumed: reaching 2^64 would take 2^62
         // refills, so the add cannot wrap (H-05: no per-refill test).
         self.byte_pos = self.byte_pos.wrapping_add(4);
@@ -226,9 +229,12 @@ impl Engine {
     #[inline(always)]
     fn renorm(&mut self, data: &[u8]) {
         // n in 0..=7 (range in 2..=510 here): see the H-05 note above.
-        let n = self.range.leading_zeros().wrapping_sub(23) & 31;
-        self.range <<= n;
-        self.low <<= n;
+        // `wrapping_shl` is the plain shift the unchecked build emits (its
+        // amount masking is a no-op for n <= 7), minus the checked build's
+        // shift-amount test -- so this costs nothing in either profile.
+        let n = self.range.leading_zeros().wrapping_sub(23);
+        self.range = self.range.wrapping_shl(n);
+        self.low = self.low.wrapping_shl(n);
         self.cnt = self.cnt.wrapping_sub(n as i32);
         if self.cnt < REFILL_AT {
             self.refill(data);

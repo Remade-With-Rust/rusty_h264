@@ -235,13 +235,14 @@ impl CabacEncoder {
         #[cfg(feature = "prometheus-telemetry")]
         crate::telemetry::record(ctx_idx as u16, (s >> 1) as u8, (s & 1) as u8, bin as u8);
         let [lps, shift] = CTX_LPS[s][((self.range >> 6) & 3) as usize];
-        let shift = shift & 7; // <= 6 by the table; the mask is the proof
         let range = self.range.wrapping_sub(lps as u32);
         if bin != (s & 1) as u32 {
-            // LPS: the range becomes `lps` (>= 6), renormalised in one shift.
+            // LPS: the range becomes `lps` (>= 6), renormalised in one shift
+            // (<= 6 by the table; `wrapping_shl` = the unchecked build's plain
+            // shift, without the checked build's shift-amount test).
             *slot = CTX_NEXT[s][1];
-            self.low = self.low.wrapping_add(range as u64) << shift;
-            self.range = (lps as u32) << shift;
+            self.low = self.low.wrapping_add(range as u64).wrapping_shl(shift as u32);
+            self.range = (lps as u32).wrapping_shl(shift as u32);
             self.queue = self.queue.wrapping_add(shift as i32);
             if self.queue >= self.trigger {
                 self.slow();

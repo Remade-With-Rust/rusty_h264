@@ -1291,9 +1291,9 @@ impl FrameDecoder {
     /// `slice_first_mb == 0`, so this is always true and prediction is unchanged.
     #[inline]
     fn nbr_in_slice(&self, nbx: usize, nby: usize) -> bool {
-        // H-05: macroblock coordinates bounded (`geom`), so no overflow test.
-        geom(nby, MAX_MB_DIM) * geom(self.mb_w, MAX_MB_DIM) + geom(nbx, MAX_MB_DIM)
-            >= self.slice_first_mb
+        // H-05: the width bounded (`geom`); callers that range-test their
+        // coordinates first (the neighbour lookups) then need no overflow test.
+        nby * geom(self.mb_w, MAX_MB_DIM) + nbx >= self.slice_first_mb
     }
 
     /// Whether the neighbor 4×4 block at `(nbx, nby)` may contribute to intra
@@ -5912,27 +5912,29 @@ impl FrameDecoder {
         pby: isize,
         pwb: isize,
     ) -> ([MvNeighbor; 3], [MvNeighbor; 3]) {
-        // H-05: bounded widths (`geom`) and bounded block coordinates (callers
-        // pass a block of the current macroblock, so |pbx|, |pby| <= 4 *
-        // MAX_MB_DIM + 4): every index below is provably far inside isize.
+        // H-05: bounded widths (`geom`, applied once here). `get2` is a nested
+        // fn inlined ALWAYS -- as a closure the checked build outlined it, and
+        // out of line it could not see these bounds -- so after its range
+        // tests `by * w4 + bx` is provably small and carries no overflow test,
+        // with no per-lookup cost in the unchecked build.
         let (w4, h4) = (
             (geom(self.mb_w, MAX_MB_DIM) * 4) as isize,
             (geom(self.mb_h, MAX_MB_DIM) * 4) as isize,
         );
-        const B: isize = (MAX_MB_DIM * 4 + 4) as isize;
-        let (pbx, pby, pwb) = (pbx.clamp(-B, B), pby.clamp(-B, B), pwb.clamp(-B, B));
-        let get2 = |bx: isize, by: isize| -> (MvNeighbor, MvNeighbor) {
-            // The index is formed from `geom`-bounded parts: this closure is
-            // not always inlined, and out of line it cannot see the bounds of
-            // the captured `w4` (H-05).
-            const M4: usize = MAX_MB_DIM * 4;
-            let gidx = || geom(by as usize, M4) * geom(w4 as usize, M4) + geom(bx as usize, M4);
+        #[inline(always)]
+        fn get2(
+            this: &FrameDecoder,
+            w4: isize,
+            h4: isize,
+            bx: isize,
+            by: isize,
+        ) -> (MvNeighbor, MvNeighbor) {
             if bx < 0
                 || by < 0
                 || bx >= w4
                 || by >= h4
-                || !self.coded_y.get(gidx()).copied().unwrap_or(false)
-                || !self.nbr_in_slice(bx as usize / 4, by as usize / 4)
+                || !this.coded_y.get((by * w4 + bx) as usize).copied().unwrap_or(false)
+                || !this.nbr_in_slice(bx as usize / 4, by as usize / 4)
             {
                 (MvNeighbor::NONE, MvNeighbor::NONE)
             } else {
@@ -5941,12 +5943,12 @@ impl FrameDecoder {
                 // its own panic path. `MvNeighbor::NONE` is the established
                 // "no such neighbour" value, so the fallible form degrades into
                 // the branch directly above it.
-                let idx = gidx();
+                let idx = (by * w4 + bx) as usize;
                 match (
-                    self.mv_y.get(idx),
-                    self.ref_idx_y.get(idx),
-                    self.mv1.get(idx),
-                    self.ref_idx1.get(idx),
+                    this.mv_y.get(idx),
+                    this.ref_idx_y.get(idx),
+                    this.mv1.get(idx),
+                    this.ref_idx1.get(idx),
                 ) {
                     (Some(&m0), Some(&r0), Some(&m1), Some(&r1)) => (
                         MvNeighbor {
@@ -5963,15 +5965,15 @@ impl FrameDecoder {
                     _ => (MvNeighbor::NONE, MvNeighbor::NONE),
                 }
             }
-        };
-        let (a0, a1) = get2(pbx - 1, pby);
-        let (b0, b1) = get2(pbx, pby - 1);
-        let (mut c0, mut c1) = get2(pbx + pwb, pby - 1);
+        }
+        let (a0, a1) = get2(self, w4, h4, pbx - 1, pby);
+        let (b0, b1) = get2(self, w4, h4, pbx, pby - 1);
+        let (mut c0, mut c1) = get2(self, w4, h4, pbx + pwb, pby - 1);
         if !c0.available {
             // The C fallback is position-driven (topright unavailable ⇒
             // topleft), so both lists fall back together — same decision the
             // two per-list gathers made independently.
-            let t = get2(pbx - 1, pby - 1);
+            let t = get2(self, w4, h4, pbx - 1, pby - 1);
             c0 = t.0;
             c1 = t.1;
         }
@@ -6058,9 +6060,7 @@ impl FrameDecoder {
             let Some(col) = self.refs1.first() else {
                 return false;
             };
-            // H-05: bounded block coordinates and grid width (`geom`).
-            let idx = geom(by, MAX_MB_DIM * 4) * geom(self.col_w4, MAX_MB_DIM * 4)
-                + geom(bx, MAX_MB_DIM * 4);
+            let idx = by * self.col_w4 + bx;
             let (cref, cmv) = match col.ref_idx.get(idx) {
                 Some(&r0) if r0 >= 0 => match col.mv.get(idx) {
                     Some(&m) => (r0, m),
@@ -6085,9 +6085,7 @@ impl FrameDecoder {
             let Some(col) = self.refs1.first() else {
                 return false;
             };
-            // H-05: bounded block coordinates and grid width (`geom`).
-            let idx = geom(by, MAX_MB_DIM * 4) * geom(self.col_w4, MAX_MB_DIM * 4)
-                + geom(bx, MAX_MB_DIM * 4);
+            let idx = by * self.col_w4 + bx;
             // `.get` on EVERY parallel array, not a length test on one of them.
             // The `idx >= ref_idx.len()` guard proved nothing about `mv`,
             // `ref_idx1` or `mv1` — separate Vecs with independent lengths — so
@@ -10888,8 +10886,8 @@ fn residual_block_eng<const RP: usize, const N: usize>(
     while m != 0 {
         // `m != 0`, so leading_zeros is in 0..=63 and `63 - lz == lz ^ 63`: the
         // XOR form has no borrow for the overflow-checked build to test (H-05).
-        let i = (m.leading_zeros() ^ 63) as usize & 63;
-        m &= !(1u64 << i);
+        let i = (m.leading_zeros() ^ 63) as usize;
+        m &= !1u64.wrapping_shl(i as u32);
         let mut level = 1 + e.decode_decision(data, ctx, one + c1) as i32;
         if level == 2 {
             // OVERFLOW (H-05): `cabac_ueg_level` returns at most 12 + 2^17
