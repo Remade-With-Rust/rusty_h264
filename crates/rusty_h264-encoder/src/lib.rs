@@ -138,6 +138,8 @@ pub mod prometheus_telemetry {
 /// Lookahead candidate evaluations so far (mb-tree cost instrument, H-36) — a
 /// deterministic stand-in for wall time, which this box cannot measure at the
 /// precision the content effect needs. `reset` before an encode, read after.
+/// Counts only when built with the `profile` feature (it reads 0 otherwise):
+/// the counter is a shared atomic on the lookahead's hottest path.
 pub fn mbtree_satd_calls() -> u64 {
     mbtree::SATD_CALLS.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -2181,8 +2183,13 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
             let rbase = ((y as isize + dy) * w as isize + dx) as usize;
             let crow = &cur[cbase + 16..cbase + w - 16];
             let rrow = &rf[rbase + 16..rbase + w - 16];
-            // every 8th sample: the first of each 8-chunk (`zip().step_by(8)`
-            // measured slower -- its `nth` does not fold)
+            // every 8th sample of the row: the SIMD subsampled SAD where the
+            // accel kernels are built, else the first of each 8-chunk
+            #[cfg(accel)]
+            {
+                s = s.wrapping_add(rusty_h264_accel::sad_stride8(crow, rrow) as u64);
+            }
+            #[cfg(not(accel))]
             for (c, r) in crow.chunks(8).zip(rrow.chunks(8)) {
                 s = s.wrapping_add((c[0] as i32 - r[0] as i32).unsigned_abs() as u64);
             }

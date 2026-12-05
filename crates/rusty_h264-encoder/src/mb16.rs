@@ -6443,6 +6443,28 @@ impl FrameEncoder {
             let mut dct = Align16([0i16; 64]);
             let ff = rusty_h264_common::transform::quant_dz_ff(qp, 6);
             let mf = &rusty_h264_common::transform::QUANT_MF_OH[qp as usize];
+            // Whole-MB gate (the scalar arm's bound, applied up front): every
+            // 4x4 coefficient satisfies |C| <= 4 * SAD(block) <= 4 * SAD(MB), and
+            // a level is zero iff |C| < ceil(65536 / mf) - ff, so
+            // 4 * SAD(MB) < min_p(ceil8[p] - ff[p]) proves all 64 levels zero
+            // from one psadbw SAD instead of four DCT + quant passes. A
+            // sufficient condition of the exact test: same answer, always.
+            {
+                let ceil8 = &rusty_h264_common::transform::CEIL_65536_MF[qp as usize];
+                let mut t_min = i32::MAX;
+                for p in 0..8 {
+                    t_min = t_min.min(ceil8[p] - ff[p] as i32);
+                }
+                let sad = rusty_h264_accel::sad_16x16(
+                    &sy[mb_y * 16 * self.cw + mb_x * 16..],
+                    self.cw,
+                    pred_y,
+                    16,
+                );
+                if 4 * sad < t_min {
+                    return true;
+                }
+            }
             for &(qx, qy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
                 rusty_h264_accel::dct_four_t4(
                     &mut dct.0,

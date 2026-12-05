@@ -300,7 +300,12 @@ fn global_mc_residual(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
             let rbase = ((y as isize + dy) * cw as isize + dx) as usize;
             let crow = &sy[cbase + 16..cbase + cw - 16];
             let rrow = &ref_y[rbase + 16..rbase + cw - 16];
-            // every 8th sample: the first of each 8-chunk (see gop_bi_residual)
+            // every 8th sample (see gop_bi_residual)
+            #[cfg(accel)]
+            {
+                s = s.wrapping_add(rusty_h264_accel::sad_stride8(crow, rrow) as u64);
+            }
+            #[cfg(not(accel))]
             for (c, r) in crow.chunks(8).zip(rrow.chunks(8)) {
                 s = s.wrapping_add((c[0] as i32 - r[0] as i32).unsigned_abs() as u64);
             }

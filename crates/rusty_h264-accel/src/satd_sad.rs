@@ -657,6 +657,79 @@ sad_fn!(sad_8x16, 8, 16);
 // (the B2 full-pel phase of every P_8x8 partition) ran a scalar row loop.
 sad_fn!(sad_8x8, 8, 8);
 
+/// Scalar oracle of [`sad_stride8`].
+pub fn sad_stride8_scalar(a: &[u8], b: &[u8]) -> u32 {
+    // the first sample of each 8-chunk (`zip().step_by(8)` does not fold)
+    a.chunks(8).zip(b.chunks(8)).map(|(x, y)| x[0].abs_diff(y[0]) as u32).sum()
+}
+
+/// `Σ |a[8k] - b[8k]|` over every `k` with `8k < min(a.len(), b.len())`: the
+/// subsampled SAD of the encoder's global-motion / bi-residual probes, which
+/// read every 8th pixel of a row. AVX2 takes 32 bytes per step (four samples:
+/// byte lanes 0/8/16/24 of `|a - b|`, masked, then `vpsadbw`); the tail and
+/// non-AVX2 targets take the scalar form. Exact integer sums: identical.
+pub fn sad_stride8(a: &[u8], b: &[u8]) -> u32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (s, done) = {
+        let blocks = n / 32;
+        // SAFETY: `blocks * 32 <= n` bytes of both slices are read; AVX2 is
+        // enabled for this compilation.
+        (unsafe { x86_avx2_stride8::sum(a.as_ptr(), b.as_ptr(), blocks) }, blocks * 32)
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let (s, done) = (0u32, 0usize);
+    s + sad_stride8_scalar(&a[done..], &b[done..])
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod x86_avx2_stride8 {
+    use std::arch::x86_64::*;
+    /// Σ over `blocks` 32-byte blocks of `|a - b|` at byte lanes 0, 8, 16, 24.
+    /// Each block adds at most 4 * 255, so the u64 lanes never overflow and
+    /// the u32 total stays below 2^32 for any `blocks < 2^22`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum(a: *const u8, b: *const u8, blocks: usize) -> u32 {
+        let mask = _mm256_set1_epi64x(0xff);
+        let zero = _mm256_setzero_si256();
+        let mut acc = _mm256_setzero_si256();
+        let (mut pa, mut pb) = (a, b);
+        for i in 0..blocks {
+            if i > 0 {
+                pa = pa.add(32);
+                pb = pb.add(32);
+            }
+            let va = _mm256_loadu_si256(pa as *const __m256i);
+            let vb = _mm256_loadu_si256(pb as *const __m256i);
+            let d = _mm256_sub_epi8(_mm256_max_epu8(va, vb), _mm256_min_epu8(va, vb));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_and_si256(d, mask), zero));
+        }
+        let lo = _mm256_castsi256_si128(acc);
+        let hi = _mm256_extracti128_si256::<1>(acc);
+        let t = _mm_add_epi64(lo, hi);
+        let t = _mm_add_epi64(t, _mm_unpackhi_epi64(t, t));
+        _mm_cvtsi128_si64(t) as u32
+    }
+}
+
+#[cfg(test)]
+mod stride8_tests {
+    #[test]
+    fn sad_stride8_matches_scalar() {
+        let mut st = 0x1234_5678u64;
+        let mut r = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 100, 257, 1248] {
+            let a: Vec<u8> = (0..n).map(|_| r()).collect();
+            let b: Vec<u8> = (0..n + 3).map(|_| r()).collect();
+            assert_eq!(super::sad_stride8(&a, &b), super::sad_stride8_scalar(&a, &b), "n={n}");
+        }
+    }
+}
+
 /// Scalar oracle of [`sad_avg`]: `sum |s - ((a + b + 1) >> 1)|`.
 pub fn sad_avg_scalar(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: usize) -> i32 {
     let mut t = 0i32;

@@ -166,6 +166,10 @@ fn mc_satd(
     bs: usize,
     mv: (i32, i32),
 ) -> i64 {
+    // Counted only under the `profile` feature: in a shipped build this shared
+    // atomic was a `lock xadd` per lookahead candidate, contended across the
+    // per-GOP encoder threads (~5% of encode samples multi-threaded).
+    #[cfg(feature = "profile")]
     SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // H-05: bounded geometry (`geom`), so the window tests and offsets below
     // carry no overflow tests. `bs` is a block size (8 or 16).
@@ -258,12 +262,33 @@ fn inter_cost(
     }
     // `max_step` bounds the initial diamond hop: 8 for a from-scratch search, small
     // (2) for the hybrid's full-res refine around an already-good coarse MV.
+    // REVISITS SKIPPED, decision-identical: a point already evaluated has cost
+    // >= the current `best` (it either lost to the best of its time or became
+    // it, and `best` only decreases), so `s < best` can never fire for it again.
+    // The diamond re-probes every point it just left (the reverse direction
+    // after each move, and the terminating rounds), so those probes are pure
+    // repeat work. A full table just stops recording (probes then run as before).
+    let mut seen = [(0i32, 0i32); 48];
+    let mut n_seen = 0usize;
+    for mv in [(0, 0), seed] {
+        if n_seen < seen.len() && !seen[..n_seen].contains(&mv) {
+            seen[n_seen] = mv;
+            n_seen += 1;
+        }
+    }
     let mut step = max_step;
     while step >= 1 {
         loop {
             let mut moved = false;
             for &(dx, dy) in &[(step, 0), (-step, 0), (0, step), (0, -step)] {
                 let mv = (best_mv.0 + dx * 4, best_mv.1 + dy * 4); // quarter-pel units
+                if seen[..n_seen].contains(&mv) {
+                    continue;
+                }
+                if n_seen < seen.len() {
+                    seen[n_seen] = mv;
+                    n_seen += 1;
+                }
                 let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv);
                 if s < best {
                     best = s;
