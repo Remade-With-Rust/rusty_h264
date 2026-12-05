@@ -158,7 +158,7 @@ mod x86 {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(r01, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(r23, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(r23, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 
     #[inline(always)]
@@ -170,7 +170,7 @@ mod x86 {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(res, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(res, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(res, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 }
 
@@ -222,7 +222,7 @@ mod arm {
         let rp = rec.as_mut_ptr().add(r_off);
         for (k, o) in rows.iter().enumerate() {
             let res = vqmovn_s32(vrshrq_n_s32::<6>(*o));
-            add_row(res, pp.add(k * p_stride), rp.add(k * r_stride));
+            add_row(res, crate::rows::at(pp, k, p_stride), crate::rows::at(rp, k, r_stride));
         }
     }
 
@@ -231,7 +231,7 @@ mod arm {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         for k in 0..4 {
-            add_row(res, pp.add(k * p_stride), rp.add(k * r_stride));
+            add_row(res, crate::rows::at(pp, k, p_stride), crate::rows::at(rp, k, r_stride));
         }
     }
 }
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn idct4x4_add_matches_scalar() {
         let mut seed = 7u32;
-        for trial in 0..4000 {
+        for trial in 0..crate::test_rounds(4000) {
             // Magnitude ladder: small residuals, dequant-sized, then i16-overflowing.
             let mag: i32 = [4, 64, 1024, 40_000, 300_000][trial % 5];
             let mut co = [0i32; 16];
@@ -450,7 +450,7 @@ mod x86_fused {
         let pp = pred.as_ptr().add(p_off);
         let rp = rec.as_mut_ptr().add(r_off);
         add2rows(r01, pp, pp.add(p_stride), rp, rp.add(r_stride));
-        add2rows(r23, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+        add2rows(r23, crate::rows::at(pp, 2, p_stride), crate::rows::at(pp, 3, p_stride), crate::rows::at(rp, 2, r_stride), crate::rows::at(rp, 3, r_stride));
     }
 }
 
@@ -463,7 +463,7 @@ mod fused_tests {
     }
     fn run<const AC: bool>() {
         let mut seed = 99u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) {
             let mag: i32 = [3, 40, 700, 30_000][trial % 4];
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
@@ -499,7 +499,7 @@ mod fused_tests {
     /// it on this host, so it is called directly here.
     fn run_composed<const AC: bool>() {
         let mut seed = 4242u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) {
             let mag: i32 = [3, 40, 700, 30_000][trial % 4];
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
@@ -618,7 +618,7 @@ mod dc_tests {
     #[test]
     fn luma_dc_from_scan_matches_scalar() {
         let mut seed = 3u32;
-        for trial in 0..3000 {
+        for trial in 0..crate::test_rounds(3000) as i32 {
             let mut scan = [0i32; 16];
             for c in scan.iter_mut() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

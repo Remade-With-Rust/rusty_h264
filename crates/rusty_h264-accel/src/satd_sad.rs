@@ -104,12 +104,16 @@ pub(crate) mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn diff8x2(a: *const u8, b: *const u8, sa: usize, sb: usize) -> __m256i {
+        // Row r+4 as four single-stride steps: no `4 * sa` product for the
+        // overflow-checked build to test on every call (H-05).
+        let a4 = a.add(sa).add(sa).add(sa).add(sa);
+        let b4 = b.add(sb).add(sb).add(sb).add(sb);
         let lo = _mm_unpacklo_epi64(
             _mm_loadl_epi64(a as *const __m128i),
-            _mm_loadl_epi64(a.add(4 * sa) as *const __m128i));
+            _mm_loadl_epi64(a4 as *const __m128i));
         let hi = _mm_unpacklo_epi64(
             _mm_loadl_epi64(b as *const __m128i),
-            _mm_loadl_epi64(b.add(4 * sb) as *const __m128i));
+            _mm_loadl_epi64(b4 as *const __m128i));
         _mm256_sub_epi16(_mm256_cvtepu8_epi16(lo), _mm256_cvtepu8_epi16(hi))
     }
 
@@ -126,34 +130,55 @@ pub(crate) mod x86 {
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn satd_w16(a: *const u8, sa: usize, b: *const u8, sb: usize, h: usize) -> i32 {
+        // Row pointers advance one stride per row instead of `a.add(r * sa)`:
+        // the same addresses, with no `r * sa` products for the overflow-checked
+        // build to test (H-05). Never advanced past the last row read.
         let mut acc = _mm256_setzero_si256();
+        let (mut pa, mut pb) = (a, b);
         let mut r = 0;
         while r < h {
+            let (pa1, pb1) = (pa.add(sa), pb.add(sb));
+            let (pa2, pb2) = (pa1.add(sa), pb1.add(sb));
+            let (pa3, pb3) = (pa2.add(sa), pb2.add(sb));
             acc = crate::x86_asm::satd_avg::hadamard4_abs_acc(
-                diff16(a.add(r * sa), b.add(r * sb)),
-                diff16(a.add((r + 1) * sa), b.add((r + 1) * sb)),
-                diff16(a.add((r + 2) * sa), b.add((r + 2) * sb)),
-                diff16(a.add((r + 3) * sa), b.add((r + 3) * sb)),
+                diff16(pa, pb),
+                diff16(pa1, pb1),
+                diff16(pa2, pb2),
+                diff16(pa3, pb3),
                 acc,
             );
             r += 4;
+            if r < h {
+                pa = pa3.add(sa);
+                pb = pb3.add(sb);
+            }
         }
         finish(acc)
     }
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn satd_w8(a: *const u8, sa: usize, b: *const u8, sb: usize, h: usize) -> i32 {
+        // Incremental row pointers, as in `satd_w16` (H-05).
         let mut acc = _mm256_setzero_si256();
+        let (mut pa, mut pb) = (a, b);
         let mut r = 0;
         while r < h {
+            let (pa1, pb1) = (pa.add(sa), pb.add(sb));
+            let (pa2, pb2) = (pa1.add(sa), pb1.add(sb));
+            let (pa3, pb3) = (pa2.add(sa), pb2.add(sb));
             acc = crate::x86_asm::satd_avg::hadamard4_abs_acc(
-                diff8x2(a.add(r * sa), b.add(r * sb), sa, sb),
-                diff8x2(a.add((r + 1) * sa), b.add((r + 1) * sb), sa, sb),
-                diff8x2(a.add((r + 2) * sa), b.add((r + 2) * sb), sa, sb),
-                diff8x2(a.add((r + 3) * sa), b.add((r + 3) * sb), sa, sb),
+                diff8x2(pa, pb, sa, sb),
+                diff8x2(pa1, pb1, sa, sb),
+                diff8x2(pa2, pb2, sa, sb),
+                diff8x2(pa3, pb3, sa, sb),
                 acc,
             );
             r += 8;
+            if r < h {
+                // rows r+4..r+7 were read by diff8x2's upper half; next band is r+8
+                pa = pa3.add(sa).add(sa).add(sa).add(sa).add(sa);
+                pb = pb3.add(sb).add(sb).add(sb).add(sb).add(sb);
+            }
         }
         finish(acc)
     }
@@ -163,8 +188,13 @@ pub(crate) mod x86 {
     #[inline]
     pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> i32 {
         let mut acc = _mm_setzero_si128();
+        let (mut pa, mut pb) = (a, b);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            if r > 0 {
+                // incremental row pointers: no `r * sa` product (H-05)
+                pa = pa.add(sa);
+                pb = pb.add(sb);
+            }
             if w == 16 {
                 acc = _mm_add_epi32(acc, _mm_sad_epu8(
                     _mm_loadu_si128(pa as *const __m128i), _mm_loadu_si128(pb as *const __m128i)));
@@ -186,8 +216,14 @@ pub(crate) mod x86 {
         s: *const u8, ss: usize, a: *const u8, b: *const u8, rs: usize, w: usize, h: usize,
     ) -> i32 {
         let mut acc = _mm_setzero_si128();
+        let (mut ps, mut pa, mut pb) = (s, a, b);
         for r in 0..h {
-            let (ps, pa, pb) = (s.add(r * ss), a.add(r * rs), b.add(r * rs));
+            if r > 0 {
+                // incremental row pointers: no `r * ss` / `r * rs` products (H-05)
+                ps = ps.add(ss);
+                pa = pa.add(rs);
+                pb = pb.add(rs);
+            }
             let (vs, va, vb) = if w == 16 {
                 (_mm_loadu_si128(ps as *const __m128i), _mm_loadu_si128(pa as *const __m128i),
                  _mm_loadu_si128(pb as *const __m128i))
@@ -210,13 +246,21 @@ pub(crate) mod x86 {
         a: *const u8, sa: usize, b0: *const u8, sb: usize, step: usize, n: usize,
         w: usize, h: usize, out: *mut i32,
     ) {
+        // `bi` walks the candidates one `step` at a time (no `i * step`, H-05).
+        let mut bi = b0;
         if w == 16 {
             for i in 0..n {
-                *out.add(i) = satd_w16(a, sa, b0.add(i * step), sb, h);
+                if i > 0 {
+                    bi = bi.add(step);
+                }
+                *out.add(i) = satd_w16(a, sa, bi, sb, h);
             }
         } else {
             for i in 0..n {
-                *out.add(i) = satd_w8(a, sa, b0.add(i * step), sb, h);
+                if i > 0 {
+                    bi = bi.add(step);
+                }
+                *out.add(i) = satd_w8(a, sa, bi, sb, h);
             }
         }
     }
@@ -229,8 +273,12 @@ pub(crate) mod x86 {
     pub unsafe fn sum_sq16x16(a: *const u8, sa: usize) -> (u32, u32) {
         let z = _mm_setzero_si128();
         let (mut sum, mut sq) = (_mm_setzero_si128(), _mm_setzero_si128());
+        let mut pa = a;
         for r in 0..16 {
-            let v = _mm_loadu_si128(a.add(r * sa) as *const __m128i);
+            if r > 0 {
+                pa = pa.add(sa); // incremental row pointer (H-05)
+            }
+            let v = _mm_loadu_si128(pa as *const __m128i);
             sum = _mm_add_epi64(sum, _mm_sad_epu8(v, z));
             let (lo, hi) = (_mm_unpacklo_epi8(v, z), _mm_unpackhi_epi8(v, z));
             sq = _mm_add_epi32(sq, _mm_add_epi32(_mm_madd_epi16(lo, lo), _mm_madd_epi16(hi, hi)));
@@ -254,9 +302,9 @@ pub(crate) mod x86 {
     pub unsafe fn satd4x4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> i32 {
         let ld = |p: *const u8| _mm_cvtsi32_si128((p as *const i32).read_unaligned());
         let a01 = _mm_unpacklo_epi32(ld(a), ld(a.add(sa)));
-        let a23 = _mm_unpacklo_epi32(ld(a.add(2 * sa)), ld(a.add(3 * sa)));
+        let a23 = _mm_unpacklo_epi32(ld(crate::rows::at(a, 2, sa)), ld(crate::rows::at(a, 3, sa)));
         let b01 = _mm_unpacklo_epi32(ld(b), ld(b.add(sb)));
-        let b23 = _mm_unpacklo_epi32(ld(b.add(2 * sb)), ld(b.add(3 * sb)));
+        let b23 = _mm_unpacklo_epi32(ld(crate::rows::at(b, 2, sb)), ld(crate::rows::at(b, 3, sb)));
         let d01 = _mm_sub_epi16(_mm_cvtepu8_epi16(a01), _mm_cvtepu8_epi16(b01));
         let d23 = _mm_sub_epi16(_mm_cvtepu8_epi16(a23), _mm_cvtepu8_epi16(b23));
         // Vertical: (r0±r2 | r1±r3), then (r0+r2)±(r1+r3) | (r0-r2)±(r1-r3).
@@ -293,8 +341,13 @@ pub(crate) mod x86 {
     pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
         let z = _mm_setzero_si128();
         let mut acc = _mm_setzero_si128();
+        let (mut pa, mut pb) = (a, b);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            if r > 0 {
+                // incremental row pointers: no `r * sa` product (H-05)
+                pa = pa.add(sa);
+                pb = pb.add(sb);
+            }
             if w == 16 {
                 let va = _mm_loadu_si128(pa as *const __m128i);
                 let vb = _mm_loadu_si128(pb as *const __m128i);
@@ -377,8 +430,8 @@ mod arm {
     unsafe fn satd_band8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> i32 {
         let r0 = diff8(a, b);
         let r1 = diff8(a.add(sa), b.add(sb));
-        let r2 = diff8(a.add(2 * sa), b.add(2 * sb));
-        let r3 = diff8(a.add(3 * sa), b.add(3 * sb));
+        let r2 = diff8(crate::rows::at(a, 2, sa), crate::rows::at(b, 2, sb));
+        let r3 = diff8(crate::rows::at(a, 3, sa), crate::rows::at(b, 3, sb));
         let (v0, v1, v2, v3) = butterfly(r0, r1, r2, r3);
         let (t0, t1, t2, t3) = transpose_pair(v0, v1, v2, v3);
         let (h0, h1, h2, h3) = butterfly(t0, t1, t2, t3);
@@ -398,8 +451,8 @@ mod arm {
         let mut total = 0;
         let mut r = 0;
         while r < h {
-            total += satd_band8(a.add(r * sa), sa, b.add(r * sb), sb);
-            total += satd_band8(a.add(r * sa + 8), sa, b.add(r * sb + 8), sb);
+            total += satd_band8(crate::rows::at(a, r, sa), sa, crate::rows::at(b, r, sb), sb);
+            total += satd_band8(crate::rows::at(a, r, sa).add(8), sa, crate::rows::at(b, r, sb).add(8), sb);
             r += 4;
         }
         total
@@ -411,7 +464,7 @@ mod arm {
         let mut total = 0;
         let mut r = 0;
         while r < h {
-            total += satd_band8(a.add(r * sa), sa, b.add(r * sb), sb);
+            total += satd_band8(crate::rows::at(a, r, sa), sa, crate::rows::at(b, r, sb), sb);
             r += 4;
         }
         total
@@ -421,8 +474,13 @@ mod arm {
     #[target_feature(enable = "neon")]
     pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> i32 {
         let mut acc = vdupq_n_u32(0);
+        let (mut pa, mut pb) = (a, b);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            if r > 0 {
+                // incremental row pointers: no `r * sa` product (H-05)
+                pa = pa.add(sa);
+                pb = pb.add(sb);
+            }
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
                 acc = vpadalq_u16(acc, vpaddlq_u8(d));
@@ -439,8 +497,14 @@ mod arm {
         s: *const u8, ss: usize, a: *const u8, b: *const u8, rs: usize, w: usize, h: usize,
     ) -> i32 {
         let mut acc = vdupq_n_u32(0);
+        let (mut ps, mut pa, mut pb) = (s, a, b);
         for r in 0..h {
-            let (ps, pa, pb) = (s.add(r * ss), a.add(r * rs), b.add(r * rs));
+            if r > 0 {
+                // incremental row pointers: no `r * ss` / `r * rs` products (H-05)
+                ps = ps.add(ss);
+                pa = pa.add(rs);
+                pb = pb.add(rs);
+            }
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(ps), vrhaddq_u8(vld1q_u8(pa), vld1q_u8(pb)));
                 acc = vpadalq_u16(acc, vpaddlq_u8(d));
@@ -456,7 +520,7 @@ mod arm {
     pub unsafe fn sum_sq16x16(a: *const u8, sa: usize) -> (u32, u32) {
         let (mut s, mut q) = (vdupq_n_u32(0), vdupq_n_u32(0));
         for r in 0..16 {
-            let v = vld1q_u8(a.add(r * sa));
+            let v = vld1q_u8(crate::rows::at(a, r, sa));
             s = vpadalq_u16(s, vpaddlq_u8(v));
             q = vpadalq_u16(q, vmull_u8(vget_low_u8(v), vget_low_u8(v)));
             q = vpadalq_u16(q, vmull_u8(vget_high_u8(v), vget_high_u8(v)));
@@ -473,7 +537,7 @@ mod arm {
             vcreate_u8(lo | (hi << 32))
         };
         let d01 = vreinterpretq_s16_u16(vsubl_u8(ld2(a, sa), ld2(b, sb)));
-        let d23 = vreinterpretq_s16_u16(vsubl_u8(ld2(a.add(2 * sa), sa), ld2(b.add(2 * sb), sb)));
+        let d23 = vreinterpretq_s16_u16(vsubl_u8(ld2(crate::rows::at(a, 2, sa), sa), ld2(crate::rows::at(b, 2, sb), sb)));
         let s = vaddq_s16(d01, d23);
         let t = vsubq_s16(d01, d23);
         let u = vcombine_s16(vget_low_s16(s), vget_low_s16(t));
@@ -495,8 +559,13 @@ mod arm {
     /// u16 by `vmull` (<= 65,025), pairwise-accumulated into u32.
     pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
         let mut acc = vdupq_n_u32(0);
+        let (mut pa, mut pb) = (a, b);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            if r > 0 {
+                // incremental row pointers: no `r * sa` product (H-05)
+                pa = pa.add(sa);
+                pb = pb.add(sb);
+            }
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
                 acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(d), vget_low_u8(d)));
@@ -587,6 +656,79 @@ sad_fn!(sad_8x16, 8, 16);
 // existed (`_mm_loadl_epi64`), but no 8x8 wrapper did, so the encoder's 8x8 SAD
 // (the B2 full-pel phase of every P_8x8 partition) ran a scalar row loop.
 sad_fn!(sad_8x8, 8, 8);
+
+/// Scalar oracle of [`sad_stride8`].
+pub fn sad_stride8_scalar(a: &[u8], b: &[u8]) -> u32 {
+    // the first sample of each 8-chunk (`zip().step_by(8)` does not fold)
+    a.chunks(8).zip(b.chunks(8)).map(|(x, y)| x[0].abs_diff(y[0]) as u32).sum()
+}
+
+/// `Σ |a[8k] - b[8k]|` over every `k` with `8k < min(a.len(), b.len())`: the
+/// subsampled SAD of the encoder's global-motion / bi-residual probes, which
+/// read every 8th pixel of a row. AVX2 takes 32 bytes per step (four samples:
+/// byte lanes 0/8/16/24 of `|a - b|`, masked, then `vpsadbw`); the tail and
+/// non-AVX2 targets take the scalar form. Exact integer sums: identical.
+pub fn sad_stride8(a: &[u8], b: &[u8]) -> u32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (s, done) = {
+        let blocks = n / 32;
+        // SAFETY: `blocks * 32 <= n` bytes of both slices are read; AVX2 is
+        // enabled for this compilation.
+        (unsafe { x86_avx2_stride8::sum(a.as_ptr(), b.as_ptr(), blocks) }, blocks * 32)
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let (s, done) = (0u32, 0usize);
+    s + sad_stride8_scalar(&a[done..], &b[done..])
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod x86_avx2_stride8 {
+    use std::arch::x86_64::*;
+    /// Σ over `blocks` 32-byte blocks of `|a - b|` at byte lanes 0, 8, 16, 24.
+    /// Each block adds at most 4 * 255, so the u64 lanes never overflow and
+    /// the u32 total stays below 2^32 for any `blocks < 2^22`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum(a: *const u8, b: *const u8, blocks: usize) -> u32 {
+        let mask = _mm256_set1_epi64x(0xff);
+        let zero = _mm256_setzero_si256();
+        let mut acc = _mm256_setzero_si256();
+        let (mut pa, mut pb) = (a, b);
+        for i in 0..blocks {
+            if i > 0 {
+                pa = pa.add(32);
+                pb = pb.add(32);
+            }
+            let va = _mm256_loadu_si256(pa as *const __m256i);
+            let vb = _mm256_loadu_si256(pb as *const __m256i);
+            let d = _mm256_sub_epi8(_mm256_max_epu8(va, vb), _mm256_min_epu8(va, vb));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_and_si256(d, mask), zero));
+        }
+        let lo = _mm256_castsi256_si128(acc);
+        let hi = _mm256_extracti128_si256::<1>(acc);
+        let t = _mm_add_epi64(lo, hi);
+        let t = _mm_add_epi64(t, _mm_unpackhi_epi64(t, t));
+        _mm_cvtsi128_si64(t) as u32
+    }
+}
+
+#[cfg(test)]
+mod stride8_tests {
+    #[test]
+    fn sad_stride8_matches_scalar() {
+        let mut st = 0x1234_5678u64;
+        let mut r = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 100, 257, 1248] {
+            let a: Vec<u8> = (0..n).map(|_| r()).collect();
+            let b: Vec<u8> = (0..n + 3).map(|_| r()).collect();
+            assert_eq!(super::sad_stride8(&a, &b), super::sad_stride8_scalar(&a, &b), "n={n}");
+        }
+    }
+}
 
 /// Scalar oracle of [`sad_avg`]: `sum |s - ((a + b + 1) >> 1)|`.
 pub fn sad_avg_scalar(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: usize) -> i32 {
@@ -835,7 +977,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..6_000usize {
+        for round in 0..crate::test_rounds(6_000) {
             let (sa, sb) = (16 + (next() % 23) as usize, 16 + (next() % 19) as usize);
             let mut a = vec![0u8; 15 * sa + 16];
             let mut b = vec![0u8; 15 * sb + 16];
@@ -869,7 +1011,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..20_000usize {
+        for round in 0..crate::test_rounds(20_000) {
             let (sa, sb) = (4 + (next() % 29) as usize, 4 + (next() % 31) as usize);
             let (oa, ob) = ((next() % 7) as usize, (next() % 5) as usize);
             let mut a = vec![0u8; oa + 3 * sa + 4];
@@ -935,7 +1077,7 @@ mod dispatch_tests {
     fn satd_dispatch_matches_scalar_all_shapes() {
         let mut st = 0x777u64;
         let (sa, sb) = (24usize, 20usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut a = vec![0u8; sa * 20];
             let mut b = vec![0u8; sb * 20];
             for v in a.iter_mut() {
@@ -969,7 +1111,7 @@ mod dispatch_tests {
     fn sum_sq_matches_scalar() {
         let mut st = 0x51u64;
         let stride = 37usize;
-        for round in 0..300usize {
+        for round in 0..crate::test_rounds(300) {
             let mut b = vec![0u8; stride * 16];
             for v in b.iter_mut() {
                 *v = match round % 3 {
@@ -1021,7 +1163,7 @@ mod dispatch_tests {
     fn sad_avg_matches_scalar() {
         let mut st = 0x5eedu64;
         let (ss, rs) = (24usize, 40usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut s = vec![0u8; ss * 17];
             let mut a = vec![0u8; rs * 17];
             let mut b = vec![0u8; rs * 17];

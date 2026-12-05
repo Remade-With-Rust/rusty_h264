@@ -50,8 +50,9 @@ It opens no sockets, stores no credentials, and processes no personal data.
 * Any divergence where we decode a stream differently from the reference
   decoder in a way that is exploitable downstream.
 
-**Out of scope**: build-time-only dependencies (the side-by-side viewer's
-`minifb` and its tree are `dev-dependencies` and never ship), performance
+**Out of scope**: build-time-only and development dependencies (the
+side-by-side viewers' `minifb` lives in the separate `bench/` workspace and
+never ships), performance
 regressions, and bitstreams that are simply invalid and are correctly rejected
 with a `DecodeError`.
 

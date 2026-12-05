@@ -1,0 +1,100 @@
+# Continuous coverage-guided fuzzing (hardening gate H-27).
+#
+# hardening.yml's `fuzz` job is a 120 s-per-target REGRESSION run on every PR.
+# This is the CAMPAIGN half: every target, 30 minutes, every day, with the
+# corpus carried from one run to the next in the Actions cache so coverage
+# accumulates instead of restarting from the seeds each time. H-27 asks for
+# >= 30 days of this with zero open crashers; the waiver on H-27 in
+# docs/plans/use-protection-please.md expires when that has accrued.
+#
+# Triggers:
+#   * daily schedule                     -- the accrual itself;
+#   * workflow_dispatch                  -- an on-demand campaign of any length;
+#   * a PR carrying the `fuzz-campaign` label -- how the first campaign ran,
+#     before this file existed on the default branch (a schedule only fires
+#     from there).
+#
+# Built with `-a` (debug assertions, which turns overflow checks ON): the
+# shipped `release` profile has them off (H-05 waiver), so this campaign is one
+# of the places a non-deliberate overflow is still caught.
+#
+# The fuzz crate builds the decoder with its DEFAULT features, i.e. the shipped
+# configuration: SIMD kernels (`asm`, the only `unsafe` in the workspace) on.
+#
+# A crash fails the job and uploads the reproducer. Reproduce locally with
+#     cargo +nightly fuzz run -a <target> <artifact>
+# then turn it into a regression test before fixing (see
+# crates/rusty_h264-decoder/tests/fuzz_regressions.rs).
+
+name: fuzz-campaign
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        required: false
+        default: "1800"
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  campaign:
+    name: fuzz ${{ matrix.target }}
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'fuzz-campaign')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode, decode_stream, nal_split]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-12-04
+      - name: install nightly + cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked --version 0.13.2
+      - name: restore the accumulated corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, resolved 2026-12-04
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: campaign
+        env:
+          SECS: ${{ github.event.inputs.seconds || '1800' }}
+        run: |
+          echo "corpus before: $(ls fuzz/corpus/${{ matrix.target }} | wc -l) inputs"
+          rc=0
+          cargo +nightly fuzz run -a ${{ matrix.target }} -- \
+            -max_total_time="$SECS" -timeout=10 -rss_limit_mb=2560 \
+            -print_final_stats=1 > fuzz-${{ matrix.target }}.log 2>&1 || rc=$?
+          grep -E "DONE|stat::|ERROR|panicked|SUMMARY|Test unit written" fuzz-${{ matrix.target }}.log || true
+          tail -n 40 fuzz-${{ matrix.target }}.log
+          echo "corpus after: $(ls fuzz/corpus/${{ matrix.target }} | wc -l) inputs"
+          exit "$rc"
+      - name: save the corpus for the next run
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4, resolved 2026-12-04
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: upload the log and any crash artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4, resolved 2026-12-04
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            fuzz-${{ matrix.target }}.log
+            fuzz/artifacts/
+          if-no-files-found: warn

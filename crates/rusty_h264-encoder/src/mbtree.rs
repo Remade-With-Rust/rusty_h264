@@ -166,7 +166,16 @@ fn mc_satd(
     bs: usize,
     mv: (i32, i32),
 ) -> i64 {
+    // Counted only under the `profile` feature: in a shipped build this shared
+    // atomic was a `lock xadd` per lookahead candidate, contended across the
+    // per-GOP encoder threads (~5% of encode samples multi-threaded).
+    #[cfg(feature = "profile")]
     SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // H-05: bounded geometry (`geom`), so the window tests and offsets below
+    // carry no overflow tests. `bs` is a block size (8 or 16).
+    use crate::{geom, MAX_SAMPLE_DIM};
+    let (cw, ch) = (geom(cw, MAX_SAMPLE_DIM), geom(ch, MAX_SAMPLE_DIM));
+    let (bx0, by0, bs) = (geom(bx0, MAX_SAMPLE_DIM), geom(by0, MAX_SAMPLE_DIM), geom(bs, 16));
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block
@@ -253,12 +262,33 @@ fn inter_cost(
     }
     // `max_step` bounds the initial diamond hop: 8 for a from-scratch search, small
     // (2) for the hybrid's full-res refine around an already-good coarse MV.
+    // REVISITS SKIPPED, decision-identical: a point already evaluated has cost
+    // >= the current `best` (it either lost to the best of its time or became
+    // it, and `best` only decreases), so `s < best` can never fire for it again.
+    // The diamond re-probes every point it just left (the reverse direction
+    // after each move, and the terminating rounds), so those probes are pure
+    // repeat work. A full table just stops recording (probes then run as before).
+    let mut seen = [(0i32, 0i32); 48];
+    let mut n_seen = 0usize;
+    for mv in [(0, 0), seed] {
+        if n_seen < seen.len() && !seen[..n_seen].contains(&mv) {
+            seen[n_seen] = mv;
+            n_seen += 1;
+        }
+    }
     let mut step = max_step;
     while step >= 1 {
         loop {
             let mut moved = false;
             for &(dx, dy) in &[(step, 0), (-step, 0), (0, step), (0, -step)] {
                 let mv = (best_mv.0 + dx * 4, best_mv.1 + dy * 4); // quarter-pel units
+                if seen[..n_seen].contains(&mv) {
+                    continue;
+                }
+                if n_seen < seen.len() {
+                    seen[n_seen] = mv;
+                    n_seen += 1;
+                }
                 let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv);
                 if s < best {
                     best = s;
@@ -880,6 +910,7 @@ mod tests {
     /// full-res, 8 half-res), on random, saturated, flat and checkerboard
     /// content at odd strides and offsets.
     #[test]
+    #[cfg_attr(miri, ignore = "0.23 s native: randomised SIMD sweep, hours under Miri; the kernels run under Miri in rusty_h264-accel")]
     fn intra_cost_kernels_match_scalar() {
         let mut st = 0x6c07_8965u32;
         let mut next = move || {
@@ -990,6 +1021,7 @@ mod tests {
     /// they are set before the first call) so the golden pins the ARITHMETIC,
     /// not a veto's early-out zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "21 ms native: ~20 min under Miri; native on every PR")]
     fn gop_qp_offsets_golden() {
         std::env::set_var("RFF_MBTREE_GRAIN", "0");
         std::env::set_var("RFF_MBTREE_RESMIN", "0");

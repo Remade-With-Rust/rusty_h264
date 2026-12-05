@@ -1710,9 +1710,18 @@ fn implicit_bi_weights(cur_poc: i32, l0_poc: i32, l1_poc: i32) -> (i32, i32) {
 /// Bi-prediction blend of two motion-compensated samples `p` (List-0) and `q`
 /// (List-1) under weights `(w0, w1)` — the decoder's `b_mc` blend. `(32, 32)` is the
 /// plain `(p+q+1)>>1` average.
+///
+/// OVERFLOW (H-05): every caller passes samples `p, q` in `0..=255` and weights
+/// from `implicit_weights` -- `(64 - w1, w1)` with `w1` in `-64..=128`, or the
+/// `(32, 32)` default -- so `p*w0 + q*w1 + 32` lies in `-16_320..=32_672`, far
+/// inside i32. The wrapping ops never wrap; they only keep the overflow-checked
+/// build's per-sample branches out of the blend loops.
 #[inline(always)]
 fn bi_blend(p: i32, q: i32, w: (i32, i32)) -> u8 {
-    ((p * w.0 + q * w.1 + 32) >> 6).clamp(0, 255) as u8
+    debug_assert!((0..=255).contains(&p) && (0..=255).contains(&q));
+    debug_assert!((-64..=128).contains(&w.0) && (-64..=128).contains(&w.1));
+    (p.wrapping_mul(w.0).wrapping_add(q.wrapping_mul(w.1)).wrapping_add(32) >> 6).clamp(0, 255)
+        as u8
 }
 
 /// `out[i] = bi_blend(a[i], b[i], w)` over a CONTIGUOUS `bw`x`bh` block
@@ -2056,12 +2065,19 @@ impl ShiftHint {
         let sw = SHIFT_STRIP_MBS * 16;
         let ns = w.div_ceil(sw);
         // Row sums, strip-major: prof[s * h + y].
+        // OVERFLOW (H-05): a strip row sums at most `sw` samples (a constant,
+        // checked below at compile time to fit u32), and a column sums one
+        // sample per fourth row of a frame below `MAX_FRAME_PIXELS` (< 2^26)
+        // samples; neither can wrap, so the sums are spelled wrapping and the
+        // overflow-checked build keeps no per-sample branch here.
+        const { assert!(SHIFT_STRIP_MBS * 16 * 255 <= u32::MAX as usize) };
+        debug_assert!(w * h <= crate::MAX_FRAME_PIXELS);
         let rows = |p: &[u8]| {
             let mut prof = vec![0u32; ns * h];
             for y in 0..h {
                 let row = &p[y * stride..y * stride + w];
                 for (s, chunk) in row.chunks(sw).enumerate() {
-                    prof[s * h + y] = chunk.iter().map(|&v| u32::from(v)).sum();
+                    prof[s * h + y] = chunk.iter().fold(0u32, |a, &v| a.wrapping_add(u32::from(v)));
                 }
             }
             prof
@@ -2073,7 +2089,7 @@ impl ShiftHint {
             let mut prof = vec![0u32; w];
             for y in (0..h).step_by(4) {
                 for (c, &v) in prof.iter_mut().zip(&p[y * stride..y * stride + w]) {
-                    *c += u32::from(v);
+                    *c = c.wrapping_add(u32::from(v));
                 }
             }
             prof
@@ -2582,6 +2598,7 @@ mod source_tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.13 s native: exhaustive per-pixel sweep, hours under Miri; native on every PR")]
     fn clamp_plane_matches_per_pixel_oracle() {
         let mut s: u32 = 0xDEAD_BEEF;
         let mut rnd = || {
@@ -2970,10 +2987,17 @@ impl FrameEncoder {
     fn mv_neighbors_block(&self, pbx: isize, pby: isize, pwb: isize) -> [MvNeighbor; 3] {
         let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
         let get = |bx: isize, by: isize| -> MvNeighbor {
-            if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[(by * w4 + bx) as usize] {
+            // Index from `geom`-bounded parts (H-05): out of line, this closure
+            // cannot see the bounds of the captured `w4`.
+            use crate::{geom, MAX_MB_DIM};
+            let gidx = || {
+                geom(by as usize, MAX_MB_DIM * 4) * geom(w4 as usize, MAX_MB_DIM * 4)
+                    + geom(bx as usize, MAX_MB_DIM * 4)
+            };
+            if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[gidx()] {
                 MvNeighbor::NONE
             } else {
-                let idx = (by * w4 + bx) as usize;
+                let idx = gidx();
                 MvNeighbor {
                     available: true,
                     mv: wmv(self.mv_y[idx]),
@@ -3009,10 +3033,17 @@ impl FrameEncoder {
             (&self.mv1_y, &self.ref_idx1_y)
         };
         let get = |bx: isize, by: isize| -> MvNeighbor {
-            if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[(by * w4 + bx) as usize] {
+            // Index from `geom`-bounded parts (H-05): out of line, this closure
+            // cannot see the bounds of the captured `w4`.
+            use crate::{geom, MAX_MB_DIM};
+            let gidx = || {
+                geom(by as usize, MAX_MB_DIM * 4) * geom(w4 as usize, MAX_MB_DIM * 4)
+                    + geom(bx as usize, MAX_MB_DIM * 4)
+            };
+            if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[gidx()] {
                 MvNeighbor::NONE
             } else {
-                let idx = (by * w4 + bx) as usize;
+                let idx = gidx();
                 MvNeighbor {
                     available: true,
                     mv: wmv(mvg[idx]),
@@ -3292,14 +3323,19 @@ impl FrameEncoder {
             if !from_planes {
                 mc_luma(&reference.y, cw, ch, lx, ly, rw, rh, mv.0, mv.1, &mut pred);
             }
+            // OVERFLOW (H-05): a partition is at most 16x16 (`pred` is 256
+            // samples, sliced per row below), so `sad <= 256 * 255`: the
+            // wrapping sums never wrap and the rows can vectorize in the
+            // overflow-checked build too.
+            debug_assert!(rw * rh <= 256);
             for dy in 0..rh {
                 let s = &sy[(ly + dy) * cw + lx..][..rw];
                 let p = &pred[dy * rw..][..rw];
-                sad += s
-                    .iter()
-                    .zip(p)
-                    .map(|(&a, &b)| a.abs_diff(b) as u32)
-                    .sum::<u32>();
+                sad = sad.wrapping_add(
+                    s.iter()
+                        .zip(p)
+                        .fold(0u32, |t, (&a, &b)| t.wrapping_add(a.abs_diff(b) as u32)),
+                );
             }
         }
         sad as i64
@@ -6407,6 +6443,28 @@ impl FrameEncoder {
             let mut dct = Align16([0i16; 64]);
             let ff = rusty_h264_common::transform::quant_dz_ff(qp, 6);
             let mf = &rusty_h264_common::transform::QUANT_MF_OH[qp as usize];
+            // Whole-MB gate (the scalar arm's bound, applied up front): every
+            // 4x4 coefficient satisfies |C| <= 4 * SAD(block) <= 4 * SAD(MB), and
+            // a level is zero iff |C| < ceil(65536 / mf) - ff, so
+            // 4 * SAD(MB) < min_p(ceil8[p] - ff[p]) proves all 64 levels zero
+            // from one psadbw SAD instead of four DCT + quant passes. A
+            // sufficient condition of the exact test: same answer, always.
+            {
+                let ceil8 = &rusty_h264_common::transform::CEIL_65536_MF[qp as usize];
+                let mut t_min = i32::MAX;
+                for p in 0..8 {
+                    t_min = t_min.min(ceil8[p] - ff[p] as i32);
+                }
+                let sad = rusty_h264_accel::sad_16x16(
+                    &sy[mb_y * 16 * self.cw + mb_x * 16..],
+                    self.cw,
+                    pred_y,
+                    16,
+                );
+                if 4 * sad < t_min {
+                    return true;
+                }
+            }
             for &(qx, qy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
                 rusty_h264_accel::dct_four_t4(
                     &mut dct.0,
@@ -6663,12 +6721,16 @@ impl FrameEncoder {
         pred_y: &[u8; 256],
         pred_c: &[[u8; 64]; 2],
     ) {
-        let base = mb_y * 16 * self.cw + mb_x * 16;
+        // H-05: bounded coordinates and widths (`geom`).
+        use crate::{geom, MAX_MB_DIM, MAX_SAMPLE_DIM};
+        let (mb_x, mb_y) = (geom(mb_x, MAX_MB_DIM), geom(mb_y, MAX_MB_DIM));
+        let (cw, ccw) = (geom(self.cw, MAX_SAMPLE_DIM), geom(self.ccw, MAX_SAMPLE_DIM));
+        let base = mb_y * 16 * cw + mb_x * 16;
         for r in 0..16 {
-            let d = base + r * self.cw;
+            let d = base + r * cw;
             self.rec_y[d..d + 16].copy_from_slice(&pred_y[r * 16..r * 16 + 16]);
         }
-        let cbase = mb_y * 8 * self.ccw + mb_x * 8;
+        let cbase = mb_y * 8 * ccw + mb_x * 8;
         for c in 0..2 {
             let plane = if c == 0 {
                 &mut self.rec_u
@@ -6676,7 +6738,7 @@ impl FrameEncoder {
                 &mut self.rec_v
             };
             for r in 0..8 {
-                let d = cbase + r * self.ccw;
+                let d = cbase + r * ccw;
                 plane[d..d + 8].copy_from_slice(&pred_c[c][r * 8..r * 8 + 8]);
             }
         }
@@ -6693,12 +6755,16 @@ impl FrameEncoder {
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::MvGrid);
         // Skip recon = the prediction verbatim: straight row copies (byte-identical
         // to the old per-4x4 gather + store scatter, ~5x fewer ops).
-        let base = mb_y * 16 * self.cw + mb_x * 16;
+        // H-05: bounded coordinates and widths (`geom`).
+        use crate::{geom, MAX_MB_DIM, MAX_SAMPLE_DIM};
+        let (mb_x, mb_y) = (geom(mb_x, MAX_MB_DIM), geom(mb_y, MAX_MB_DIM));
+        let (cw, ccw) = (geom(self.cw, MAX_SAMPLE_DIM), geom(self.ccw, MAX_SAMPLE_DIM));
+        let base = mb_y * 16 * cw + mb_x * 16;
         for r in 0..16 {
-            let d = base + r * self.cw;
+            let d = base + r * cw;
             self.rec_y[d..d + 16].copy_from_slice(&pred_y[r * 16..r * 16 + 16]);
         }
-        let cbase = mb_y * 8 * self.ccw + mb_x * 8;
+        let cbase = mb_y * 8 * ccw + mb_x * 8;
         for c in 0..2 {
             let plane = if c == 0 {
                 &mut self.rec_u
@@ -6706,7 +6772,7 @@ impl FrameEncoder {
                 &mut self.rec_v
             };
             for r in 0..8 {
-                let d = cbase + r * self.ccw;
+                let d = cbase + r * ccw;
                 plane[d..d + 8].copy_from_slice(&pred_c[c][r * 8..r * 8 + 8]);
             }
         }

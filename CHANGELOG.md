@@ -4,7 +4,95 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [1.0.0] - unreleased (publishes when the 1.0 release PR merges)
+
+All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
+`-accel`) move to 1.0.0 together. One breaking change: `global-alloc` is
+no longer a default feature (below); one tightening: `Encoder::new` refuses
+frames above the decoder's frame-size ceiling (below); no other public API
+changes.
+
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+
+### Security
+
+- **The 1.0.0 hardening pass** (use-protection-please, deep re-audit of all
+  eight units). Per-unit status lives in each `docs/plans/use-protection-please.md`
+  and the README tables rendered from them.
+  - **`cargo vet`: 20/20 certified, 0 exemptions** (was 15 audited, 88
+    exempted). The headful viewers and their `minifb` dev-dependency moved to
+    the separate `bench/` workspace, so the codec workspace's lock is exactly
+    the shipped closure; every remaining crate is covered by an audit or a
+    trust entry, and a `vet` job enforces it per PR. Four trust entries without
+    an owner precedent are marked PROPOSED.
+  - **Miri on every published crate**, per PR (was `-common` only). The first
+    run of `rusty_h264-accel` found real UB, fixed below.
+  - **Continuous fuzzing**: `fuzz-campaign.yml` runs each decoder entry point
+    for 30 minutes daily under ASan with overflow checks, carrying the corpus
+    between runs.
+  - `cargo deny` and `cargo audit` clean with **empty ignore lists**
+    (RUSTSEC-2024-0384 left with `minifb`); `pin-project-lite` 0.2.17, yanked
+    upstream, left the lock the same way.
+  - Every GitHub Action pinned to a commit SHA (was tags).
+  - Overflow checks in release re-measured: decode 1.105x, encode 1.281x, output
+    byte-identical. Still off in `release`; the waiver (proposed) carries the
+    numbers and the compensating controls.
+  - **Overflow-checked build made cheaper (H-05 follow-up, first pass).**
+    Arithmetic the overflow-checked profile re-tested although the code had
+    already proven it is now spelled so the proof is visible or the test is
+    unnecessary, each site with its range argument in a comment and a
+    `debug_assert!`: strided row addressing in the SIMD kernels (one
+    overflow-checked bound per entry point already covers every row), the
+    CABAC engines' register arithmetic, the bi-prediction blends, the encoder's
+    whole-frame analysis sums, and macroblock geometry (`rusty_h264_common::geom`).
+    Output byte-identical in both profiles, and the unchecked build is not
+    measurably slower. Plus encoder speed ops that pay for the rest:
+    the `mbtree_satd_calls` counter is profile-only now (it was a contended
+    atomic per lookahead candidate), an AVX2 subsampled SAD for the
+    global-motion / bi-residual probes, a whole-MB SAD gate in the P_Skip
+    free check, and a revisit skip in the lookahead diamond -- all
+    byte-identical. Checked head vs the pre-PR unchecked release, workspace
+    build flags, N=20 paired: encode about parity (+-3%, inside a loaded
+    box's noise), decode still +3-4%, so `overflow-checks` stays off for now.
+
+### Changed
+
+- **`rusty_h264-encoder`: `Encoder::new` refuses frames above 147,456
+  macroblocks** (`EncodeError::Unsupported("frame too large")`) -- the same
+  ceiling the decoder has always enforced on an SPS (about 4x Level 5.2's
+  MaxFS), so the encoder no longer emits streams its own decoder rejects. It
+  also bounds every whole-frame pixel sum the encoder's analysis passes take.
+
+### Fixed
+
+- **`rusty_h264-decoder`: B-direct colocated-zero test on an `i16::MIN`
+  motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
+  (overflow-checked) on a vector of -32768; it is now a range test. No
+  conforming stream can carry such a vector, so decoded output is unchanged.
+- **`rusty_h264-accel`: out-of-bounds pointer arithmetic in `avg_2d` (AVX2).**
+  After the last row the kernel advanced each plane pointer by a full stride,
+  past the end of any plane whose final row is shorter than the stride. That is
+  undefined behaviour even though nothing was read there; no out-of-bounds
+  load or store occurred and output never changed. Found by Miri; regression
+  test `avg2d::tests::avg_2d_last_row_tight`.
+- **`rusty_h264-accel`: SSSE3/SSE4.1 instructions behind an SSE2-only
+  dispatch.** Chroma MC (`pmaddubsw`/`pmulhrsw`), luma MC rounding
+  (`pmulhrsw`) and three deblocking helpers (`pabsw`, `pblendvb`, `pmovsxbw`)
+  ran unconditionally on x86-64 because "the build is x86-64-v3" -- true only
+  inside this workspace. Anyone building the published crate for plain x86-64
+  got undefined behaviour and, on a CPU without SSSE3/SSE4.1, an
+  illegal-instruction crash on the first P-frame or deblocked edge. Each op is
+  now behind `cfg(target_feature)` with an exact SSE2 equivalent; this
+  workspace's v3 build is unchanged. Found by Miri on the baseline build.
+
+## [0.17.3] - 2026-11-19
 
 ### Fixed
 
