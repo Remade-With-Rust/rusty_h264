@@ -36,6 +36,13 @@ use rusty_h264_common::transform::{
 };
 use rusty_h264_common::{BitReader, YuvFrame};
 
+// Geometry range hints (hardening gate H-05): `Sps::parse` refuses any SPS with
+// `mb_w * mb_h > MAX_FRAME_MBS`, so every macroblock coordinate and plane width
+// here is bounded, and `geom` hands that bound to the optimiser where an index
+// is formed (see `rusty_h264_common::geom`). The bounds check on the index still
+// runs; only the overflow tests of its arithmetic fold away.
+pub(crate) use rusty_h264_common::geom::{geom, MAX_MB_DIM, MAX_SAMPLE_DIM};
+
 /// One frame's motion field, in 4x4-block raster (`mb_w*4` wide).
 ///
 /// Captured from any conformant stream this decoder parses — including x264's —
@@ -1284,7 +1291,9 @@ impl FrameDecoder {
     /// `slice_first_mb == 0`, so this is always true and prediction is unchanged.
     #[inline]
     fn nbr_in_slice(&self, nbx: usize, nby: usize) -> bool {
-        nby * self.mb_w + nbx >= self.slice_first_mb
+        // H-05: macroblock coordinates bounded (`geom`), so no overflow test.
+        geom(nby, MAX_MB_DIM) * geom(self.mb_w, MAX_MB_DIM) + geom(nbx, MAX_MB_DIM)
+            >= self.slice_first_mb
     }
 
     /// Whether the neighbor 4×4 block at `(nbx, nby)` may contribute to intra
@@ -4538,7 +4547,11 @@ impl FrameDecoder {
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecResidAdd);
         let qp = self.cur_qp;
         let qpc = self.chroma_qp_for(qp);
-        let (w4r, w2r) = (self.mb_w * 4, self.mb_w * 2);
+        // H-05: every index below is built from these; see `geom`.
+        let (mb_x, mb_y) = (geom(mb_x, MAX_MB_DIM), geom(mb_y, MAX_MB_DIM));
+        let mb_w = geom(self.mb_w, MAX_MB_DIM);
+        let (cw, ccw) = (geom(self.cw, MAX_SAMPLE_DIM), geom(self.ccw, MAX_SAMPLE_DIM));
+        let (w4r, w2r) = (mb_w * 4, mb_w * 2);
         if let Some(l8) = luma8 {
             // INTER 8x8 luma: same primitives the I_8x8 and CAVLC paths use.
             for b8 in 0..4usize {
@@ -4571,7 +4584,7 @@ impl FrameDecoder {
                     // ported to the 8x8 branch.
                     edcstat::bump(&edcstat::T8_ZERO, 1);
                     for dy in 0..8 {
-                        let d = (py + dy) * self.cw + px;
+                        let d = (py + dy) * cw + px;
                         let po = (b8y * 8 + dy) * 16 + b8x * 8;
                         self.rec_y[d..d + 8].copy_from_slice(&pred_y[po..po + 8]);
                     }
@@ -4589,8 +4602,8 @@ impl FrameDecoder {
                         (b8y * 8) * 16 + b8x * 8,
                         16,
                         &mut self.rec_y,
-                        py * self.cw + px,
-                        self.cw,
+                        py * cw + px,
+                        cw,
                     );
                 }
             }
@@ -4617,7 +4630,6 @@ impl FrameDecoder {
         // MEASURED a wash, +240k Ir: its 16-byte test runs on every macroblock and
         // the CAVLC streams lost more than the High streams gained.)
         if luma8.is_none() {
-            let cw = self.cw;
             for q in 0..4usize {
                 let qn = [nnzs[q * 4], nnzs[q * 4 + 1], nnzs[q * 4 + 2], nnzs[q * 4 + 3]];
                 let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
@@ -4649,9 +4661,10 @@ impl FrameDecoder {
                 continue;
             }
             for blk in q * 4..q * 4 + 4 {
-            let (lbx, lby) = LUMA_4X4_SCAN_XY[blk];
+            // `& 3`: the table holds 4x4 block coordinates 0..=3 (a no-op that
+            // gives the index arithmetic below its range, H-05).
+            let (lbx, lby) = (LUMA_4X4_SCAN_XY[blk].0 & 3, LUMA_4X4_SCAN_XY[blk].1 & 3);
             let nnz = nnzs[blk];
-            let cw = self.cw;
             let p_off = (lby * 4) * 16 + lbx * 4;
             let r_off = (mb_y * 4 + lby) * 4 * cw + (mb_x * 4 + lbx) * 4;
             if nnz == 0 {
@@ -4704,7 +4717,6 @@ impl FrameDecoder {
             }
             }
         }
-        let ccw = self.ccw;
         // NO CHROMA RESIDUAL AT ALL (Ir vein V7, 2026-11-08): with `cbp_chroma == 0`
         // every chroma block takes the zero arm below (DC dequantises to 0, no AC,
         // no count is written), i.e. the reconstruction IS the prediction. Copy each
@@ -5900,17 +5912,26 @@ impl FrameDecoder {
         pby: isize,
         pwb: isize,
     ) -> ([MvNeighbor; 3], [MvNeighbor; 3]) {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
+        // H-05: bounded widths (`geom`) and bounded block coordinates (callers
+        // pass a block of the current macroblock, so |pbx|, |pby| <= 4 *
+        // MAX_MB_DIM + 4): every index below is provably far inside isize.
+        let (w4, h4) = (
+            (geom(self.mb_w, MAX_MB_DIM) * 4) as isize,
+            (geom(self.mb_h, MAX_MB_DIM) * 4) as isize,
+        );
+        const B: isize = (MAX_MB_DIM * 4 + 4) as isize;
+        let (pbx, pby, pwb) = (pbx.clamp(-B, B), pby.clamp(-B, B), pwb.clamp(-B, B));
         let get2 = |bx: isize, by: isize| -> (MvNeighbor, MvNeighbor) {
+            // The index is formed from `geom`-bounded parts: this closure is
+            // not always inlined, and out of line it cannot see the bounds of
+            // the captured `w4` (H-05).
+            const M4: usize = MAX_MB_DIM * 4;
+            let gidx = || geom(by as usize, M4) * geom(w4 as usize, M4) + geom(bx as usize, M4);
             if bx < 0
                 || by < 0
                 || bx >= w4
                 || by >= h4
-                || !self
-                    .coded_y
-                    .get((by * w4 + bx) as usize)
-                    .copied()
-                    .unwrap_or(false)
+                || !self.coded_y.get(gidx()).copied().unwrap_or(false)
                 || !self.nbr_in_slice(bx as usize / 4, by as usize / 4)
             {
                 (MvNeighbor::NONE, MvNeighbor::NONE)
@@ -5920,7 +5941,7 @@ impl FrameDecoder {
                 // its own panic path. `MvNeighbor::NONE` is the established
                 // "no such neighbour" value, so the fallible form degrades into
                 // the branch directly above it.
-                let idx = (by * w4 + bx) as usize;
+                let idx = gidx();
                 match (
                     self.mv_y.get(idx),
                     self.ref_idx_y.get(idx),
@@ -6037,7 +6058,9 @@ impl FrameDecoder {
             let Some(col) = self.refs1.first() else {
                 return false;
             };
-            let idx = by * self.col_w4 + bx;
+            // H-05: bounded block coordinates and grid width (`geom`).
+            let idx = geom(by, MAX_MB_DIM * 4) * geom(self.col_w4, MAX_MB_DIM * 4)
+                + geom(bx, MAX_MB_DIM * 4);
             let (cref, cmv) = match col.ref_idx.get(idx) {
                 Some(&r0) if r0 >= 0 => match col.mv.get(idx) {
                     Some(&m) => (r0, m),
@@ -6049,7 +6072,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         self.col_zero_slow(bx, by)
     }
@@ -6062,7 +6085,9 @@ impl FrameDecoder {
             let Some(col) = self.refs1.first() else {
                 return false;
             };
-            let idx = by * self.col_w4 + bx;
+            // H-05: bounded block coordinates and grid width (`geom`).
+            let idx = geom(by, MAX_MB_DIM * 4) * geom(self.col_w4, MAX_MB_DIM * 4)
+                + geom(bx, MAX_MB_DIM * 4);
             // `.get` on EVERY parallel array, not a length test on one of them.
             // The `idx >= ref_idx.len()` guard proved nothing about `mv`,
             // `ref_idx1` or `mv1` — separate Vecs with independent lengths — so
@@ -6080,7 +6105,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         let Some(col) = self.refs1.first() else {
             return false;
@@ -6104,7 +6129,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         if col.long_term || col.w4 == 0 {
             return false;
@@ -6124,7 +6149,7 @@ impl FrameDecoder {
             },
             None => return false,
         };
-        cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1
+        cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1)
     }
 
     /// Implicit bi-prediction weights `(w0, w1)` from POC distances (spec
@@ -6141,7 +6166,11 @@ impl FrameDecoder {
         // (refi0, refi1) pair of the slice's lists; a lookup outside that table
         // (lists changed since, or an index past a list) computes as before.
         let (i, j) = (refi0 as usize, refi1 as usize);
-        let (n0, n1) = (self.refs.len(), self.refs1.len());
+        // H-05: a reference list holds at most 32 entries (7.4.3: at most 32
+        // active refs), so the bounded lengths make `n0 * n1` and `i * n1 + j`
+        // provably overflow-free. Were a list ever longer, the table-size test
+        // fails and the exact derivation below runs instead.
+        let (n0, n1) = (self.refs.len().min(32), self.refs1.len().min(32));
         if i < n0 && j < n1 && self.iw_tab.len() == n0 * n1 {
             if let Some(&(w0, w1)) = self.iw_tab.get(i * n1 + j) {
                 return (w0 != i16::MIN).then_some((w0 as i32, w1 as i32));
@@ -6600,8 +6629,7 @@ impl FrameDecoder {
                             // chroma rows cost `b_mc_chroma` +80M on the static High
                             // stream; it pays only on the 16-wide luma rows).
                             for (o, q) in d.iter_mut().zip(&stage[..n]) {
-                                *o = ((*o as i32 * w0 + *q as i32 * w1 + 32) >> 6).clamp(0, 255)
-                                    as u8;
+                                *o = wavg32(*o, *q, w0, w1);
                             }
                         }
                     }
@@ -6672,9 +6700,7 @@ impl FrameDecoder {
                                     }
                                     Some((w0, w1)) => {
                                         for ((o, pp), q) in d.iter_mut().zip(pr).zip(qr) {
-                                            *o = ((*pp as i32 * w0 + *q as i32 * w1 + 32) >> 6)
-                                                .clamp(0, 255)
-                                                as u8;
+                                            *o = wavg32(*pp, *q, w0, w1);
                                         }
                                     }
                                 }
@@ -9500,6 +9526,10 @@ impl FrameDecoder {
         mv0: (i32, i32),
         mv1: (i32, i32),
     ) -> bool {
+        // H-05: bounded coordinates and width make the per-row destination
+        // index provably overflow-free (see `geom`).
+        let (mbx, mby) = (geom(mbx, MAX_MB_DIM), geom(mby, MAX_MB_DIM));
+        let cw = geom(self.cw, MAX_SAMPLE_DIM);
         let lpad = crate::LPAD as isize;
         // (start-row, start-col, stride, rows) of each active list's luma window.
         let win = |rf: &crate::RefFrame, mv: (i32, i32)| -> Option<(usize, usize)> {
@@ -9551,7 +9581,7 @@ impl FrameDecoder {
                     // call over the 16x16, then sixteen row copies out to the strided
                     // recon plane.
                     for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
+                        let d = (mby * 16 + r) * cw + mbx * 16;
                         rusty_h264_common::inter::avg_row_into(
                             &ly0[s0 + r * l0..],
                             &ly1[s1 + r * l1..],
@@ -9566,7 +9596,7 @@ impl FrameDecoder {
                     };
                     let ly = rf0.luma_guard(rf0.ch);
                     for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
+                        let d = (mby * 16 + r) * cw + mbx * 16;
                         self.rec_y[d..d + 16].copy_from_slice(&ly[s0 + r * l0..s0 + r * l0 + 16]);
                     }
                 }
@@ -9583,7 +9613,7 @@ impl FrameDecoder {
                     };
                     let ly = rf1.luma_guard(rf1.ch);
                     for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
+                        let d = (mby * 16 + r) * cw + mbx * 16;
                         self.rec_y[d..d + 16].copy_from_slice(&ly[s1 + r * l1..s1 + r * l1 + 16]);
                     }
                 }
@@ -10629,7 +10659,9 @@ fn cabac_unary(e: &mut Eng, data: &[u8], ctx: &mut Ctx, c: usize, off: usize) ->
             break;
         }
     }
-    sym
+    // `<= 512` by the cap above; the `min` (a no-op) hands callers that range,
+    // so `sym + 1` there needs no overflow test (H-05).
+    sym.min(512)
 }
 
 /// k-th order Exp-Golomb in bypass (`DecodeExpBypassCabac`). Out of line (it is the
@@ -10854,18 +10886,23 @@ fn residual_block_eng<const RP: usize, const N: usize>(
     let _lg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EntLvl);
     let mut m = sig;
     while m != 0 {
-        let i = 63 - m.leading_zeros() as usize;
+        // `m != 0`, so leading_zeros is in 0..=63 and `63 - lz == lz ^ 63`: the
+        // XOR form has no borrow for the overflow-checked build to test (H-05).
+        let i = (m.leading_zeros() ^ 63) as usize & 63;
         m &= !(1u64 << i);
         let mut level = 1 + e.decode_decision(data, ctx, one + c1) as i32;
         if level == 2 {
-            level += cabac_ueg_level(e, data, ctx, abs + c2) as i32;
+            // OVERFLOW (H-05): `cabac_ueg_level` returns at most 12 + 2^17
+            // (a 12-bin prefix and a 16-bit EG0 suffix), so `level` stays below
+            // 2^18 and neither the add nor the negation below can wrap.
+            level = level.wrapping_add(cabac_ueg_level(e, data, ctx, abs + c2) as i32);
             c2 = (c2 + 1).min(maxc2);
             c1 = 0;
         } else if c1 != 0 {
             c1 = (c1 + 1).min(4);
         }
         if e.decode_bypass_sign() != 0 {
-            level = -level;
+            level = level.wrapping_neg();
         }
         // `out` is `[i32; N]` and every recorded position is <= maxpos < N, so
         // `& (N - 1)` is the own bound of the array -- a proof, not a relocation
@@ -11735,6 +11772,9 @@ impl PixelCtx {
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecResidAdd);
         let qp = self.cur_qp;
         let qpc = self.chroma_qp_for(qp);
+        // H-05: every index below is built from these; see `geom`.
+        let (mb_x, mb_y) = (geom(mb_x, MAX_MB_DIM), geom(mb_y, MAX_MB_DIM));
+        let (cw, ccw) = (geom(self.cw, MAX_SAMPLE_DIM), geom(self.ccw, MAX_SAMPLE_DIM));
         if let Some(l8) = luma8 {
             // INTER 8x8 luma: same primitives the I_8x8 and CAVLC paths use.
             for b8 in 0..4usize {
@@ -11748,7 +11788,7 @@ impl PixelCtx {
                     // FrameDecoder twin.
                     edcstat::bump(&edcstat::T8_ZERO, 1);
                     for dy in 0..8 {
-                        let d = (py + dy) * self.cw + px;
+                        let d = (py + dy) * cw + px;
                         let po = (b8y * 8 + dy) * 16 + b8x * 8;
                         self.rec_y[d..d + 8].copy_from_slice(&pred_y[po..po + 8]);
                     }
@@ -11766,8 +11806,8 @@ impl PixelCtx {
                         (b8y * 8) * 16 + b8x * 8,
                         16,
                         &mut self.rec_y,
-                        py * self.cw + px,
-                        self.cw,
+                        py * cw + px,
+                        cw,
                     );
                 }
             }
@@ -11837,7 +11877,6 @@ impl PixelCtx {
                 );
             }
         }
-        let ccw = self.ccw;
         // NO CHROMA RESIDUAL AT ALL (Ir vein V7, 2026-11-08): with `cbp_chroma == 0`
         // every chroma block takes the zero arm below (DC dequantises to 0, no AC,
         // no count is written), i.e. the reconstruction IS the prediction. Copy each
@@ -12839,8 +12878,7 @@ impl PixelCtx {
                         }
                         Some((w0, w1)) => {
                             for (d, s) in dst.iter_mut().zip(&cb[..crw * crh]) {
-                                *d = ((*d as i32 * w0 + *s as i32 * w1 + 32) >> 6).clamp(0, 255)
-                                    as u8;
+                                *d = wavg32(*d, *s, w0, w1);
                             }
                         }
                     }
@@ -12910,9 +12948,7 @@ impl PixelCtx {
                                     }
                                     Some((w0, w1)) => {
                                         for ((d, p), q) in dst.iter_mut().zip(pr).zip(qr) {
-                                            *d = ((*p as i32 * w0 + *q as i32 * w1 + 32) >> 6)
-                                                .clamp(0, 255)
-                                                as u8;
+                                            *d = wavg32(*p, *q, w0, w1);
                                         }
                                     }
                                 }
@@ -13255,6 +13291,23 @@ fn copy_rows(dst: &mut [u8], d0: usize, ds: usize, src: &[u8], w: usize, h: usiz
     }
 }
 
+/// [`wavg`] evaluated in i32 -- the chroma form (the i16 form measured slower on
+/// the short chroma rows). Same weights, same proof: both lie in `-64..=128`, so
+/// `p*w0 + q*w1 + 32` lies in `-16_320..=32_672`, far inside i32. The wrapping
+/// ops never wrap; they are spelled that way only so the overflow-checked build
+/// carries no per-sample overflow branch, which kept these loops from
+/// vectorizing there (H-05: `b_mc_chroma` was the decoder's largest single
+/// overflow-check cost, ~2% of a B-frame decode).
+#[inline(always)]
+fn wavg32(p: u8, q: u8, w0: i32, w1: i32) -> u8 {
+    debug_assert!((-64..=128).contains(&w0) && (-64..=128).contains(&w1));
+    let s = (p as i32)
+        .wrapping_mul(w0)
+        .wrapping_add((q as i32).wrapping_mul(w1))
+        .wrapping_add(32);
+    (s >> 6).clamp(0, 255) as u8
+}
+
 /// Implicit-weighted bi-prediction sample (spec 8.4.2.3, `logWD = 5`):
 /// `clamp((p*w0 + q*w1 + 32) >> 6, 0, 255)`.
 ///
@@ -13268,6 +13321,7 @@ fn copy_rows(dst: &mut [u8], d0: usize, ds: usize, src: &[u8], w: usize, h: usiz
 /// that way only so the arithmetic-checked profile carries no overflow branch.
 #[inline(always)]
 fn wavg(p: u8, q: u8, w0: i32, w1: i32) -> u8 {
+    debug_assert!((-64..=128).contains(&w0) && (-64..=128).contains(&w1));
     let s = (p as i16)
         .wrapping_mul(w0 as i16)
         .wrapping_add((q as i16).wrapping_mul(w1 as i16))
