@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.18.1] - 2026-12-20
+
+### Fixed
+
+- **Crash on x86-64 CPUs without SSSE3 or SSE4.1** (AMD before 2011, and the default CPU
+  of some virtual machines). The chroma motion, luma rounding and loop-filter kernels used
+  instructions from those sets without checking for them. Chroma motion now picks its
+  kernel at run time; the others use SSE2 unless the build targets more. Pictures are the
+  same on every path.
+- The AVX2 averaging kernel computed a pointer one row past its plane after the last row.
+  It was never read or written through. Both were found by Miri.
+
 ## [0.18.0] - 2026-12-20
 
 The decoder reads **interlaced video**: field pictures, MBAFF, and streams that mix
