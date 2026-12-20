@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-common-v0.18.1...rusty_h264-common-v0.19.0) - 2026-12-20
+
+### Other
+
+- Decoder16; version 0.19.0
+- *(decoder)* vector loop filter and motion compensation beyond 8 bits
+- Merge remote-tracking branch 'origin/main' into feat/high-bit-depth
+
 ## [0.17.4](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-common-v0.17.3...rusty_h264-common-v0.17.4) - 2026-11-23
 
 ### Other

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-encoder-v0.18.1...rusty_h264-encoder-v0.19.0) - 2026-12-20
+
+### Other
+
+- Decoder16; version 0.19.0
+
 ## [0.17.3](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-encoder-v0.17.2...rusty_h264-encoder-v0.17.3) - 2026-11-19
 
 ### Fixed
