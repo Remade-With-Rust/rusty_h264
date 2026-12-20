@@ -51,10 +51,10 @@ for custom kernels and ASM:
   to Cisco’s `h264dec`. **CABAC entropy decode** (Main profile) is live: I/P/B
   slices incl. I_4x4 + I_16x16 intra, all P/B partition types and spatial/temporal
   direct decode **pixel-exact vs ffmpeg**, verified symbol-by-symbol against an
-  instrumented openh264 oracle. On the official **JVT-AVC_V1** suite, **77 of 135
-  streams match their reference MD5 and none decodes wrongly**; the other 58 use
-  interlaced coding, FMO, SP/SI slices or explicit weighted B prediction and are
-  refused with a clear error. The decoder is **fuzzed to never panic or hang**
+  instrumented openh264 oracle. **Interlaced video** decodes too: field pictures and MBAFF, as used by
+  broadcast TV, Blu-ray and camcorders. On the official **JVT-AVC_V1** suite, **130
+  of 135 streams match their reference MD5 and none decodes wrongly**; the other 5
+  use FMO or SP/SI slices and are refused with a clear error. The decoder is **fuzzed to never panic or hang**
   on malformed input.
 - **Encoder:** Baseline **and Main** — intra, P-frames, quarter-pel MC, in-loop
   deblocking, ABR rate control, with **CABAC entropy coding default-on**
@@ -387,10 +387,12 @@ kernels are vendored, so no openh264 checkout is required. Build
   (`RS_H264_BS_PACKED=0` opts out). Workspace now builds `-C target-cpu=x86-64-v3`: the
   safe core previously emitted **zero AVX2** (0 ymm vs 1,463)
 - [ ] Sub-8×8 shapes (8×4 / 4×8 / 4×4) within a `P_8x8`
-- [x] **JVT-AVC_V1: nothing decodes wrongly** — 77 of 135 streams match, 58 are refused
+- [x] **JVT-AVC_V1: nothing decodes wrongly** — 130 of 135 streams match, 5 are refused
   (`python bench/jvt_conformance.py` reruns the suite)
-- [ ] The refused part of the JVT suite: MBAFF (27 streams), field pictures (25), FMO (3),
-  SP/SI slices (2), explicit weighted B prediction (1)
+- [x] **Interlaced decoding**: field pictures, MBAFF, and any mix with frames; explicit
+  weighted B prediction
+- [ ] More than one thread for interlaced streams
+- Not planned: FMO (3 suite streams) and SP/SI slices (2), which real files do not use
 
 ## `no_std`
 

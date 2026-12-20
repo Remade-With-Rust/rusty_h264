@@ -82,6 +82,12 @@ fn seed_streams() -> Vec<Vec<u8>> {
     seeds.push(include_bytes!("../../../tests/fuzz_seeds/cabac_i16.264").to_vec());
     seeds.push(include_bytes!("../../../tests/fuzz_seeds/cabac_p.264").to_vec());
     seeds.push(include_bytes!("../../../tests/fuzz_seeds/cabac_b.264").to_vec());
+    // The interlaced path: both entropy coders, field pictures, and the hand-over
+    // from progressive frames.
+    seeds.push(include_bytes!("../../../tests/conformance_data/mbaff_cabac.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/mbaff_cavlc.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/paff.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/weighted_b.264").to_vec());
 
     seeds
 }
@@ -160,6 +166,7 @@ fn decodes_without_panic(bytes: &[u8]) -> Result<(), String> {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let mut dec = Decoder::new();
         let _ = dec.decode(bytes); // Ok or Err both fine; only a panic is a bug.
+        while dec.flush().is_some() {}
     }));
     r.map_err(|_| LAST_PANIC.lock().unwrap().clone())
 }

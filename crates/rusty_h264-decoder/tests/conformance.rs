@@ -3,8 +3,8 @@
 // off the decoder's untrusted-input path, so they are relaxed for this file.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! One small stream per defect found by running the JVT-AVC_V1 suite (issue #44)
-//! and x264 streams around it. 0.17.4 fails every vector here, `params_change`
-//! only with threads.
+//! and x264 streams around it, and one per tool added since. 0.17.4 fails every
+//! vector here, `params_change` only with threads.
 //!
 //! `yuv` is the FNV-1a of ffmpeg's decode (display order, I420). The exception is
 //! `order_reset`: its pictures match ffmpeg's, but ffmpeg guesses the reorder
@@ -13,7 +13,8 @@
 //!
 //! x264 made the streams; what no encoder emits (per-slice filter parameters,
 //! List 1 co-located motion, the marking operations) was edited into the CAVLC
-//! slice headers.
+//! slice headers. The last six are x264 streams too, four of them with headers
+//! rewritten by `bench/rewrite_headers.py`: nothing at hand encodes field pictures.
 
 use rusty_h264_common::YuvFrame;
 use rusty_h264_decoder::{au_is_idr, split_access_units, Decoder};
@@ -75,6 +76,37 @@ const VECTORS: &[Vector] = &[
         stream: include_bytes!("../../../tests/conformance_data/params_change.264"),
         yuv: 0x8e552cb4ad466598,
     },
+    // From here on: what 0.17 refused, and `cr_qp`, which it decoded wrongly.
+    Vector {
+        name: "mbaff_cabac", // frame/field macroblock pairs, CABAC, 8x8 transform, temporal direct, B references
+        stream: include_bytes!("../../../tests/conformance_data/mbaff_cabac.264"),
+        yuv: 0x18df5b3bd640db4c,
+    },
+    Vector {
+        name: "mbaff_cavlc", // the same choice per pair, CAVLC, bottom field first, spatial direct, three slices
+        stream: include_bytes!("../../../tests/conformance_data/mbaff_cavlc.264"),
+        yuv: 0x51daab3b1faa5abe,
+    },
+    Vector {
+        name: "fields", // every picture a field
+        stream: include_bytes!("../../../tests/conformance_data/fields.264"),
+        yuv: 0x055e323d4d69d3ad,
+    },
+    Vector {
+        name: "paff", // frames, then fields that refer to them
+        stream: include_bytes!("../../../tests/conformance_data/paff.264"),
+        yuv: 0x4968e520bc5ce1c9,
+    },
+    Vector {
+        name: "weighted_b", // explicit weighted bi-prediction
+        stream: include_bytes!("../../../tests/conformance_data/weighted_b.264"),
+        yuv: 0x1067aeaac681b451,
+    },
+    Vector {
+        name: "cr_qp", // a Cr QP offset that differs from the Cb one
+        stream: include_bytes!("../../../tests/conformance_data/cr_qp.264"),
+        yuv: 0x3fcf85517478cc0b,
+    },
 ];
 
 fn fnv1a(frames: &[YuvFrame]) -> u64 {
@@ -128,7 +160,45 @@ fn one_access_unit_at_a_time() {
                 dec.recycle_frame(f);
             }
         }
+        while let Some(f) = dec.flush() {
+            period.push((dec.last_poc(), f));
+        }
         flush(&mut period, &mut out);
         out
     });
+}
+
+/// A field whose other half never comes is output by the next frame or `flush`.
+#[test]
+fn single_field_at_the_end() {
+    let s = include_bytes!("../../../tests/conformance_data/fields.264");
+    let aus = split_access_units(s);
+    let mut dec = Decoder::new();
+    let mut got = Vec::new();
+    for au in &aus[..aus.len() - 1] {
+        if let Some(f) = dec.decode(au).expect("decode") {
+            // Its old samples must not show through the missing lines.
+            got.push(f.clone());
+            dec.recycle_frame(f);
+        }
+    }
+    assert_eq!(got.len(), aus.len() / 2 - 1);
+    let half = dec.flush().expect("the single field");
+    assert!(dec.flush().is_none());
+    let rows: Vec<&[u8]> = half.y.chunks(half.width).collect();
+    assert!(rows.iter().skip(1).step_by(2).all(|r| r.iter().all(|&v| v == 128)));
+    let whole = Decoder::new().decode_stream(s).expect("decode");
+    let last: Vec<&[u8]> = whole[got.len()].y.chunks(half.width).collect();
+    assert!((0..rows.len()).step_by(2).all(|y| rows[y] == last[y]));
+}
+
+/// Damaged input: one more slice for a field that is already complete. It once
+/// reached records the field had handed on, and panicked.
+#[test]
+fn slice_for_a_finished_field() {
+    let s = include_bytes!("../../../tests/fuzz_seeds/late_field_slice.264");
+    let mut dec = Decoder::new();
+    let failed = split_access_units(s).into_iter().any(|au| dec.decode(au).is_err());
+    assert!(failed);
+    while dec.flush().is_some() {}
 }

@@ -110,9 +110,9 @@ pub struct Sps {
     /// transform+quant are BYPASSED (lossless residual). The decoder refuses
     /// such macroblocks rather than silently mis-decoding them.
     pub transform_bypass: bool,
-    /// `frame_mbs_only_flag`. When 0 the stream may use field coding; frame pictures
-    /// without MBAFF (x264's `fake-interlaced`) decode like any other, and only actual
-    /// field pictures or MBAFF are refused.
+    /// `frame_mbs_only_flag`. When 0 the stream may hold field pictures or MBAFF
+    /// frames; frame pictures without MBAFF (x264's `fake-interlaced`) decode like
+    /// any other.
     pub frame_mbs_only: bool,
 }
 
@@ -165,6 +165,8 @@ pub(crate) struct PocCycle {
 pub(crate) struct ActiveSps {
     sps: Sps,
     pub poc_cycle: PocCycle,
+    /// `mb_adaptive_frame_field_flag`: frame pictures are MBAFF frames.
+    pub mbaff: bool,
 }
 
 impl core::ops::Deref for ActiveSps {
@@ -295,12 +297,9 @@ impl ActiveSps {
         }
         let pic_height_in_mbs = pic_height_in_mbs as usize;
         // frame_mbs_only_flag == 0 only *permits* field coding: x264's fake-interlaced
-        // codes every picture as a progressive frame. MBAFF would make every frame
-        // picture interlace-coded, so it is refused here; field pictures are refused
-        // per slice (field_pic_flag).
-        if !frame_mbs_only_flag && r.read_bit()? {
-            return Err(DecodeError::Unsupported("interlace / field coding (MBAFF)"));
-        }
+        // codes every picture as a progressive frame. The slices say which path
+        // decodes them (see `Decoder::needs_interlaced`).
+        let mbaff = !frame_mbs_only_flag && r.read_bit()?;
         let crop_unit_y = if frame_mbs_only_flag { 2 } else { 4 };
         let direct_8x8_inference = r.read_bit()?;
         let cropping = r.read_bit()?;
@@ -344,7 +343,11 @@ impl ActiveSps {
             transform_bypass,
             frame_mbs_only: frame_mbs_only_flag,
         };
-        Ok(Self { sps, poc_cycle })
+        Ok(Self {
+            sps,
+            poc_cycle,
+            mbaff,
+        })
     }
 }
 

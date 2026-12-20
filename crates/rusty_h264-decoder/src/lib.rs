@@ -13,14 +13,16 @@
 //! B-slices (temporal + spatial direct, implicit + explicit weighted
 //! prediction), the 8×8 transform and 8×8 intra prediction, scaling matrices,
 //! in-loop deblocking, and a multi-reference DPB with POC reordering and MMCO.
-//! CABAC covers I, P and B slices incl. High-profile 8×8 residual (not yet: `I_PCM`).
+//! CABAC covers I, P and B slices incl. High-profile 8×8 residual and `I_PCM`.
+//! Interlaced streams (field pictures, MBAFF) decode into whole frames.
 //!
 //! This crate is `#![forbid(unsafe_code)]` and is **fuzzed to never panic or
 //! hang** on malformed input — errors surface as [`DecodeError`].
 //!
 //! [`Decoder::decode_stream`] is the one-call entry point (frames in display
 //! order); [`Decoder::decode`] is the streaming form (one picture per access
-//! unit, in decode order — pair it with [`Decoder::last_poc`]).
+//! unit, in decode order — pair it with [`Decoder::last_poc`], and call
+//! [`Decoder::flush`] after the last one).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 // One thread without `std`: the frame-thread clients, the E2 worker seam and
@@ -1198,6 +1200,19 @@ pub struct Decoder {
     detached_idr_long_term: bool,
     /// Frame-MT Phase B: publish row watermarks while decoding.
     pub(crate) frame_mt_row_progress: bool,
+    /// The interlaced path, from the first picture that needs it to the next IDR
+    /// picture that does not. Holds the references in that time.
+    pub(crate) interlaced: Option<Box<mb16::interlaced::engine::Engine>>,
+    /// Finished frames not returned yet. Only the interlaced path queues here: a
+    /// field without a partner is known to be one when the next frame starts.
+    pub(crate) late: alloc::collections::VecDeque<mb16::interlaced::engine::Finished>,
+    /// Number of IDR periods started; pictures are in display order within one.
+    pub(crate) period: u32,
+    /// `period` of the most recently returned picture.
+    pub(crate) last_period: u32,
+    /// `frame_num`, order count and field order counts of recent frames of a
+    /// stream that permits field coding, should the interlaced path take over.
+    pub(crate) field_pocs: Vec<(u32, i32, [i32; 2])>,
 }
 
 /// Running picture-order-count derivation state.
@@ -1366,13 +1381,45 @@ impl Decoder {
                     let nal_ref_idc = (nal[0] >> 5) & 3;
                     let is_idr = nal_type == NalUnitType::IdrSlice;
                     if let Some(f) = self.decode_slice(&rbsp, is_idr, nal_ref_idc)? {
+                        self.last_period = self.period;
                         frame = Some(f);
                     }
                 }
                 _ => {} // SEI, AUD, etc. ignored
             }
         }
-        Ok(frame)
+        if self.late.is_empty() {
+            return Ok(frame);
+        }
+        // Behind frames still queued: keep decode order.
+        if let Some(frame) = frame {
+            self.late.push_back(mb16::interlaced::engine::Finished {
+                poc: self.last_poc,
+                period: self.period,
+                frame,
+            });
+        }
+        Ok(self.next_late())
+    }
+
+    fn next_late(&mut self) -> Option<YuvFrame> {
+        let f = self.late.pop_front()?;
+        self.last_poc = f.poc;
+        self.last_period = f.period;
+        Some(f.frame)
+    }
+
+    /// Returns a frame that is decoded but was not returned yet. Call it after
+    /// the last access unit, until it returns `None`.
+    ///
+    /// Only interlaced streams hold one back, when a field comes without the other
+    /// field of its frame: that shows only once the next frame starts, or here.
+    /// The missing lines are grey.
+    pub fn flush(&mut self) -> Option<YuvFrame> {
+        if self.late.is_empty() {
+            self.finish_interlaced();
+        }
+        self.next_late()
     }
 
     /// Decodes a complete Annex-B byte stream and returns every picture in
@@ -1435,12 +1482,24 @@ impl Decoder {
     fn decode_stream_serial(&mut self, annex_b: &[u8]) -> Result<Vec<YuvFrame>, DecodeError> {
         let mut out = Vec::new();
         let mut gop: Vec<(i32, YuvFrame)> = Vec::new();
-        for au in split_access_units(annex_b) {
-            if au_is_idr(au) {
-                flush_gop(&mut gop, &mut out); // emit the prior GOP before the IDR
-            }
-            if let Some(frame) = self.decode(au)? {
+        let mut period = self.last_period;
+        let mut aus = split_access_units(annex_b).into_iter();
+        let mut ended = false;
+        loop {
+            let frame = if let Some(au) = aus.next() {
+                self.decode(au)?
+            } else {
+                ended = true;
+                self.flush()
+            };
+            if let Some(frame) = frame {
+                if self.last_period != period {
+                    period = self.last_period;
+                    flush_gop(&mut gop, &mut out); // an IDR ends the GOP before it
+                }
                 gop.push((self.last_poc, frame));
+            } else if ended {
+                break;
             }
         }
         flush_gop(&mut gop, &mut out);
@@ -1482,12 +1541,16 @@ impl Decoder {
         // loop gates P/B until Phase 3. `cabac_init_idc` (P/B only) is read below.
         let cabac = pps.entropy_coding_mode_flag;
         let frame_num = r.read_bits(sps.log2_max_frame_num)?;
-        // field_pic_flag is present whenever field coding is permitted; only frame
-        // pictures are decoded (MBAFF is refused at the SPS).
-        if !sps.frame_mbs_only && r.read_bit()? {
-            return Err(DecodeError::Unsupported(
-                "interlace / field coding (field picture)",
-            ));
+        // Interlaced pictures go to their own decoder, and so does everything that
+        // follows until an IDR picture: that decoder holds the references.
+        let field_pic = !sps.frame_mbs_only && r.read_bit()?;
+        let needed = Self::needs_interlaced(sps, pps, field_pic, is_b);
+        if needed || self.interlaced.is_some() {
+            if needed || !is_idr || first_mb_in_slice != 0 {
+                self.decode_slice_interlaced(rbsp, is_idr, nal_ref_idc)?;
+                return Ok(None);
+            }
+            self.leave_interlaced();
         }
         if is_idr {
             let _idr_pic_id = r.read_ue()?;
@@ -1510,6 +1573,12 @@ impl Decoder {
         // PicOrderCnt is determined by the first slice of the picture; later
         // slices share it (and must not re-advance the POC state).
         let pic_poc = if first_mb_in_slice == 0 {
+            if is_idr {
+                self.period = self.period.wrapping_add(1);
+            }
+            if !sps.frame_mbs_only {
+                self.note_field_pocs(sps, is_idr, nal_ref_idc, frame_num, poc_lsb, delta_poc);
+            }
             self.poc.compute_poc(
                 sps,
                 is_idr,
@@ -1982,6 +2051,29 @@ impl Decoder {
         self.grid_pool = pool;
         self.reclaim_retired();
         Ok(Some(frame))
+    }
+
+    /// Remembers the order counts of both fields of a frame picture (see
+    /// [`Self::field_pocs`]).
+    #[cold]
+    fn note_field_pocs(
+        &mut self,
+        sps: &ActiveSps,
+        is_idr: bool,
+        nal_ref_idc: u8,
+        frame_num: u32,
+        poc_lsb: u32,
+        delta: [i32; 2],
+    ) {
+        if nal_ref_idc == 0 {
+            return;
+        }
+        let mut state = self.poc.clone();
+        let p = state.compute_fields(sps, is_idr, nal_ref_idc, frame_num, poc_lsb, delta, 2);
+        if self.field_pocs.len() >= 32 {
+            self.field_pocs.remove(0);
+        }
+        self.field_pocs.push((frame_num, p[0].min(p[1]), p));
     }
 
     /// Frame-MT: commit an already-shared reference Arc (Phase B progress slot).

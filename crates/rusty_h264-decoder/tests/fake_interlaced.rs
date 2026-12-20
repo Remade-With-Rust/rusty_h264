@@ -11,9 +11,8 @@
 //! x264 (128x48 testsrc2, two B-frames, `fake-interlaced=1`: 2 map units, so 4 macroblock
 //! rows, cropped by 4 units of 4 rows); the reference is ffmpeg 8.1's decode. The pre-fix
 //! decoder refused it at the SPS.
-//! MBAFF (x264 `interlaced=1`) really is interlace coding and is still refused.
 
-use rusty_h264_decoder::{DecodeError, Decoder};
+use rusty_h264_decoder::Decoder;
 
 #[test]
 fn fake_interlaced_decodes_like_progressive() {
@@ -34,56 +33,26 @@ fn fake_interlaced_decodes_like_progressive() {
     );
 }
 
+/// The same encoder with `interlaced=1`: MBAFF frames, which take their own path.
 #[test]
-fn mbaff_is_still_refused() {
+fn mbaff_decodes() {
     let stream = include_bytes!("../../../tests/cabac_data/mbaff.264");
-    match Decoder::new().decode_stream(stream) {
-        Err(DecodeError::Unsupported(what)) => assert!(what.contains("MBAFF"), "{what}"),
-        other => panic!(
-            "expected Unsupported(MBAFF), got {:?}",
-            other.map(|f| f.len())
-        ),
-    }
+    let frames = Decoder::new().decode_stream(stream).expect("decode");
+    assert_eq!(frames.len(), 4);
 }
 
-/// A field picture (`field_pic_flag == 1`) is refused per slice with an error,
-/// never decoded as a frame and never a panic -- through `decode_stream` and
-/// through per-access-unit `decode`.
-///
-/// The vector is `fake_interlaced.264` with ONE bit set: `field_pic_flag` in the
-/// first IDR slice header (NAL bit 21, right after the 4-bit `frame_num`; ffmpeg's
-/// `trace_headers` then reads it as a bottom field). Nothing after the flag is
-/// consistent with field coding, which is the point: the decoder must stop at the
-/// flag rather than parse on. Real field-coded streams (JVT conformance
-/// CVFI1_Sony_D, all field pictures; CVPA1_TOSHIBA_B, PAFF) were checked to be
-/// refused the same way when this test was written; they are too large to vendor.
+/// `fake_interlaced.264` with ONE bit set: `field_pic_flag` in the first IDR slice
+/// header, so the slice claims to be a bottom field. Nothing after the flag fits
+/// that, and no partner field follows: whatever comes out, it must not panic, and
+/// the decoder must be usable afterwards.
 #[test]
-fn field_picture_is_refused() {
+fn false_field_flag_is_survived() {
     let stream = include_bytes!("../../../tests/cabac_data/field_pic.264");
-    match Decoder::new().decode_stream(stream) {
-        Err(DecodeError::Unsupported(what)) => {
-            assert!(what.contains("field picture"), "{what}")
-        }
-        other => panic!(
-            "expected Unsupported(field picture), got {:?}",
-            other.map(|f| f.len())
-        ),
-    }
-
     let mut dec = Decoder::new();
-    let aus = rusty_h264_decoder::split_access_units(stream);
-    match dec.decode(aus[0]) {
-        Err(DecodeError::Unsupported(what)) => {
-            assert!(what.contains("field picture"), "{what}")
-        }
-        other => panic!(
-            "expected Unsupported(field picture), got {:?}",
-            other.map(|f| f.is_some())
-        ),
+    for au in rusty_h264_decoder::split_access_units(stream) {
+        let _ = dec.decode(au);
     }
-    // The rest of the stream references the refused picture; it must keep
-    // returning errors (or nothing), not panic and not invent frames.
-    for au in &aus[1..] {
-        assert!(!matches!(dec.decode(au), Ok(Some(_))));
-    }
+    while dec.flush().is_some() {}
+    let good = include_bytes!("../../../tests/cabac_data/fake_interlaced.264");
+    assert_eq!(dec.decode_stream(good).expect("decode").len(), 6);
 }

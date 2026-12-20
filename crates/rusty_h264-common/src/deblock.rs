@@ -3886,6 +3886,252 @@ fn filter_frame_rows_impl<const PRE: bool>(
     }
 }
 
+// ===========================================================================
+// Single edges, for callers that walk the picture themselves
+// ===========================================================================
+//
+// `filter_frame_rows` filters whole frames of frame macroblocks. The decoder's
+// interlaced path decides each edge (and its line distance) on its own, and asks
+// for one edge at a time through these.
+
+/// Which way an edge runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EdgeDir {
+    /// A vertical edge: samples are filtered along the rows.
+    Vertical,
+    /// A horizontal edge: samples are filtered along the columns.
+    Horizontal,
+}
+
+/// Filters one line of luma samples across an edge. `q0` is the first sample
+/// after the edge, `step` the distance between samples along the line.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_luma_line_at(
+    plane: &mut [u8],
+    q0: usize,
+    step: usize,
+    bs: u8,
+    qp: i32,
+    offset_a: i32,
+    offset_b: i32,
+) {
+    let ia = qp.saturating_add(offset_a).clamp(0, 51) as usize;
+    let ib = qp.saturating_add(offset_b).clamp(0, 51) as usize;
+    let (alpha, beta) = (ALPHA[ia], BETA[ib]);
+    if bs == 0 || alpha == 0 || beta == 0 || q0 < 4 * step {
+        return;
+    }
+    let Some(line) = plane.get_mut(q0 - 4 * step..q0 + 3 * step + 1) else {
+        return;
+    };
+    let at = |i: usize| line[i * step] as i32;
+    let (p3, p2, p1, p0) = (at(0), at(1), at(2), at(3));
+    let (a0, a1, a2, a3) = (at(4), at(5), at(6), at(7));
+    if (p0 - a0).abs() >= alpha || (p1 - p0).abs() >= beta || (a1 - a0).abs() >= beta {
+        return;
+    }
+    let mut set = |i: usize, v: i32| line[i * step] = v.clamp(0, 255) as u8;
+    let (ap, aq) = ((p2 - p0).abs() < beta, (a2 - a0).abs() < beta);
+    if bs < 4 {
+        let tc0 = TC0[ia][bs as usize - 1];
+        let tc = tc0 + ap as i32 + aq as i32;
+        let d = (((a0 - p0) * 4 + (p1 - a1) + 4) >> 3).clamp(-tc, tc);
+        set(3, p0 + d);
+        set(4, a0 - d);
+        let mid = (p0 + a0 + 1) >> 1;
+        if ap {
+            set(2, p1 + ((p2 + mid - 2 * p1) >> 1).clamp(-tc0, tc0));
+        }
+        if aq {
+            set(5, a1 + ((a2 + mid - 2 * a1) >> 1).clamp(-tc0, tc0));
+        }
+        return;
+    }
+    let close = (p0 - a0).abs() < (alpha >> 2) + 2;
+    if close && ap {
+        set(3, (p2 + 2 * p1 + 2 * p0 + 2 * a0 + a1 + 4) >> 3);
+        set(2, (p2 + p1 + p0 + a0 + 2) >> 2);
+        set(1, (2 * p3 + 3 * p2 + p1 + p0 + a0 + 4) >> 3);
+    } else {
+        set(3, (2 * p1 + p0 + a1 + 2) >> 2);
+    }
+    if close && aq {
+        set(4, (p1 + 2 * p0 + 2 * a0 + 2 * a1 + a2 + 4) >> 3);
+        set(5, (p0 + a0 + a1 + a2 + 2) >> 2);
+        set(6, (2 * a3 + 3 * a2 + a1 + a0 + p0 + 4) >> 3);
+    } else {
+        set(4, (2 * a1 + a0 + p1 + 2) >> 2);
+    }
+}
+
+/// [`filter_luma_line_at`] for one chroma plane.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_chroma_line_at(
+    plane: &mut [u8],
+    q0: usize,
+    step: usize,
+    bs: u8,
+    qp: i32,
+    offset_a: i32,
+    offset_b: i32,
+) {
+    let ia = qp.saturating_add(offset_a).clamp(0, 51) as usize;
+    let ib = qp.saturating_add(offset_b).clamp(0, 51) as usize;
+    let (alpha, beta) = (ALPHA[ia], BETA[ib]);
+    if bs == 0 || alpha == 0 || beta == 0 || q0 < 2 * step {
+        return;
+    }
+    let Some(line) = plane.get_mut(q0 - 2 * step..q0 + step + 1) else {
+        return;
+    };
+    let at = |i: usize| line[i * step] as i32;
+    let (p1, p0, a0, a1) = (at(0), at(1), at(2), at(3));
+    if (p0 - a0).abs() >= alpha || (p1 - p0).abs() >= beta || (a1 - a0).abs() >= beta {
+        return;
+    }
+    let (p, q) = if bs < 4 {
+        let tc = TC0[ia][bs as usize - 1] + 1;
+        let d = (((a0 - p0) * 4 + (p1 - a1) + 4) >> 3).clamp(-tc, tc);
+        (p0 + d, a0 - d)
+    } else {
+        ((2 * p1 + p0 + a1 + 2) >> 2, (2 * a1 + a0 + p1 + 2) >> 2)
+    };
+    line[step] = p.clamp(0, 255) as u8;
+    line[2 * step] = q.clamp(0, 255) as u8;
+}
+
+/// Filters one 16-sample luma edge. `q0` is the first sample after the edge,
+/// `stride` the distance between rows, `bs` the strength of each 4-sample piece
+/// and `qp` the average QP of the two sides. Strength 4 applies to the whole edge.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_luma_edge(
+    plane: &mut [u8],
+    q0: usize,
+    stride: usize,
+    dir: EdgeDir,
+    bs: [u8; 4],
+    qp: i32,
+    offset_a: i32,
+    offset_b: i32,
+) {
+    let (across, along) = match dir {
+        EdgeDir::Vertical => (1, stride),
+        EdgeDir::Horizontal => (stride, 1),
+    };
+    #[cfg(accel)]
+    {
+        use rusty_h264_accel as k;
+        let ia = qp.saturating_add(offset_a).clamp(0, 51) as usize;
+        let (alpha, tcl) = (ALPHA[ia], &TC_LUMA_LANES[ia]);
+        let beta = BETA[qp.saturating_add(offset_b).clamp(0, 51) as usize];
+        if alpha == 0 || beta == 0 || q0 < 4 * across {
+            return;
+        }
+        let p = &mut plane[q0 - 4 * across..];
+        let tc = bs.map(|b| tcl[(b & 7) as usize]);
+        match (dir, bs[0] == 4) {
+            (EdgeDir::Vertical, false) => k::deblock_luma_lt4_h(p, stride, alpha, beta, &tc),
+            (EdgeDir::Vertical, true) => k::deblock_luma_eq4_h(p, stride, alpha, beta),
+            (EdgeDir::Horizontal, false) => k::deblock_luma_lt4_v(p, stride, alpha, beta, &tc),
+            (EdgeDir::Horizontal, true) => k::deblock_luma_eq4_v(p, stride, alpha, beta),
+        }
+    }
+    #[cfg(not(accel))]
+    for i in 0..16 {
+        filter_luma_line_at(plane, q0 + i * along, across, bs[i >> 2], qp, offset_a, offset_b);
+    }
+    let _ = along;
+}
+
+/// [`filter_luma_edge`] for the 8-sample chroma edge, both planes. `qp` holds the
+/// average chroma QP of Cb and of Cr.
+#[allow(clippy::too_many_arguments)]
+pub fn filter_chroma_edge(
+    cb: &mut [u8],
+    cr: &mut [u8],
+    q0: usize,
+    stride: usize,
+    dir: EdgeDir,
+    bs: [u8; 4],
+    qp: [i32; 2],
+    offset_a: i32,
+    offset_b: i32,
+) {
+    let (across, along) = match dir {
+        EdgeDir::Vertical => (1, stride),
+        EdgeDir::Horizontal => (stride, 1),
+    };
+    #[cfg(accel)]
+    if qp[0] == qp[1] {
+        use rusty_h264_accel as k;
+        let ia = qp[0].saturating_add(offset_a).clamp(0, 51) as usize;
+        let (alpha, tcl) = (ALPHA[ia], &TC_CHROMA_LANES[ia]);
+        let beta = BETA[qp[0].saturating_add(offset_b).clamp(0, 51) as usize];
+        if alpha == 0 || beta == 0 || q0 < 2 * across {
+            return;
+        }
+        let (u, v) = (&mut cb[q0 - 2 * across..], &mut cr[q0 - 2 * across..]);
+        let tc = bs.map(|b| tcl[(b & 7) as usize]);
+        match (dir, bs[0] == 4) {
+            (EdgeDir::Vertical, false) => k::deblock_chroma_lt4_h(u, v, stride, alpha, beta, &tc),
+            (EdgeDir::Vertical, true) => k::deblock_chroma_eq4_h(u, v, stride, alpha, beta),
+            (EdgeDir::Horizontal, false) => k::deblock_chroma_lt4_v(u, v, stride, alpha, beta, &tc),
+            (EdgeDir::Horizontal, true) => k::deblock_chroma_eq4_v(u, v, stride, alpha, beta),
+        }
+        return;
+    }
+    for (plane, qp) in [(cb, qp[0]), (cr, qp[1])] {
+        for i in 0..8 {
+            let at = q0 + i * along;
+            filter_chroma_line_at(plane, at, across, bs[i >> 1], qp, offset_a, offset_b);
+        }
+    }
+}
+
+#[cfg(test)]
+mod single_edge_tests {
+    use super::*;
+
+    /// The kernels against the line filters, every strength and direction.
+    #[test]
+    fn edges_match_the_line_filters() {
+        const S: usize = 48;
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        for round in 0..4000 {
+            let spread = 1 + round % 40;
+            let base: Vec<u8> = (0..S * S).map(|_| (100 + next(spread)) as u8).collect();
+            let dir = [EdgeDir::Vertical, EdgeDir::Horizontal][round as usize % 2];
+            let bs = match next(4) {
+                0 => [4; 4],
+                _ => core::array::from_fn(|_| next(4) as u8),
+            };
+            let (qp, oa, ob) = (next(52) as i32, next(13) as i32 - 6, next(13) as i32 - 6);
+            let q0 = 16 * S + 16;
+            let (across, along) = match dir {
+                EdgeDir::Vertical => (1, S),
+                EdgeDir::Horizontal => (S, 1),
+            };
+            let (mut a, mut b) = (base.clone(), base.clone());
+            filter_luma_edge(&mut a, q0, S, dir, bs, qp, oa, ob);
+            for i in 0..16 {
+                filter_luma_line_at(&mut b, q0 + i * along, across, bs[i >> 2], qp, oa, ob);
+            }
+            assert!(a == b, "luma {dir:?} {bs:?} qp {qp}");
+            let (mut u, mut v) = (base.clone(), base.clone());
+            filter_chroma_edge(&mut u, &mut v, q0, S, dir, bs, [qp; 2], oa, ob);
+            let mut b = base;
+            for i in 0..8 {
+                filter_chroma_line_at(&mut b, q0 + i * along, across, bs[i >> 1], qp, oa, ob);
+            }
+            assert!(u == b && v == b, "chroma {dir:?} {bs:?} qp {qp}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

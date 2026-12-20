@@ -132,6 +132,13 @@ pub fn write_cbp_intra(w: &mut BitWriter, cbp: u32) {
 
 /// Decodes a `coded_block_pattern` (`me(v)`) for an Inter macroblock.
 pub fn read_cbp_inter(r: &mut BitReader) -> Result<u32, OutOfData> {
+    read_cbp_inter_inline(r)
+}
+
+/// [`read_cbp_inter`], inlined into every caller. The decoder's hot loops use this form:
+/// left to itself the compiler inlines only a function with a single caller.
+#[inline(always)]
+pub fn read_cbp_inter_inline(r: &mut BitReader) -> Result<u32, OutOfData> {
     let code_num = r.read_ue()? as usize;
     // See read_cbp_intra: out-of-table me(v) is an error, not cbp 0.
     CBP_INTER.get(code_num).map(|&v| v as u32).ok_or(OutOfData)

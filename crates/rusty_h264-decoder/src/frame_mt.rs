@@ -116,7 +116,9 @@ struct JobOut {
     worker: Decoder,
 }
 
-fn assemble(stream: &[u8]) -> Result<Vec<PicPacket>, DecodeError> {
+/// Groups the stream into pictures. `None` if one of them needs the interlaced
+/// path, whose pictures depend on each other field by field.
+fn assemble(stream: &[u8]) -> Result<Option<Vec<PicPacket>>, DecodeError> {
     let mut params = std::sync::Arc::new(ParamSets::default());
     let mut pics: Vec<PicPacket> = Vec::new();
     let mut cur: Option<PicPacket> = None;
@@ -146,7 +148,7 @@ fn assemble(stream: &[u8]) -> Result<Vec<PicPacket>, DecodeError> {
                 let is_idr = nal_type == NalUnitType::IdrSlice;
                 let mut r = BitReader::new(&rbsp);
                 let first_mb = r.read_ue()? as usize;
-                let _slice_type = r.read_ue()?;
+                let slice_type = r.read_ue()?;
                 let pps_id = r.read_ue()?;
                 let pps = params
                     .pps
@@ -156,6 +158,13 @@ fn assemble(stream: &[u8]) -> Result<Vec<PicPacket>, DecodeError> {
                     .sps
                     .get(&pps.seq_parameter_set_id)
                     .ok_or(DecodeError::MissingParameterSet)?;
+                let field_pic = !sps.frame_mbs_only && {
+                    r.read_bits(sps.log2_max_frame_num)?;
+                    r.read_bit()?
+                };
+                if Decoder::needs_interlaced(sps, pps, field_pic, slice_type % 5 == 1) {
+                    return Ok(None);
+                }
                 let mb_w = sps.pic_width_in_mbs as usize;
                 let mb_h = sps.pic_height_in_mbs as usize;
                 let cw = mb_w * 16;
@@ -207,7 +216,7 @@ fn assemble(stream: &[u8]) -> Result<Vec<PicPacket>, DecodeError> {
             prior_refs.push(i);
         }
     }
-    Ok(pics)
+    Ok(Some(pics))
 }
 
 /// Advance POC state from the first slice of a picture (submit-thread copy).
@@ -351,7 +360,12 @@ pub(crate) fn decode_stream_threaded_sink(
 ) -> Result<usize, DecodeError> {
     let threads = threads.max(1);
     let row_progress = row_progress_on();
-    let pics = assemble(annex_b)?;
+    let Some(pics) = assemble(annex_b)? else {
+        let frames = Decoder::new().decode_stream_serial(annex_b)?;
+        let n = frames.len();
+        frames.into_iter().for_each(sink);
+        return Ok(n);
+    };
     let n = pics.len();
     if n == 0 {
         return Ok(0);
