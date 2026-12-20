@@ -16,6 +16,13 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 - The AVX2 averaging kernel computed a pointer one row past its plane after the last row.
   It was never read or written through. Both were found by Miri.
 
+### Performance
+
+- **Builds that do not target AVX2 run 9% to 13% fewer instructions** (decoding, callgrind,
+  six x264 streams). Those unchecked instructions could not be inlined there, so each one
+  was a function call. This is how a user of the published crate normally builds. Builds
+  for x86-64-v3 are unchanged.
+
 ## [0.18.0] - 2026-12-20
 
 The decoder reads **interlaced video**: field pictures, MBAFF, and streams that mix
