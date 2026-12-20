@@ -179,6 +179,20 @@ pub fn luma16x16_pred(
     left: &[u8; 16],
     corner: u8,
 ) -> [u8; 256] {
+    luma16x16_pred_inline(mode, avail_top, avail_left, top, left, corner)
+}
+
+/// [`luma16x16_pred`], inlined into every caller. The decoder's hot loops use this form:
+/// left to itself the compiler inlines only a function with a single caller.
+#[inline(always)]
+pub fn luma16x16_pred_inline(
+    mode: I16Mode,
+    avail_top: bool,
+    avail_left: bool,
+    top: &[u8; 16],
+    left: &[u8; 16],
+    corner: u8,
+) -> [u8; 256] {
     if abl_intra() {
         return [128; 256];
     }
@@ -256,6 +270,20 @@ pub fn luma16x16_pred(
 /// to the left, `corner` above-left. `avail_top`/`avail_left` gate DC only;
 /// callers must not select a mode whose neighbors are unavailable.
 pub fn intra4x4_pred(
+    mode: u8,
+    avail_top: bool,
+    avail_left: bool,
+    top: &[u8; 8],
+    left: &[u8; 4],
+    corner: u8,
+) -> [u8; 16] {
+    intra4x4_pred_inline(mode, avail_top, avail_left, top, left, corner)
+}
+
+/// [`intra4x4_pred`], inlined into every caller. The decoder's hot loops use this form:
+/// left to itself the compiler inlines only a function with a single caller.
+#[inline(always)]
+pub fn intra4x4_pred_inline(
     mode: u8,
     avail_top: bool,
     avail_left: bool,
@@ -418,6 +446,12 @@ pub fn intra4x4_pred(
 /// regions, each predicted from its available neighbor run. Returns the 64
 /// predicted samples in raster order. `top`/`left` are the 8 neighbor samples.
 pub fn chroma8x8_dc(avail_top: bool, avail_left: bool, top: &[u8; 8], left: &[u8; 8]) -> [u8; 64] {
+    chroma8x8_dc_inline(avail_top, avail_left, top, left)
+}
+
+/// [`chroma8x8_dc`], inlined into every caller (see [`chroma8x8_pred_inline`]).
+#[inline(always)]
+pub fn chroma8x8_dc_inline(avail_top: bool, avail_left: bool, top: &[u8; 8], left: &[u8; 8]) -> [u8; 64] {
     let mut out = [128u8; 64];
     for &(bx, by) in &CHROMA_4X4_SCAN_XY {
         let (x0, y0) = (bx * 4, by * 4);
@@ -467,6 +501,20 @@ pub fn chroma8x8_dc(avail_top: bool, avail_left: bool, top: &[u8; 8], left: &[u8
 /// 0 = DC, 1 = Horizontal, 2 = Vertical, 3 = Plane. `top`/`left` are the 8
 /// neighbor samples; `corner` is the above-left (Plane only).
 pub fn chroma8x8_pred(
+    mode: u8,
+    avail_top: bool,
+    avail_left: bool,
+    top: &[u8; 8],
+    left: &[u8; 8],
+    corner: u8,
+) -> [u8; 64] {
+    chroma8x8_pred_inline(mode, avail_top, avail_left, top, left, corner)
+}
+
+/// [`chroma8x8_pred`], inlined into every caller. The decoder's hot loops use this form:
+/// left to itself the compiler inlines only a function with a single caller.
+#[inline(always)]
+pub fn chroma8x8_pred_inline(
     mode: u8,
     avail_top: bool,
     avail_left: bool,
@@ -534,7 +582,7 @@ pub fn chroma8x8_pred(
             }
             out
         }
-        _ => chroma8x8_dc(avail_top, avail_left, top, left),
+        _ => chroma8x8_dc_inline(avail_top, avail_left, top, left),
     }
 }
 

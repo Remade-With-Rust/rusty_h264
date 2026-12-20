@@ -232,6 +232,9 @@ fn main() {
                     gop.push((dec.last_poc(), keep));
                 }
             }
+            while let Some(frame) = dec.flush() {
+                gop.push((dec.last_poc(), frame));
+            }
             if !done {
                 gop.sort_by_key(|pair| pair.0);
                 for (_, fr) in gop.drain(..) {
@@ -258,6 +261,10 @@ fn main() {
                         break;
                     }
                 }
+            }
+            while let Some(fr) = dec.flush() {
+                f += 1;
+                p += fr.width * fr.height;
             }
         }
         let e = t.elapsed().as_secs_f64();

@@ -5,6 +5,8 @@
 //! matches encoder reconstruction bit-for-bit.
 #![allow(clippy::needless_range_loop)]
 
+pub(crate) mod interlaced;
+
 #[allow(unused_imports)]
 use alloc::borrow::ToOwned;
 #[allow(unused_imports)] // MutexPf is std-only (the MV dump); LockPf is used in both
@@ -20,13 +22,14 @@ use alloc::vec;
 #[allow(unused_imports)]
 use alloc::vec::Vec;
 use rusty_h264_common::bit_reader::OutOfData;
-use rusty_h264_common::cavlc::{decode_residual_block_into, read_cbp_inter, read_cbp_intra};
+use rusty_h264_common::cavlc::{decode_residual_block_into, read_cbp_inter_inline as read_cbp_inter, read_cbp_intra};
 use rusty_h264_common::inter::{
     inter_partitions, mc_chroma_padded, mc_luma_padded, predict_mv, predict_partition_mv,
     MvNeighbor,
 };
 use rusty_h264_common::predict::{
-    chroma8x8_pred, chroma_qp, intra4x4_pred, intra8x8_pred, luma16x16_pred, nnz_raster_from_z,
+    chroma8x8_pred_inline as chroma8x8_pred, chroma_qp, intra4x4_pred_inline as intra4x4_pred,
+    intra8x8_pred, luma16x16_pred_inline as luma16x16_pred, nnz_raster_from_z,
     reconstruct_4x4_dc_into, reconstruct_4x4_scan_into, reconstruct_8x8_into, I16Mode,
     CHROMA_4X4_SCAN_XY, LUMA_4X4_SCAN_XY,
 };
@@ -13907,6 +13910,7 @@ use rusty_h264_common::cabac_tables::CACHE30;
 use rusty_h264_common::cabac_tables::G_SCAN4;
 
 /// P `sub_mb_type` CABAC (openh264 `ParseSubMBTypeCabac`, ctx 21). 0=8×8, 1=8×4, 2=4×8, 3=4×4.
+#[inline(always)] // two slice loops call it; neither may lose the inlining
 fn parse_sub_mb_type_p_cabac(cab: &mut crate::cabac::Cabac) -> u32 {
     const S: usize = 21;
     let (data, mut e, ctx) = cab.view();
@@ -13991,6 +13995,7 @@ fn mb_type_b_eng(e: &mut Eng, data: &[u8], ctx: &mut Ctx, b: usize, ctx_inc: usi
 
 /// B `sub_mb_type` CABAC (openh264 `ParseBSubMBTypeCabac`, ctx base 36). Returns 0..=12
 /// per spec Table 7-18 (0 = B_Direct_8x8, 1 = B_L0_8x8, ..., 12 = B_Bi_4x4).
+#[inline(always)] // two slice loops call it; neither may lose the inlining
 fn parse_sub_mb_type_b_cabac(cab: &mut crate::cabac::Cabac) -> u32 {
     const B: usize = 36;
     let (data, mut e, ctx) = cab.view();
@@ -14202,6 +14207,7 @@ fn mb_type_p_eng(e: &mut Eng, data: &[u8], ctx: &mut Ctx) -> u32 {
 /// `ctx_inc` = (left MB is I_16x16/non-intra) + (top MB is …), i.e. 0..2; the corner
 /// MB has no neighbours so `ctx_inc = 0`. Returns the raw mb_type: 0 = I_NxN (I_4x4/
 /// I_8x8), 1..24 = I_16x16 (pred-mode/cbp packed), 25 = I_PCM.
+#[inline(always)] // two slice loops call it; neither may lose the inlining
 fn parse_mb_type_i_cabac(cab: &mut crate::cabac::Cabac, ctx_inc: usize) -> u32 {
     const O: usize = 3; // ctxIdxOffset for I-slice mb_type
     let (data, mut e, ctx) = cab.view();

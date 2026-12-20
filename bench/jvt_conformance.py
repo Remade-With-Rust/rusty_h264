@@ -30,11 +30,8 @@ LIST = (
     "4deabd8d4c7dbce0d02c0995bda4597211c1b8aa/test_suites/h.264/JVT-AVC_V1.json"
 )
 UNSUPPORTED = (
-    "interlace / field coding (MBAFF)",
-    "interlace / field coding (field picture)",
     "slice groups (FMO)",
     "SP/SI slices",
-    "explicit B weighted prediction",
 )
 
 
