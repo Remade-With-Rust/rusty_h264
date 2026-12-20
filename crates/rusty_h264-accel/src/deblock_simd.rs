@@ -485,8 +485,8 @@ mod sse2 {
 
     /// `lt4_core` on 16 i16 lanes: the same operations in the same order, one
     /// 256-bit register per row instead of two 128-bit halves.
-    #[cfg(target_feature = "avx2")]
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn lt4_core256(
         p2: __m256i, p1: __m256i, p0: __m256i, q0: __m256i, q1: __m256i, q2: __m256i,
         alpha: __m256i, beta: __m256i, tc0: __m256i,
@@ -527,9 +527,12 @@ mod sse2 {
     /// 16 lanes, the filter core runs once, and each modified row is one pack
     /// and one 16-byte store. Lane k is column k in both forms, so the bytes
     /// are the same (`luma_v_matches_scalar`).
-    #[cfg(target_feature = "avx2")]
-    #[inline(always)]
-    pub unsafe fn luma_lt4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
+    ///
+    /// # Safety
+    /// The CPU has AVX2; `p3` holds 7 rows at `stride` plus 16 bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn luma_lt4_v_avx2(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
         let base = p3.as_mut_ptr();
         let r = |k: usize| base.add(k * stride);
         let ld16 = |p: *const u8| _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i));
@@ -550,9 +553,20 @@ mod sse2 {
         st16(r(5), nq1);
     }
 
-    #[cfg(not(target_feature = "avx2"))]
+    /// Horizontal luma edge, bS<4: 16 columns at once where the CPU has AVX2, found
+    /// at run time so that a baseline x86-64 build (any user of the published
+    /// crate) gets it too; two 8-column halves otherwise.
     #[inline(always)]
     pub unsafe fn luma_lt4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
+        if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
+            luma_lt4_v_avx2(p3, stride, alpha, beta, tc)
+        } else {
+            luma_lt4_v_sse2(p3, stride, alpha, beta, tc)
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn luma_lt4_v_sse2(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
         let (a, b) = (_mm_set1_epi16(alpha as i16), _mm_set1_epi16(beta as i16));
         let base = p3.as_mut_ptr();
         let tcs = tc_lanes4_pair(tc);
@@ -904,6 +918,15 @@ mod tests {
                     deblock_luma_lt4_v(&mut a, stride, 20, 6, &tcset);
                     luma_lt4_v_scalar(&mut b, stride, 20, 6, &tcset);
                     assert_eq!(a, b, "luma lt4 v spread={spread} seed={seed} tc={tcset:?}");
+                    // A CPU with AVX2 never dispatches to the SSE2 arm: ask for it.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let mut e = vec![0u8; 8 * stride + 16];
+                        if spread == 255 { fill(&mut e, seed) } else { fill_smooth(&mut e, seed, spread) }
+                        // SAFETY: SSE2 is part of x86-64, and `e` holds 8 rows plus 16 bytes.
+                        unsafe { sse2::luma_lt4_v_sse2(&mut e, stride, 20, 6, &tcset) };
+                        assert_eq!(e, b, "sse2 luma lt4 v spread={spread} seed={seed} tc={tcset:?}");
+                    }
 
                     let mut c = vec![0u8; 8 * stride + 16];
                     if spread == 255 { fill(&mut c, seed) } else { fill_smooth(&mut c, seed, spread) }

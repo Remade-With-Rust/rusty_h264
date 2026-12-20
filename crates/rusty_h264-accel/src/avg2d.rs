@@ -11,9 +11,10 @@
 //! exact `(a + b + 1) >> 1` of unsigned bytes, and the scalar tail and the scalar
 //! twin compute the same expression.
 //!
-//! AVX2 is the x86-64-v3 baseline this workspace builds for; every other target
-//! takes the scalar twin (the per-row form it replaces). A NEON twin is not
-//! written yet.
+//! AVX2 is found at RUN TIME unless the build already targets it: users of the
+//! published crate build for baseline x86-64. Without it the scalar twin runs (the
+//! per-row form it replaces), which LLVM already turns into SSE2 `pavgb`; a hand
+//! SSE2 form was measured and is no better. A NEON twin is not written yet.
 
 /// Scalar twin and oracle.
 pub fn avg_2d_scalar(
@@ -57,11 +58,11 @@ pub fn avg_2d(
             && (h - 1) * a_stride + w <= a.len()
             && (h - 1) * b_stride + w <= b.len()
     );
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
         crate::census::AVG_2D.wide();
         // SAFETY: the three w x h blocks are inside their planes (asserted above);
-        // AVX2 is enabled for this compilation.
+        // the CPU has AVX2 (tested on the line above).
         unsafe {
             x86::avg_2d_avx2(
                 dst.as_mut_ptr(),
@@ -76,20 +77,19 @@ pub fn avg_2d(
         };
         return;
     }
-    #[allow(unreachable_code)]
-    {
-        crate::census::AVG_2D.scalar();
-        avg_2d_scalar(dst, d_stride, a, a_stride, b, b_stride, w, h)
-    }
+    crate::census::AVG_2D.scalar();
+    avg_2d_scalar(dst, d_stride, a, a_stride, b, b_stride, w, h)
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
 
     /// # Safety
-    /// Rows `0..h`, columns `0..w` of all three blocks are in bounds at their strides.
-    #[inline(always)]
+    /// The CPU has AVX2, and rows `0..h`, columns `0..w` of all three blocks are in
+    /// bounds at their strides.
+    #[inline]
+    #[target_feature(enable = "avx2")]
     pub(super) unsafe fn avg_2d_avx2(
         mut d: *mut u8,
         ds: usize,

@@ -14,9 +14,10 @@
 //! sums), and the saturating chain `packs_epi32 -> adds_epi16 -> packus` lands on
 //! exactly `clamp(pred + res, 0, 255)` (the argument made in `idct4x4`).
 //!
-//! AVX2 is the x86-64-v3 baseline this workspace builds for. Other targets (and an
-//! x86-64 build without AVX2) take the scalar twin, which is what the decoder ran
-//! before the kernel existed. A NEON twin is not written yet.
+//! AVX2 is found at RUN TIME unless the build already targets it. It used to be a
+//! build-time `cfg` only: this workspace builds for x86-64-v3, so every benchmark
+//! here ran the kernel and every user of the published crate, whose build targets
+//! baseline x86-64, got the scalar twin. A NEON twin is not written yet.
 
 /// One-dimensional inverse 8x8 transform (spec 8.5.13.2), wrapping i32: the
 /// release semantics of `common::transform::inv_1d_8x8`.
@@ -107,29 +108,27 @@ pub fn idct8x8_add(
     r_stride: usize,
 ) {
     assert!(p_off + 7 * p_stride + 8 <= pred.len() && r_off + 7 * r_stride + 8 <= rec.len());
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
         crate::census::IDCT8X8_ADD.wide();
         // SAFETY: both 8x8 windows are inside their planes (asserted above); coeffs
-        // is a fixed [i32; 64]; AVX2 is enabled for this compilation.
+        // is a fixed [i32; 64]; the CPU has AVX2 (tested on the line above).
         return unsafe {
             x86::idct8x8_add_avx2(coeffs, pred, p_off, p_stride, rec, r_off, r_stride)
         };
     }
-    #[allow(unreachable_code)]
-    {
-        crate::census::IDCT8X8_ADD.scalar();
-        idct8x8_add_scalar(coeffs, pred, p_off, p_stride, rec, r_off, r_stride)
-    }
+    crate::census::IDCT8X8_ADD.scalar();
+    idct8x8_add_scalar(coeffs, pred, p_off, p_stride, rec, r_off, r_stride)
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
 
     /// 8x8 i32 transpose: rows in, columns out (8 unpack-32, 8 unpack-64, 8 lane
     /// permutes).
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn transpose8(r: [__m256i; 8]) -> [__m256i; 8] {
         let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
         let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -160,12 +159,29 @@ mod x86 {
     }
 
     /// Lane-wise `inv_1d` over eight vectors (wrapping i32, like the oracle).
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn inv1d(d: [__m256i; 8]) -> [__m256i; 8] {
-        let add = |a, b| _mm256_add_epi32(a, b);
-        let sub = |a, b| _mm256_sub_epi32(a, b);
-        let h = |a| _mm256_srai_epi32::<1>(a);
-        let q = |a| _mm256_srai_epi32::<2>(a);
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn add(a: __m256i, b: __m256i) -> __m256i {
+            _mm256_add_epi32(a, b)
+        }
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn sub(a: __m256i, b: __m256i) -> __m256i {
+            _mm256_sub_epi32(a, b)
+        }
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn h(a: __m256i) -> __m256i {
+            _mm256_srai_epi32::<1>(a)
+        }
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn q(a: __m256i) -> __m256i {
+            _mm256_srai_epi32::<2>(a)
+        }
         let a0 = add(d[0], d[4]);
         let a4 = sub(d[0], d[4]);
         let a2 = sub(h(d[2]), d[6]);
@@ -194,7 +210,10 @@ mod x86 {
         ]
     }
 
-    #[inline(always)]
+    /// # Safety
+    /// The CPU has AVX2, and both 8x8 windows are inside their planes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
     pub(super) unsafe fn idct8x8_add_avx2(
         coeffs: &[i32; 64],
         pred: &[u8],
@@ -205,7 +224,16 @@ mod x86 {
         r_stride: usize,
     ) {
         let c = coeffs.as_ptr() as *const __m256i;
-        let rows: [__m256i; 8] = core::array::from_fn(|i| _mm256_loadu_si256(c.add(i)));
+        let rows = [
+            _mm256_loadu_si256(c),
+            _mm256_loadu_si256(c.add(1)),
+            _mm256_loadu_si256(c.add(2)),
+            _mm256_loadu_si256(c.add(3)),
+            _mm256_loadu_si256(c.add(4)),
+            _mm256_loadu_si256(c.add(5)),
+            _mm256_loadu_si256(c.add(6)),
+            _mm256_loadu_si256(c.add(7)),
+        ];
         // Row pass runs ALONG each row = across lanes: transpose so lanes index rows.
         let a = inv1d(transpose8(rows));
         // Column pass: transpose back so lanes index columns; o[k] is output row k.

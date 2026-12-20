@@ -51,7 +51,10 @@ for custom kernels and ASM:
   to Cisco’s `h264dec`. **CABAC entropy decode** (Main profile) is live: I/P/B
   slices incl. I_4x4 + I_16x16 intra, all P/B partition types and spatial/temporal
   direct decode **pixel-exact vs ffmpeg**, verified symbol-by-symbol against an
-  instrumented openh264 oracle. The decoder is **fuzzed to never panic or hang**
+  instrumented openh264 oracle. On the official **JVT-AVC_V1** suite, **77 of 135
+  streams match their reference MD5 and none decodes wrongly**; the other 58 use
+  interlaced coding, FMO, SP/SI slices or explicit weighted B prediction and are
+  refused with a clear error. The decoder is **fuzzed to never panic or hang**
   on malformed input.
 - **Encoder:** Baseline **and Main** — intra, P-frames, quarter-pel MC, in-loop
   deblocking, ABR rate control, with **CABAC entropy coding default-on**
@@ -74,6 +77,7 @@ for custom kernels and ASM:
 | `unsafe` in the codec core | extensive | **0** — `#![forbid(unsafe_code)]` |
 | License | GPL / BSD | **BSD-2** (embed freely) |
 | Decoder bit-exact vs `h264dec` | — | **35/35 clean corpus streams** |
+| Official JVT-AVC_V1 suite | — | **77 match, 58 refused, 0 wrong** (135 streams) |
 | Encoder bit-exact vs ffmpeg | — | **QP 0–51, intra + inter** |
 | Custom kernels / ASM | — | **first-class** — plug in your own for extra speed |
 
@@ -357,7 +361,7 @@ kernels are vendored, so no openh264 checkout is required. Build
 - [x] In-loop deblocking (intra + inter strengths, 8×8-transform-aware)
 - [x] **Encoder** P-frames: `P_Skip`/16×16/16×8/8×16, quarter-pel MC, rate-aware ME, multi-ref DPB, ABR rate control
 - [x] **Encoder bit-exact vs ffmpeg**, intra + inter, QP 0–51
-- [x] **Decoder B-slices**: temporal/spatial direct, implicit/explicit weighted prediction, `B_Skip`/`B_Direct`/B-partitions
+- [x] **Decoder B-slices**: temporal/spatial direct, implicit weighted prediction, `B_Skip`/`B_Direct`/B-partitions
 - [x] **Decoder High profile (CAVLC)**: 8×8 transform & intra, scaling lists, weighted pred — 35/35 clean corpus streams bit-exact vs `h264dec`
 - [x] **openh264 SIMD asm** (MC/deblock/transform) — vendored + self-contained, **on by default** (needs `nasm`)
 - [x] **Decoder speed pass**: rdtsc-accurate stage profiler + byte-identical redundancy bricks (Baseline B-skip, DPB move-not-clone, deblock empty grids). *(The Mpx/s figures once quoted here came from a differential harness later shown to be unsound — see the Performance section for the current paired numbers.)*
@@ -382,9 +386,11 @@ kernels are vendored, so no openh264 checkout is required. Build
   scalar twins kept as oracles — **12/15 paired, z = 2.32**, default-on
   (`RS_H264_BS_PACKED=0` opts out). Workspace now builds `-C target-cpu=x86-64-v3`: the
   safe core previously emitted **zero AVX2** (0 ymm vs 1,463)
-- [ ] CABAC `I_PCM` and High-profile 8×8 CABAC residual (decode)
 - [ ] Sub-8×8 shapes (8×4 / 4×8 / 4×4) within a `P_8x8`
-- [ ] Full conformance vs the JVT bitstream suite
+- [x] **JVT-AVC_V1: nothing decodes wrongly** — 77 of 135 streams match, 58 are refused
+  (`python bench/jvt_conformance.py` reruns the suite)
+- [ ] The refused part of the JVT suite: MBAFF (27 streams), field pictures (25), FMO (3),
+  SP/SI slices (2), explicit weighted B prediction (1)
 
 ## `no_std`
 

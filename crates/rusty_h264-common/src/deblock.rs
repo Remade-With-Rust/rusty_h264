@@ -1331,7 +1331,12 @@ pub fn pack_mb(
 /// the resize added more than the copy saved. Re-priced here because the packer
 /// changed underneath it -- most records are now a splat, so the copy is a larger
 /// share of what is left.)
-#[inline]
+///
+/// `inline(always)`: the decoder's rare "slices with different lists" path calls
+/// this too, and a second caller was enough for LLVM to outline both -- the hot
+/// loop then built every record in a temporary and copied it, +5% instructions
+/// on CAVLC 720p. The rare path is `#[cold]`, so its copy costs nothing.
+#[inline(always)]
 pub fn pack_mb_into(
     info: &BlockInfo,
     has1: bool,

@@ -10,7 +10,7 @@
 //!
 //! Measure with `bench/pinmt.ps1` — not the 1T CPU race.
 
-use crate::params::{Pps, Sps};
+use crate::params::{ActiveSps, Pps};
 use crate::sync::MutexPf;
 use crate::{DecodeError, Decoder, PocState, Ref, RefFrame};
 use alloc::collections::BTreeMap as HashMap;
@@ -83,7 +83,18 @@ fn dep_allows_early(inflight: &HashMap<usize, Ref>, d: usize) -> bool {
     r.ready_rows.load(std::sync::atomic::Ordering::Acquire) >= EARLY_LEAD_ROWS
 }
 
+/// Parameter sets in force at one point of the stream.
+#[derive(Clone, Default)]
+struct ParamSets {
+    sps: HashMap<u32, std::sync::Arc<ActiveSps>>,
+    pps: HashMap<u32, std::sync::Arc<Pps>>,
+}
+
 struct PicPacket {
+    /// The sets active when this picture started. A stream may redefine an id
+    /// between pictures, so "the last set with this id" is the wrong one for
+    /// every picture before the change.
+    params: std::sync::Arc<ParamSets>,
     nals: Vec<Vec<u8>>,
     is_ref: bool,
     is_idr: bool,
@@ -105,22 +116,11 @@ struct JobOut {
     worker: Decoder,
 }
 
-fn assemble(
-    stream: &[u8],
-) -> Result<
-    (
-        HashMap<u32, std::sync::Arc<Sps>>,
-        HashMap<u32, std::sync::Arc<Pps>>,
-        Vec<PicPacket>,
-        usize,
-    ),
-    DecodeError,
-> {
-    let mut sps_map = HashMap::new();
-    let mut pps_map = HashMap::new();
+fn assemble(stream: &[u8]) -> Result<Vec<PicPacket>, DecodeError> {
+    let mut params = std::sync::Arc::new(ParamSets::default());
     let mut pics: Vec<PicPacket> = Vec::new();
     let mut cur: Option<PicPacket> = None;
-    let mut max_refs = 1usize;
+    let mut max_refs: Vec<usize> = Vec::new();
 
     for nal in split_annex_b(stream) {
         if nal.is_empty() {
@@ -131,13 +131,16 @@ fn assemble(
         let rbsp = emulation_unprevent(&nal[1..]);
         match nal_type {
             NalUnitType::Sps => {
-                let s = Sps::parse(&rbsp)?;
-                max_refs = s.max_num_ref_frames.max(1) as usize;
-                sps_map.insert(s.seq_parameter_set_id, std::sync::Arc::new(s));
+                let s = ActiveSps::parse(&rbsp)?;
+                std::sync::Arc::make_mut(&mut params)
+                    .sps
+                    .insert(s.seq_parameter_set_id, std::sync::Arc::new(s));
             }
             NalUnitType::Pps => {
                 let p = Pps::parse(&rbsp)?;
-                pps_map.insert(p.pic_parameter_set_id, std::sync::Arc::new(p));
+                std::sync::Arc::make_mut(&mut params)
+                    .pps
+                    .insert(p.pic_parameter_set_id, std::sync::Arc::new(p));
             }
             NalUnitType::IdrSlice | NalUnitType::NonIdrSlice => {
                 let is_idr = nal_type == NalUnitType::IdrSlice;
@@ -145,10 +148,12 @@ fn assemble(
                 let first_mb = r.read_ue()? as usize;
                 let _slice_type = r.read_ue()?;
                 let pps_id = r.read_ue()?;
-                let pps = pps_map
+                let pps = params
+                    .pps
                     .get(&pps_id)
                     .ok_or(DecodeError::MissingParameterSet)?;
-                let sps = sps_map
+                let sps = params
+                    .sps
                     .get(&pps.seq_parameter_set_id)
                     .ok_or(DecodeError::MissingParameterSet)?;
                 let mb_w = sps.pic_width_in_mbs as usize;
@@ -161,7 +166,9 @@ fn assemble(
                     if let Some(p) = cur.take() {
                         pics.push(p);
                     }
+                    max_refs.push(sps.max_num_ref_frames.max(1) as usize);
                     cur = Some(PicPacket {
+                        params: std::sync::Arc::clone(&params),
                         nals: vec![nal.to_vec()],
                         is_ref: nal_ref_idc != 0,
                         is_idr,
@@ -189,27 +196,24 @@ fn assemble(
     }
 
     let mut prior_refs: Vec<usize> = Vec::new();
-    for i in 0..pics.len() {
-        if pics[i].is_idr {
-            pics[i].dep_refs.clear();
+    for (i, (pic, max_refs)) in pics.iter_mut().zip(max_refs).enumerate() {
+        if pic.is_idr {
             prior_refs.clear();
         } else {
             let start = prior_refs.len().saturating_sub(max_refs);
-            pics[i].dep_refs = prior_refs[start..].to_vec();
+            pic.dep_refs = prior_refs[start..].to_vec();
         }
-        if pics[i].is_ref {
+        if pic.is_ref {
             prior_refs.push(i);
         }
     }
-    Ok((sps_map, pps_map, pics, max_refs))
+    Ok(pics)
 }
 
 /// Advance POC state from the first slice of a picture (submit-thread copy).
 /// Returns `(frame_num, pic_poc)` for progress-slot identity.
 fn advance_poc(
     poc: &mut PocState,
-    sps: &HashMap<u32, std::sync::Arc<Sps>>,
-    pps: &HashMap<u32, std::sync::Arc<Pps>>,
     packet: &PicPacket,
 ) -> Result<(u32, i32), DecodeError> {
     let nal = packet.nals.first().ok_or(DecodeError::Truncated)?;
@@ -219,8 +223,9 @@ fn advance_poc(
     let rbsp = emulation_unprevent(&nal[1..]);
     let mut r = BitReader::new(&rbsp);
     let _first_mb = r.read_ue()?;
-    let _slice_type = r.read_ue()?;
+    let slice_type = r.read_ue()?;
     let pps_id = r.read_ue()?;
+    let ParamSets { sps, pps } = &*packet.params;
     let pps = pps.get(&pps_id).ok_or(DecodeError::MissingParameterSet)?;
     let sps = sps
         .get(&pps.seq_parameter_set_id)
@@ -235,16 +240,16 @@ fn advance_poc(
         let _idr_pic_id = r.read_ue()?;
     }
     let mut poc_lsb = 0u32;
-    let mut delta_poc_bottom = 0i32;
+    let mut delta_poc = [0i32; 2];
     if sps.pic_order_cnt_type == 0 {
         poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
         if pps.bottom_field_pic_order_present {
-            delta_poc_bottom = r.read_se()?;
+            delta_poc[1] = r.read_se()?;
         }
     } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
-        let _ = r.read_se()?;
+        delta_poc[0] = r.read_se()?;
         if pps.bottom_field_pic_order_present {
-            let _ = r.read_se()?;
+            delta_poc[1] = r.read_se()?;
         }
     }
     let pic_poc = poc.compute_poc(
@@ -253,14 +258,17 @@ fn advance_poc(
         nal_ref_idc,
         frame_num,
         poc_lsb,
-        delta_poc_bottom,
+        delta_poc,
     );
+    if nal_ref_idc != 0 && !is_idr && crate::header_has_reset(&mut r, pps, slice_type)? {
+        // As a reference this picture counts as frame 0, order count 0.
+        poc.reset(delta_poc[1]);
+        return Ok((0, 0));
+    }
     Ok((frame_num, pic_poc))
 }
 
 fn decode_pic_detached(
-    sps: &HashMap<u32, std::sync::Arc<Sps>>,
-    pps: &HashMap<u32, std::sync::Arc<Pps>>,
     refs: Vec<Ref>,
     packet: &PicPacket,
     row_progress: bool,
@@ -269,8 +277,8 @@ fn decode_pic_detached(
     progress: Option<Ref>,
 ) -> Result<JobOut, DecodeError> {
     let mut d = Decoder::default();
-    d.sps = sps.clone();
-    d.pps = pps.clone();
+    d.sps = packet.params.sps.clone();
+    d.pps = packet.params.pps.clone();
     d.refs = refs;
     d.prev_ref_frame_num = prev_ref_frame_num;
     d.detach_dpb = true;
@@ -343,7 +351,7 @@ pub(crate) fn decode_stream_threaded_sink(
 ) -> Result<usize, DecodeError> {
     let threads = threads.max(1);
     let row_progress = row_progress_on();
-    let (sps, pps, pics, _max_refs) = assemble(annex_b)?;
+    let pics = assemble(annex_b)?;
     let n = pics.len();
     if n == 0 {
         return Ok(0);
@@ -353,16 +361,12 @@ pub(crate) fn decode_stream_threaded_sink(
         mpsc::sync_channel::<(usize, Vec<Ref>, u32, PocState, Option<Ref>)>(threads * 2);
     let (res_tx, res_rx) = mpsc::channel::<Result<JobOut, DecodeError>>();
 
-    let sps_w = sps.clone();
-    let pps_w = pps.clone();
     let pics_w = pics.clone();
     thread::scope(|scope| {
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         for _ in 0..threads {
             let res_tx = res_tx.clone();
             let job_rx = std::sync::Arc::clone(&job_rx);
-            let sps_w = sps_w.clone();
-            let pps_w = pps_w.clone();
             let pics_w = pics_w.clone();
             scope.spawn(move || loop {
                 let msg = { job_rx.lock_pf().recv() };
@@ -371,8 +375,6 @@ pub(crate) fn decode_stream_threaded_sink(
                 };
                 let Some(pic_w) = pics_w.get(idx) else { break };
                 let mut out = match decode_pic_detached(
-                    &sps_w,
-                    &pps_w,
                     refs,
                     pic_w,
                     row_progress,
@@ -421,7 +423,7 @@ pub(crate) fn decode_stream_threaded_sink(
                     break;
                 }
                 let poc_for_worker = submit_poc.clone();
-                let (frame_num, pic_poc) = advance_poc(&mut submit_poc, &sps, &pps, pic)?;
+                let (frame_num, pic_poc) = advance_poc(&mut submit_poc, pic)?;
 
                 let progress = if row_progress && pic.is_ref {
                     let mut slot =
@@ -459,8 +461,12 @@ pub(crate) fn decode_stream_threaded_sink(
                 let Some(mut job) = pending.remove(&next_commit) else {
                     break;
                 };
-                if pics.get(next_commit).is_some_and(|p| p.is_idr) {
+                let is_idr = pics.get(next_commit).is_some_and(|p| p.is_idr);
+                if is_idr {
                     dpb.clear();
+                }
+                // Operation 5 starts a new output order just as an IDR does.
+                if is_idr || job.worker.last_reset {
                     gop.sort_by_key(|p| p.0);
                     for (_, fr) in gop.drain(..) {
                         sink(fr);
@@ -469,7 +475,14 @@ pub(crate) fn decode_stream_threaded_sink(
                 }
                 if let Some(r) = job.new_ref.take() {
                     r.mark_fully_ready();
-                    job.worker.refs = std::mem::take(&mut dpb);
+                    if row_progress {
+                        // The worker started from a guess (in-flight references).
+                        job.worker.refs = std::mem::take(&mut dpb);
+                    }
+                    // Otherwise every earlier reference was committed before this
+                    // picture was submitted, so the worker's own DPB is the exact
+                    // one -- including the placeholders it added for a gap in
+                    // `frame_num`, which `dpb` has never seen.
                     job.worker.commit_detached_ref_arc(r)?;
                     dpb = std::mem::take(&mut job.worker.refs);
                     inflight.remove(&next_commit);
@@ -499,6 +512,7 @@ impl Clone for PicPacket {
     fn clone(&self) -> Self {
         Self {
             nals: self.nals.clone(),
+            params: std::sync::Arc::clone(&self.params),
             is_ref: self.is_ref,
             is_idr: self.is_idr,
             dep_refs: self.dep_refs.clone(),
