@@ -802,12 +802,17 @@ impl Decoder {
         if h.first_mb == 0 {
             self.begin_interlaced(e, sps, h, w, rows, max_fn)?;
         }
+        // A slice goes on exactly where the one before it stopped. In particular,
+        // none belongs to a picture that already has all its macroblocks.
+        let first = h.first_mb.saturating_mul(1 + h.mbaff as usize);
+        let here = |c: &&mut Box<Cur>| {
+            c.st == h.st && c.mbaff == h.mbaff && c.w == w && c.next == first && first < c.total
+        };
         let c = e
             .cur
             .as_mut()
-            .filter(|c| {
-                c.st == h.st && c.w == w && c.total == w * pic_rows && c.next > 0 || h.first_mb == 0
-            })
+            .filter(here)
+            .filter(|c| c.total == w * pic_rows)
             .ok_or(DecodeError::Unsupported(
                 "slice continues a missing picture",
             ))?;
@@ -868,7 +873,6 @@ impl Decoder {
             tmp: None,
             nb_of: (NONE, false),
         };
-        let first = h.first_mb.saturating_mul(1 + h.mbaff as usize);
         let next = if cabac {
             r.align_to_byte()?;
             let (data, at) = (r.data(), r.bit_pos() / 8);

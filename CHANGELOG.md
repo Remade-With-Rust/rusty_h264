@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.18.0] - 2026-12-20
+
+The decoder reads **interlaced video**: field pictures, MBAFF, and streams that mix
+them with progressive frames, as broadcast TV, Blu-ray, camcorders and CCTV produce.
+The official JVT-AVC_V1 suite goes from 77 to **130 of 135** streams matching, still
+with none decoded wrongly; the five left use FMO (3) or SP/SI slices (2) and are
+refused. Of the High-profile suite (JVT-FR-EXT, 69 streams) all 44 that are 8-bit
+4:2:0 match.
+
+### Added
+
+- **Interlaced decoding**: field pictures (PAFF) and macroblock-adaptive frame/field
+  coding (MBAFF), CAVLC and CABAC, Main and High profile. Both fields come back in one
+  `YuvFrame`.
+- **Explicit weighted prediction in B slices.**
+- **`Decoder::flush`** returns a frame whose second field never came; call it after the
+  last access unit until it returns `None`. Progressive streams never need it, and
+  `decode_stream` does it for you.
+
+### Fixed
+
+- **A Cr QP offset that differs from the Cb one** (`second_chroma_qp_index_offset`) was
+  ignored: wrong colours, no error. Streams that use it decode correctly now.
+
+### Performance
+
+- Progressive streams keep their own path. Executed instructions on eight x264 streams
+  (callgrind, the workspace's x86-64-v3 build) against 0.17.5: -0.24% to +0.004%.
+- Interlaced streams decode on one thread for now, also when more are asked for.
+
 ## [0.17.5] - 2026-12-19
 
 A decoder correctness release, and a faster one. The official JVT-AVC_V1 suite (135 streams, Fluster's

@@ -191,3 +191,14 @@ fn single_field_at_the_end() {
     let last: Vec<&[u8]> = whole[got.len()].y.chunks(half.width).collect();
     assert!((0..rows.len()).step_by(2).all(|y| rows[y] == last[y]));
 }
+
+/// Damaged input: one more slice for a field that is already complete. It once
+/// reached records the field had handed on, and panicked.
+#[test]
+fn slice_for_a_finished_field() {
+    let s = include_bytes!("../../../tests/fuzz_seeds/late_field_slice.264");
+    let mut dec = Decoder::new();
+    let failed = split_access_units(s).into_iter().any(|au| dec.decode(au).is_err());
+    assert!(failed);
+    while dec.flush().is_some() {}
+}
