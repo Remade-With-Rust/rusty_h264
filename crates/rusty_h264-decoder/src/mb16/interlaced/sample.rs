@@ -12,6 +12,7 @@ use rusty_h264_common::deblock::{
     filter_luma_line_at,
 };
 use rusty_h264_common::inter::{mc_chroma_padded_pair, mc_luma_padded_pre, with_mc_scratch};
+use rusty_h264_common::transform::transpose_8x8;
 
 /// Dequantisation constants of a 4x4 block.
 pub(crate) type Dq4 = DequantQp;
@@ -327,47 +328,91 @@ fn weigh_any<S: Sample>(p: &mut [S], (w, o): (i32, i32), d: i32, depth: u8) {
     }
 }
 
-/// A copy of `w` x `h` samples at (`x`, `y`) of a padded picture. Positions past the
-/// padding, which repeats the picture's edge, read its last sample. The padding is
-/// read as it is: a field window (see `Window::in_frame`) keeps real lines there.
-fn patch<const W: usize>(
+/// The largest block motion compensation reads: 16 samples and the filter's reach.
+const REACH: usize = 21;
+
+/// The `w` x `h` samples at (`x`, `y`) of a padded picture, if it holds them all.
+#[inline]
+fn inside<'a>(
+    (pw, ph, pad): (usize, usize, usize),
+    p: &'a [u16],
+    stride: usize,
+    (x, y): (i32, i32),
+    (w, h): (usize, usize),
+) -> Option<&'a [u16]> {
+    let x = usize::try_from(x.checked_add(pad as i32)?).ok()?;
+    let y = usize::try_from(y.checked_add(pad as i32)?).ok()?;
+    if x + w > pw + 2 * pad || y + h > ph + 2 * pad {
+        return None;
+    }
+    p.get(y * stride + x..(y + h - 1) * stride + x + w)
+}
+
+/// A copy of those samples for a block that leaves the picture, in rows of [`REACH`].
+/// Positions past the padding, which repeats the picture's edge, read its last sample.
+/// The padding is read as it is: a field window (see `Window::in_frame`) keeps real
+/// lines there.
+#[cold]
+#[inline(never)]
+fn patch(
     (pw, ph, pad): (usize, usize, usize),
     p: &[u16],
     stride: usize,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
-    out: &mut [[i32; W]],
-) {
+) -> [u16; REACH * REACH] {
+    let mut out = [0; REACH * REACH];
     let (x, y) = (x.saturating_add(pad as i32), y.saturating_add(pad as i32));
     let (wide, tall) = ((pw + 2 * pad) as i32, (ph + 2 * pad) as i32);
-    for (r, row) in out.iter_mut().enumerate().take(h) {
+    for (r, row) in out.chunks_exact_mut(REACH).enumerate().take(h) {
         let yy = y.saturating_add(r as i32).clamp(0, tall - 1) as usize;
         let line = p.get(yy * stride..).unwrap_or(&[]);
-        if x >= 0 && x + w as i32 <= wide {
-            if let Some(src) = line.get(x as usize..x as usize + w) {
-                for (d, &s) in row.iter_mut().zip(src) {
-                    *d = s as i32;
-                }
-                continue;
-            }
-        }
         for (k, d) in row.iter_mut().enumerate().take(w) {
             let xx = x.saturating_add(k as i32).clamp(0, wide - 1) as usize;
-            *d = line.get(xx).map_or(0, |&s| s as i32);
+            *d = line.get(xx).copied().unwrap_or(0);
         }
     }
+    out
+}
+
+/// `f` of every index, as a plain loop: it always becomes vector code.
+#[inline(always)]
+fn each<const W: usize>(f: impl Fn(usize) -> i32) -> [i32; W] {
+    let mut out = [0; W];
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = f(x);
+    }
+    out
 }
 
 /// The six-tap half-sample filter (8-241), unrounded, over six rows or columns.
 #[inline(always)]
-fn tap6<const W: usize>(v: [&[i32]; 6]) -> [i32; W] {
-    let v = v.map(|r| &r[..W]);
-    core::array::from_fn(|x| {
-        let far = v[0][x] + v[5][x];
-        let mid = v[1][x] + v[4][x];
-        let near = v[2][x] + v[3][x];
-        far - 5 * mid + 20 * near
+fn tap6<const W: usize, T: Copy + Into<i32>>(v: [&[T; W]; 6]) -> [i32; W] {
+    let at = |k: usize, x: usize| -> i32 { v[k][x].into() };
+    each(|x| {
+        let (far, mid) = (at(0, x) + at(5, x), at(1, x) + at(4, x));
+        far - 5 * mid + 20 * (at(2, x) + at(3, x))
     })
+}
+
+/// `v` without its `S` extra bits, in `0..=max`.
+#[inline(always)]
+fn rounded<const W: usize, const S: u32>(v: [i32; W], max: i32) -> [i32; W] {
+    each(|x| ((v[x] + (1 << (S - 1))) >> S).max(0).min(max))
+}
+
+#[inline(always)]
+fn mean<const W: usize>(a: [i32; W], b: [i32; W]) -> [i32; W] {
+    each(|x| (a[x] + b[x] + 1) >> 1)
+}
+
+#[inline(always)]
+fn put<const W: usize>(row: &mut [u16], v: [i32; W]) {
+    if let Some(row) = row.first_chunk_mut::<W>() {
+        for x in 0..W {
+            row[x] = v[x] as u16;
+        }
+    }
 }
 
 /// Quarter-sample luma (8.4.2.2.1) of a block `W` samples wide.
@@ -379,69 +424,132 @@ fn luma_block<const W: usize>(win: &Window, p: &[u16], stride: usize, out: &mut 
         win.at.0 as i32 + (mx >> 2) - 2,
         win.at.1 as i32 + (my >> 2) - 2,
     );
-    let mut t = [[0i32; 21]; 21];
-    patch(win.size, p, stride, at, (W + 5, h + 5), &mut t);
-    let max = (1 << win.depth) - 1;
-    let half = |v: [i32; W]| v.map(|v| ((v + 16) >> 5).clamp(0, max));
-    let mean =
-        |a: [i32; W], b: [i32; W]| -> [i32; W] { core::array::from_fn(|x| (a[x] + b[x] + 1) >> 1) };
-    // For row `y` of the block: full samples, the half samples between them, those
-    // below them, and the ones in the middle. `dx`, `dy` pick a neighbour.
-    let full = |y: usize, dx: usize| -> [i32; W] {
-        let r = &t[y + 2][2 + dx..][..W];
-        core::array::from_fn(|x| r[x])
-    };
-    let raw_across = |r: &[i32; 21]| tap6::<W>(core::array::from_fn(|k| &r[k..]));
-    let across = |y: usize| half(raw_across(&t[y + 2]));
-    let down = |y: usize, dx: usize| half(tap6::<W>(core::array::from_fn(|k| &t[y + k][2 + dx..])));
-    let mut mid = [[0i32; W]; 21];
-    if (fx == 2 && fy != 0) || (fy == 2 && fx != 0) {
-        for (m, r) in mid.iter_mut().zip(&t).take(h + 5) {
-            *m = raw_across(r);
+    let size = (W + 5, h + 5);
+    let copy;
+    let (src, stride) = match inside(win.size, p, stride, at, size) {
+        Some(src) => (src, stride),
+        None => {
+            copy = patch(win.size, p, stride, at, size);
+            (&copy[..], REACH)
         }
+    };
+    // `W` samples of line `y`, from column `x`. The slice holds every one asked for.
+    let line = |y: usize, x: usize| -> &[u16; W] {
+        src.get(y * stride + x..)
+            .and_then(|r| r.first_chunk())
+            .unwrap_or(&[0; W])
+    };
+    if (fx, fy) == (0, 0) {
+        for (y, row) in out.chunks_exact_mut(W).enumerate().take(h) {
+            row.copy_from_slice(line(y + 2, 2));
+        }
+        return;
     }
-    let middle = |y: usize| {
-        tap6::<W>(core::array::from_fn(|k| &mid[y + k][..]))
-            .map(|v| ((v + 512) >> 10).clamp(0, max))
+    let max = (1 << win.depth) - 1;
+    let half = |v: [i32; W]| rounded::<W, 5>(v, max);
+    // For row `y` of the block: full samples, the half samples between them, those
+    // below them, and the ones in the middle. `dx` picks a neighbour.
+    let full = |y: usize, dx: usize| -> [i32; W] {
+        let r = line(y + 2, 2 + dx);
+        each(|x| r[x] as i32)
+    };
+    let raw_across = |y: usize| {
+        tap6::<W, u16>([
+            line(y, 0),
+            line(y, 1),
+            line(y, 2),
+            line(y, 3),
+            line(y, 4),
+            line(y, 5),
+        ])
+    };
+    let across = |y: usize| half(raw_across(y + 2));
+    let down = |y: usize, dx: usize| {
+        let x = 2 + dx;
+        half(tap6::<W, u16>([
+            line(y, x),
+            line(y + 1, x),
+            line(y + 2, x),
+            line(y + 3, x),
+            line(y + 4, x),
+            line(y + 5, x),
+        ]))
     };
     let (right, below) = ((fx == 3) as usize, (fy == 3) as usize);
-    for (y, row) in out.chunks_exact_mut(W).enumerate().take(h) {
+    let rows = out.chunks_exact_mut(W).enumerate().take(h);
+    if fx == 2 && fy != 0 || fy == 2 && fx != 0 {
+        // The middle samples filter down the unrounded rows; `six` holds the last six.
+        let mut six: [[i32; W]; 6] = [[0; W]; 6];
+        for (y, r) in six.iter_mut().enumerate().skip(1) {
+            *r = raw_across(y - 1);
+        }
+        for (y, row) in rows {
+            six.copy_within(1.., 0);
+            six[5] = raw_across(y + 5);
+            let [a, b, c, d, e, f] = &six;
+            let v = tap6::<W, i32>([a, b, c, d, e, f]);
+            let v = rounded::<W, 10>(v, max);
+            put(
+                row,
+                match (fx, fy) {
+                    (2, 2) => v,
+                    (2, _) => mean(v, half(six[2 + below])),
+                    _ => mean(v, down(y, right)),
+                },
+            );
+        }
+        return;
+    }
+    for (y, row) in rows {
         let v = match (fx, fy) {
-            (0, 0) => full(y, 0),
             (2, 0) => across(y),
             (0, 2) => down(y, 0),
-            (2, 2) => middle(y),
             (_, 0) => mean(full(y, right), across(y)),
             (0, _) => mean(full(y + below, 0), down(y, 0)),
-            (2, _) => mean(middle(y), across(y + below)),
-            (_, 2) => mean(middle(y), down(y, right)),
             _ => mean(across(y + below), down(y, right)),
         };
-        for (o, v) in row.iter_mut().zip(v) {
-            *o = v as u16;
-        }
+        put(row, v);
     }
 }
 
-/// Eighth-sample chroma (8.4.2.2.2) of a block `W` samples wide.
-fn chroma_block<const W: usize>(win: &Window, p: &[u16], stride: usize, out: &mut [u16]) {
+/// Eighth-sample chroma (8.4.2.2.2) of a block `W` samples wide; `W1` is `W + 1`.
+fn chroma_block<const W: usize, const W1: usize>(
+    win: &Window,
+    p: &[u16],
+    stride: usize,
+    out: &mut [u16],
+) {
     let h = win.block.1;
     let (mx, my) = win.mv;
     let (fx, fy) = (mx & 7, my & 7);
     let at = (win.at.0 as i32 + (mx >> 3), win.at.1 as i32 + (my >> 3));
-    let mut t = [[0i32; 9]; 9];
-    patch(win.size, p, stride, at, (W + 1, h + 1), &mut t);
-    let across = |r: &[i32; 9]| -> [i32; W] {
-        let (a, b) = (&r[..W], &r[1..][..W]);
-        core::array::from_fn(|x| (8 - fx) * a[x] + fx * b[x])
-    };
-    let mut top = across(&t[0]);
-    for (row, next) in out.chunks_exact_mut(W).zip(&t[1..]).take(h) {
-        let low = across(next);
-        for ((o, a), b) in row.iter_mut().zip(top).zip(low) {
-            *o = (((8 - fy) * a + fy * b + 32) >> 6) as u16;
+    let size = (W + 1, h + 1);
+    let copy;
+    let (src, stride) = match inside(win.size, p, stride, at, size) {
+        Some(src) => (src, stride),
+        None => {
+            copy = patch(win.size, p, stride, at, size);
+            (&copy[..], REACH)
         }
-        top = low;
+    };
+    // The four weights. Each row is stored as it is computed: that becomes vector code.
+    let (right, below) = (fx as u32, fy as u32);
+    let (a, b) = ((8 - right) * (8 - below), right * (8 - below));
+    let (c, d) = ((8 - right) * below, right * below);
+    let next = src.get(stride..).unwrap_or(&[]);
+    let rows = src.chunks(stride.max(1)).zip(next.chunks(stride.max(1)));
+    for (out, (top, low)) in out.chunks_exact_mut(W).zip(rows).take(h) {
+        let (Some(out), Some(t), Some(l)) = (
+            out.first_chunk_mut::<W>(),
+            top.first_chunk::<W1>(),
+            low.first_chunk::<W1>(),
+        ) else {
+            return;
+        };
+        for x in 0..W {
+            let v = a * t[x] as u32 + b * t[x + 1] as u32 + c * l[x] as u32 + d * l[x + 1] as u32;
+            out[x] = ((v + 32) >> 6) as u16;
+        }
     }
 }
 
@@ -624,11 +732,21 @@ fn add_block<const N: usize>(
     (ro, rs): Spot,
     depth: u8,
 ) {
-    for (r, row) in res.chunks_exact(N).enumerate() {
-        let p = &pred[po + r * ps..][..N];
-        let d = &mut rec[ro + r * rs..][..N];
-        for ((d, &p), &v) in d.iter_mut().zip(p).zip(row) {
-            *d = clip((v.wrapping_add(32) >> 6).wrapping_add(p as i32), depth);
+    let max = (1 << depth) - 1;
+    for (r, res) in res.chunks_exact(N).enumerate() {
+        let p = pred.get(po + r * ps..).and_then(|p| p.first_chunk::<N>());
+        let (Some(p), Some(res)) = (p, res.first_chunk::<N>()) else {
+            return;
+        };
+        let Some(d) = rec
+            .get_mut(ro + r * rs..)
+            .and_then(|d| d.first_chunk_mut::<N>())
+        else {
+            return;
+        };
+        for x in 0..N {
+            let v = (res[x].wrapping_add(32) >> 6).wrapping_add(p[x] as i32);
+            d[x] = v.max(0).min(max) as u16;
         }
     }
 }
@@ -705,128 +823,201 @@ fn filter_line<const LUMA: bool>(
     }
 }
 
+/// `H` rows of `W` samples from `first`, or `None` if the picture ends before.
+#[inline(always)]
+fn rows<const W: usize, const H: usize>(
+    p: &[u16],
+    first: usize,
+    stride: usize,
+) -> Option<[[i16; W]; H]> {
+    let mut out = [[0; W]; H];
+    let mut rest = p.get(first..)?;
+    if stride < W {
+        return None;
+    }
+    for (r, out) in out.iter_mut().enumerate() {
+        let row = rest.first_chunk::<W>()?;
+        for x in 0..W {
+            out[x] = row[x] as i16;
+        }
+        if r + 1 < H {
+            rest = rest.get(stride..)?;
+        }
+    }
+    Some(out)
+}
+
+/// Writes rows back where [`rows`] read them.
+#[inline(always)]
+fn set_rows<const W: usize>(p: &mut [u16], first: usize, stride: usize, v: &[[i16; W]]) {
+    let mut rest = p.get_mut(first..).unwrap_or_default();
+    for v in v {
+        if let Some(row) = rest.first_chunk_mut::<W>() {
+            for x in 0..W {
+                row[x] = v[x] as u16;
+            }
+        }
+        rest = rest.get_mut(stride..).unwrap_or_default();
+    }
+}
+
+/// The eight samples around an edge, of each of its `N` lines (a multiple of 8):
+/// `v[k]` has sample `k` of every line, and the edge lies between 3 and 4.
+/// `None` if the picture does not hold them all.
+#[inline(always)]
+fn around<const N: usize>(p: &[u16], (q0, stride): Spot, dir: EdgeDir) -> Option<[[i16; N]; 8]> {
+    if dir == EdgeDir::Horizontal {
+        return rows::<N, 8>(p, q0.checked_sub(4 * stride)?, stride);
+    }
+    let mut v = [[0; N]; 8];
+    for part in (0..N).step_by(8) {
+        let m = rows::<8, 8>(p, q0.checked_sub(4)? + part * stride, stride)?;
+        for (v, m) in v.iter_mut().zip(&transpose_8x8(m)) {
+            v[part..][..8].copy_from_slice(m);
+        }
+    }
+    Some(v)
+}
+
+/// Writes back samples `4 - R` to `3 + R` of what [`around`] read.
+#[inline(always)]
+fn put_back<const N: usize, const R: usize>(
+    p: &mut [u16],
+    (q0, stride): Spot,
+    dir: EdgeDir,
+    v: &[[i16; N]; 8],
+) {
+    if dir == EdgeDir::Horizontal {
+        return set_rows(p, q0 - R * stride, stride, &v[4 - R..4 + R]);
+    }
+    for part in (0..N).step_by(8) {
+        let mut m = [[0; 8]; 8];
+        for (m, v) in m.iter_mut().zip(v) {
+            m.copy_from_slice(&v[part..][..8]);
+        }
+        set_rows(p, q0 - 4 + part * stride, stride, &transpose_8x8(m));
+    }
+}
+
+#[inline(always)]
+fn pick(c: bool, a: i16, b: i16) -> i16 {
+    if c {
+        a
+    } else {
+        b
+    }
+}
+
 /// [`filter_line`] for all `N` lines of an edge at once: 16 of luma or 8 of chroma.
-/// Every line computes every case and keeps the one that applies, which makes the
-/// edge a few vector operations per step. `N / 4` lines share a strength.
+/// Every line computes both outcomes of each test and keeps the one that applies, so
+/// the loops have no branches and become vector code. `N / 4` lines share a strength.
+///
+/// The sums reach eight times a sample, which fits an `i16` up to 12 bits.
 #[inline]
 fn filter_edge<const N: usize, const LUMA: bool>(
     p: &mut [u16],
-    (q0, stride): Spot,
+    at: Spot,
     dir: EdgeDir,
     bs: [u8; 4],
     e: EdgeQp,
     depth: u8,
 ) {
-    let (across, along) = match dir {
-        EdgeDir::Vertical => (1, stride),
-        EdgeDir::Horizontal => (stride, 1),
-    };
+    if depth > 12 {
+        let (across, along) = match dir {
+            EdgeDir::Vertical => (1, at.1),
+            EdgeDir::Horizontal => (at.1, 1),
+        };
+        for i in 0..N {
+            filter_line::<LUMA>(p, at.0 + i * along, across, bs[i * 4 / N], e, depth);
+        }
+        return;
+    }
     let (alpha, beta, tc) = edge_thresholds(e.qp, e.oa, e.ob);
     let scale = depth - 8;
-    let (alpha, beta, max) = (alpha << scale, beta << scale, (1 << depth) - 1);
-    // Samples read on each side of the edge.
-    let reach = if LUMA { 4 } else { 2 };
-    let Some(first) = q0.checked_sub(reach * across) else {
+    let (alpha, beta) = ((alpha << scale) as i16, (beta << scale) as i16);
+    let max = (1i16 << depth) - 1;
+    if alpha == 0 || beta == 0 {
+        return;
+    }
+    let Some(mut v) = around::<N>(p, at, dir) else {
         return;
     };
-    let end = first + (2 * reach - 1) * across + (N - 1) * along;
-    if alpha == 0 || beta == 0 || end >= p.len() {
+    let [p3, p2, p1, p0, s0, s1, s2, s3] = v;
+    let (mut on, mut c) = ([0i16; N], [0i16; N]);
+    for ((on, c), &b) in on.chunks_mut(N / 4).zip(c.chunks_mut(N / 4)).zip(&bs) {
+        on.fill((b != 0) as i16);
+        c.fill(match b {
+            1..=3 => (tc[b as usize - 1] << scale) as i16,
+            _ => 0,
+        });
+    }
+    let mut any = 0;
+    for i in 0..N {
+        on[i] &= ((p0[i] - s0[i]).abs() < alpha) as i16
+            & ((p1[i] - p0[i]).abs() < beta) as i16
+            & ((s1[i] - s0[i]).abs() < beta) as i16;
+        any |= on[i];
+    }
+    if any == 0 {
         return;
     }
-    // `v[k]` is the k-th sample across the edge, of every line. The edge lies
-    // between `reach - 1` and `reach`.
-    let mut v = [[0i32; N]; 8];
-    for (k, v) in v.iter_mut().enumerate().take(2 * reach) {
-        let at = first + k * across;
-        if along == 1 {
-            for (v, &s) in v.iter_mut().zip(&p[at..][..N]) {
-                *v = s as i32;
-            }
-        } else {
-            for (v, &s) in v.iter_mut().zip(p[at..].iter().step_by(along)) {
-                *v = s as i32;
-            }
-        }
-    }
-    let [p1, p0, s0, s1] = [v[reach - 2], v[reach - 1], v[reach], v[reach + 1]];
-    let on: [bool; N] = core::array::from_fn(|i| {
-        (bs[i * 4 / N] != 0)
-            & ((p0[i] - s0[i]).abs() < alpha)
-            & ((p1[i] - p0[i]).abs() < beta)
-            & ((s1[i] - s0[i]).abs() < beta)
-    });
-    if !on.contains(&true) {
-        return;
-    }
-    let pick = |c: bool, a: i32, b: i32| if c { a } else { b };
-    let tc0: [i32; N] = core::array::from_fn(|i| match bs[i * 4 / N] {
-        b @ 1..=3 => tc[b as usize - 1] << scale,
-        _ => 0,
-    });
     let strong = bs[0] == 4;
+    let [_, a2, a1, a0, b0, b1, b2, _] = &mut v;
     if !LUMA {
         for i in 0..N {
-            let t = tc0[i] + 1;
-            let d = (((s0[i] - p0[i]) * 4 + (p1[i] - s1[i]) + 4) >> 3).clamp(-t, t);
-            let a = pick(strong, (2 * p1[i] + p0[i] + s1[i] + 2) >> 2, p0[i] + d);
-            let b = pick(strong, (2 * s1[i] + s0[i] + p1[i] + 2) >> 2, s0[i] - d);
-            v[1][i] = pick(on[i], a, p0[i]).clamp(0, max);
-            v[2][i] = pick(on[i], b, s0[i]).clamp(0, max);
+            let (p1, p0, s0, s1, on) = (p1[i], p0[i], s0[i], s1[i], on[i] != 0);
+            let t = c[i] + 1;
+            let d = (((s0 - p0) * 4 + (p1 - s1) + 4) >> 3).max(-t).min(t);
+            let x = pick(strong, (2 * p1 + p0 + s1 + 2) >> 2, p0 + d);
+            let y = pick(strong, (2 * s1 + s0 + p1 + 2) >> 2, s0 - d);
+            a0[i] = pick(on, x, p0).max(0).min(max);
+            b0[i] = pick(on, y, s0).max(0).min(max);
         }
-    } else {
-        let [p3, p2, _, _, _, _, s2, s3] = v;
+        put_back::<N, 1>(p, at, dir, &v);
+    } else if strong {
         for i in 0..N {
             let (p3, p2, p1, p0) = (p3[i], p2[i], p1[i], p0[i]);
             let (s0, s1, s2, s3) = (s0[i], s1[i], s2[i], s3[i]);
-            let (near_p, near_s) = ((p2 - p0).abs() < beta, (s2 - s0).abs() < beta);
-            let c = tc0[i];
-            let t = c + near_p as i32 + near_s as i32;
-            let d = (((s0 - p0) * 4 + (p1 - s1) + 4) >> 3).clamp(-t, t);
-            let mid = (p0 + s0 + 1) >> 1;
-            let weak = [
-                p2,
-                p1 + pick(near_p, ((p2 + mid - 2 * p1) >> 1).clamp(-c, c), 0),
-                p0 + d,
-                s0 - d,
-                s1 + pick(near_s, ((s2 + mid - 2 * s1) >> 1).clamp(-c, c), 0),
-                s2,
-            ];
+            let on = on[i] != 0;
             let flat = (p0 - s0).abs() < (alpha >> 2) + 2;
-            let (fp, fs) = (flat & near_p, flat & near_s);
-            let hard = [
-                pick(fp, (2 * p3 + 3 * p2 + p1 + p0 + s0 + 4) >> 3, p2),
-                pick(fp, (p2 + p1 + p0 + s0 + 2) >> 2, p1),
-                pick(
-                    fp,
-                    (p2 + 2 * p1 + 2 * p0 + 2 * s0 + s1 + 4) >> 3,
-                    (2 * p1 + p0 + s1 + 2) >> 2,
-                ),
-                pick(
-                    fs,
-                    (p1 + 2 * p0 + 2 * s0 + 2 * s1 + s2 + 4) >> 3,
-                    (2 * s1 + s0 + p1 + 2) >> 2,
-                ),
-                pick(fs, (p0 + s0 + s1 + s2 + 2) >> 2, s1),
-                pick(fs, (2 * s3 + 3 * s2 + s1 + s0 + p0 + 4) >> 3, s2),
-            ];
-            let old = [p2, p1, p0, s0, s1, s2];
-            for k in 0..6 {
-                let new = pick(strong, hard[k], weak[k]);
-                v[k + 1][i] = pick(on[i], new, old[k]).clamp(0, max);
-            }
+            let fp = flat & ((p2 - p0).abs() < beta);
+            let fs = flat & ((s2 - s0).abs() < beta);
+            let mid = p0 + s0;
+            let x = pick(
+                fp,
+                (p2 + 2 * (p1 + mid) + s1 + 4) >> 3,
+                (2 * p1 + p0 + s1 + 2) >> 2,
+            );
+            let y = pick(
+                fs,
+                (p1 + 2 * (mid + s1) + s2 + 4) >> 3,
+                (2 * s1 + s0 + p1 + 2) >> 2,
+            );
+            a2[i] = pick(on & fp, (2 * p3 + 3 * p2 + p1 + mid + 4) >> 3, p2);
+            a1[i] = pick(on & fp, (p2 + p1 + mid + 2) >> 2, p1);
+            a0[i] = pick(on, x, p0);
+            b0[i] = pick(on, y, s0);
+            b1[i] = pick(on & fs, (mid + s1 + s2 + 2) >> 2, s1);
+            b2[i] = pick(on & fs, (2 * s3 + 3 * s2 + s1 + mid + 4) >> 3, s2);
         }
-    }
-    for (k, v) in v.iter().enumerate().take(2 * reach - 1).skip(1) {
-        let at = first + k * across;
-        if along == 1 {
-            for (s, &v) in p[at..][..N].iter_mut().zip(v) {
-                *s = v as u16;
-            }
-        } else {
-            for (s, &v) in p[at..].iter_mut().step_by(along).zip(v) {
-                *s = v as u16;
-            }
+        put_back::<N, 3>(p, at, dir, &v);
+    } else {
+        for i in 0..N {
+            let (p2, p1, p0) = (p2[i], p1[i], p0[i]);
+            let (s0, s1, s2) = (s0[i], s1[i], s2[i]);
+            let (on, c) = (on[i] != 0, c[i]);
+            let (near_p, near_s) = ((p2 - p0).abs() < beta, (s2 - s0).abs() < beta);
+            let t = c + near_p as i16 + near_s as i16;
+            let d = (((s0 - p0) * 4 + (p1 - s1) + 4) >> 3).max(-t).min(t);
+            let mid = (p0 + s0 + 1) >> 1;
+            let x = ((p2 + mid - 2 * p1) >> 1).max(-c).min(c);
+            let y = ((s2 + mid - 2 * s1) >> 1).max(-c).min(c);
+            a1[i] = p1 + pick(on & near_p, x, 0);
+            a0[i] = (p0 + pick(on, d, 0)).max(0).min(max);
+            b0[i] = (s0 - pick(on, d, 0)).max(0).min(max);
+            b1[i] = s1 + pick(on & near_s, y, 0);
         }
+        put_back::<N, 2>(p, at, dir, &v);
     }
 }
 
@@ -866,9 +1057,9 @@ impl Sample for u16 {
     fn mc_chroma(win: &Window, p: [&[u16]; 2], stride: usize, out: [&mut [u16]; 2]) {
         for (p, out) in p.into_iter().zip(out) {
             match win.block.0 {
-                8 => chroma_block::<8>(win, p, stride, out),
-                4 => chroma_block::<4>(win, p, stride, out),
-                _ => chroma_block::<2>(win, p, stride, out),
+                8 => chroma_block::<8, 9>(win, p, stride, out),
+                4 => chroma_block::<4, 5>(win, p, stride, out),
+                _ => chroma_block::<2, 3>(win, p, stride, out),
             }
         }
     }
