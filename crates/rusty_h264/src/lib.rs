@@ -42,7 +42,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use rusty_h264_common::{ChromaFormat, NalUnit, NalUnitType, Profile, YuvFrame, YuvPlanes};
-pub use rusty_h264_decoder::{DecodeError, Decoder};
+pub use rusty_h264_decoder::{DecodeError, Decoder, Decoder16, YuvFrame16};
 pub use rusty_h264_encoder::bitacct;
 #[cfg(feature = "prometheus-telemetry")]
 pub use rusty_h264_encoder::prometheus_telemetry;
