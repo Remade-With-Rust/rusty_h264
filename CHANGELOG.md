@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.19.0] - 2026-12-20
+
+The decoder reads **more than 8 bits per sample**: High 10 and the rest of the 4:2:0
+formats up to 14 bits.
+
+### Added
+
+- **`Decoder16`** decodes 4:2:0 streams of 8 to 14 bits into a `YuvFrame16`, which has
+  16-bit samples. It supports what `Decoder` does, including B slices, the 8x8
+  transform, scaling matrices, explicit weighted prediction, field pictures and MBAFF.
+  Both 10-bit 4:2:0 streams of the JVT-FR-EXT suite match, and so do 17 others compared
+  with FFmpeg picture by picture.
+
+  Rickey Visinski opened the request with a working decoder and test streams (#23).
+  This is a separate implementation, and three of those streams are now in our tests.
+
+`Decoder` still refuses these streams with `DecodeError::Unsupported`, so nothing
+changes for code that uses it.
+
+### Performance
+
+- 8-bit streams are as fast as before: -0.34% to +0.02% executed instructions on six x264
+  streams against 0.18 (callgrind, the workspace's x86-64-v3 build).
+- `Decoder16` uses one thread and portable code. Against FFmpeg on one thread it takes
+  0.9 to 1.3 times as long on three x264 10-bit streams, and 2.3 and 2.7 times on the two
+  1080i streams of the JVT-FR-EXT suite.
+
 ## [0.18.1] - 2026-12-20
 
 ### Fixed

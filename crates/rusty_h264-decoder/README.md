@@ -74,10 +74,22 @@ Input is **Annex-B** (start codes). `YuvFrame` carries raw planar 4:2:0 (I420).
   `YuvFrame`. A field can come without its other half; `Decoder::flush` returns
   such a frame at the end of the stream (`decode_stream` does it for you).
   Interlaced streams decode on one thread.
+- **8 to 14 bits per sample (High 10)** with `Decoder16`, which returns a
+  `YuvFrame16` of 16-bit samples. It has the same features as `Decoder`, interlaced
+  video included, and uses one thread. `Decoder` takes 8-bit streams only and is much
+  faster at them.
+
+  ```rust,no_run
+  use rusty_h264_decoder::Decoder16;
+
+  let stream = std::fs::read("high10.264").unwrap();
+  for frame in Decoder16::new().decode_stream(&stream).unwrap() {
+      println!("{}x{}, {} bits", frame.width, frame.height, frame.bit_depth);
+  }
+  ```
 
 Refused with `DecodeError::Unsupported`: slice groups (FMO), SP/SI slices,
-lossless transform bypass, more than 8 bits per sample, and chroma other than
-4:2:0.
+lossless transform bypass, and chroma other than 4:2:0.
 
 ## How correctness is enforced
 
@@ -85,8 +97,8 @@ lossless transform bypass, more than 8 bits per sample, and chroma other than
   **byte-for-byte identical** to Cisco's `h264dec`.
 - On the official **JVT-AVC_V1** suite **130 of 135** streams match their reference
   MD5, 5 are refused (FMO, SP/SI), and **none decodes wrongly**, with one thread or
-  several. Of the High-profile suite (JVT-FR-EXT, 69 streams) all 44 that are 8-bit
-  4:2:0 match. `python bench/jvt_conformance.py` in the repository reruns it.
+  several. Of the High-profile suite (JVT-FR-EXT, 69 streams) all 46 that are 4:2:0
+  match, two of them 10-bit; the rest are 4:2:2. `python bench/jvt_conformance.py` in the repository reruns it.
 - The CABAC bring-up was verified **symbol-by-symbol** against an instrumented
   openh264 oracle (comparing the arithmetic decoder's `dif`/`rng`/`cnt` state),
   then gated **pixel-exact vs ffmpeg**.

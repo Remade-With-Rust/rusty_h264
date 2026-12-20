@@ -333,13 +333,13 @@ const REACH: usize = 21;
 
 /// The `w` x `h` samples at (`x`, `y`) of a padded picture, if it holds them all.
 #[inline]
-fn inside<'a>(
+fn inside(
     (pw, ph, pad): (usize, usize, usize),
-    p: &'a [u16],
+    p: &[u16],
     stride: usize,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
-) -> Option<&'a [u16]> {
+) -> Option<&[u16]> {
     let x = usize::try_from(x.checked_add(pad as i32)?).ok()?;
     let y = usize::try_from(y.checked_add(pad as i32)?).ok()?;
     if x + w > pw + 2 * pad || y + h > ph + 2 * pad {

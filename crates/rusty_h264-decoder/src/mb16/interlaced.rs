@@ -2051,8 +2051,8 @@ impl<S: Sample> SliceDec<'_, S> {
             };
             let mode = self.m.i4[raster(x, y)];
             let near = Near {
-                top_ok: top_ok,
-                left_ok: left_ok,
+                top_ok,
+                left_ok,
                 corner_ok: top_ok && left_ok,
                 top,
                 left,
@@ -2102,8 +2102,8 @@ impl<S: Sample> SliceDec<'_, S> {
             };
             let mode = self.m.i4[raster(2 * x, 2 * y)];
             let near = Near {
-                top_ok: top_ok,
-                left_ok: left_ok,
+                top_ok,
+                left_ok,
                 corner_ok: d_ok,
                 top,
                 left,
@@ -2137,7 +2137,7 @@ impl<S: Sample> SliceDec<'_, S> {
         let mode = I16Mode::from_id(mode);
         let near = Near {
             top_ok: ok.top,
-            left_ok: left_ok,
+            left_ok,
             corner_ok: ok.top && left_ok,
             top,
             left,
