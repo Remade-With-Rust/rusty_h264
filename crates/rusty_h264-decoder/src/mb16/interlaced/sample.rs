@@ -111,7 +111,8 @@ pub(crate) struct Window {
     pub depth: u8,
 }
 
-/// `((a * w0 + b * w1 + 2^d) >> (d + 1)) + o` (8-299). `o` is for 8-bit samples.
+/// `((a * w0 + b * w1 + 2^d) >> (d + 1)) + ((o + 1) >> 1)` (8-299), with `o` the sum
+/// of both offsets, for 8-bit samples. Deeper ones scale it before it is halved.
 #[derive(Clone, Copy)]
 pub(crate) struct BiW {
     pub w0: i32,
@@ -315,7 +316,7 @@ fn blend_any<S: Sample>(a: &mut [S], b: &[S], k: Option<BiW>, depth: u8) {
         }
         return;
     };
-    let o = o.wrapping_shl(depth as u32 - 8);
+    let o = o.wrapping_shl(depth as u32 - 8).wrapping_add(1) >> 1;
     for (p, &q) in a.iter_mut().zip(b) {
         let s = p.i32().wrapping_mul(w0).wrapping_add(q.i32().wrapping_mul(w1));
         *p = clip((s.wrapping_add(1 << d) >> (d + 1)).wrapping_add(o), depth);
@@ -707,6 +708,131 @@ fn filter_line<const LUMA: bool>(
     }
 }
 
+/// [`filter_line`] for all `N` lines of an edge at once: 16 of luma or 8 of chroma.
+/// Every line computes every case and keeps the one that applies, which makes the
+/// edge a few vector operations per step. `N / 4` lines share a strength.
+#[inline]
+fn filter_edge<const N: usize, const LUMA: bool>(
+    p: &mut [u16],
+    (q0, stride): Spot,
+    dir: EdgeDir,
+    bs: [u8; 4],
+    e: EdgeQp,
+    depth: u8,
+) {
+    let (across, along) = match dir {
+        EdgeDir::Vertical => (1, stride),
+        EdgeDir::Horizontal => (stride, 1),
+    };
+    let (alpha, beta, tc) = edge_thresholds(e.qp, e.oa, e.ob);
+    let scale = depth - 8;
+    let (alpha, beta, max) = (alpha << scale, beta << scale, (1 << depth) - 1);
+    // Samples read on each side of the edge.
+    let reach = if LUMA { 4 } else { 2 };
+    let Some(first) = q0.checked_sub(reach * across) else {
+        return;
+    };
+    let end = first + (2 * reach - 1) * across + (N - 1) * along;
+    if alpha == 0 || beta == 0 || end >= p.len() {
+        return;
+    }
+    // `v[k]` is the k-th sample across the edge, of every line. The edge lies
+    // between `reach - 1` and `reach`.
+    let mut v = [[0i32; N]; 8];
+    for (k, v) in v.iter_mut().enumerate().take(2 * reach) {
+        let at = first + k * across;
+        if along == 1 {
+            for (v, &s) in v.iter_mut().zip(&p[at..][..N]) {
+                *v = s as i32;
+            }
+        } else {
+            for (v, &s) in v.iter_mut().zip(p[at..].iter().step_by(along)) {
+                *v = s as i32;
+            }
+        }
+    }
+    let [p1, p0, s0, s1] = [v[reach - 2], v[reach - 1], v[reach], v[reach + 1]];
+    let on: [bool; N] = core::array::from_fn(|i| {
+        (bs[i * 4 / N] != 0)
+            & ((p0[i] - s0[i]).abs() < alpha)
+            & ((p1[i] - p0[i]).abs() < beta)
+            & ((s1[i] - s0[i]).abs() < beta)
+    });
+    if !on.contains(&true) {
+        return;
+    }
+    let pick = |c: bool, a: i32, b: i32| if c { a } else { b };
+    let tc0: [i32; N] = core::array::from_fn(|i| match bs[i * 4 / N] {
+        b @ 1..=3 => tc[b as usize - 1] << scale,
+        _ => 0,
+    });
+    let strong = bs[0] == 4;
+    if !LUMA {
+        for i in 0..N {
+            let t = tc0[i] + 1;
+            let d = (((s0[i] - p0[i]) * 4 + (p1[i] - s1[i]) + 4) >> 3).clamp(-t, t);
+            let a = pick(strong, (2 * p1[i] + p0[i] + s1[i] + 2) >> 2, p0[i] + d);
+            let b = pick(strong, (2 * s1[i] + s0[i] + p1[i] + 2) >> 2, s0[i] - d);
+            v[1][i] = pick(on[i], a, p0[i]).clamp(0, max);
+            v[2][i] = pick(on[i], b, s0[i]).clamp(0, max);
+        }
+    } else {
+        let [p3, p2, _, _, _, _, s2, s3] = v;
+        for i in 0..N {
+            let (p3, p2, p1, p0) = (p3[i], p2[i], p1[i], p0[i]);
+            let (s0, s1, s2, s3) = (s0[i], s1[i], s2[i], s3[i]);
+            let (near_p, near_s) = ((p2 - p0).abs() < beta, (s2 - s0).abs() < beta);
+            let c = tc0[i];
+            let t = c + near_p as i32 + near_s as i32;
+            let d = (((s0 - p0) * 4 + (p1 - s1) + 4) >> 3).clamp(-t, t);
+            let mid = (p0 + s0 + 1) >> 1;
+            let weak = [
+                p2,
+                p1 + pick(near_p, ((p2 + mid - 2 * p1) >> 1).clamp(-c, c), 0),
+                p0 + d,
+                s0 - d,
+                s1 + pick(near_s, ((s2 + mid - 2 * s1) >> 1).clamp(-c, c), 0),
+                s2,
+            ];
+            let flat = (p0 - s0).abs() < (alpha >> 2) + 2;
+            let (fp, fs) = (flat & near_p, flat & near_s);
+            let hard = [
+                pick(fp, (2 * p3 + 3 * p2 + p1 + p0 + s0 + 4) >> 3, p2),
+                pick(fp, (p2 + p1 + p0 + s0 + 2) >> 2, p1),
+                pick(
+                    fp,
+                    (p2 + 2 * p1 + 2 * p0 + 2 * s0 + s1 + 4) >> 3,
+                    (2 * p1 + p0 + s1 + 2) >> 2,
+                ),
+                pick(
+                    fs,
+                    (p1 + 2 * p0 + 2 * s0 + 2 * s1 + s2 + 4) >> 3,
+                    (2 * s1 + s0 + p1 + 2) >> 2,
+                ),
+                pick(fs, (p0 + s0 + s1 + s2 + 2) >> 2, s1),
+                pick(fs, (2 * s3 + 3 * s2 + s1 + s0 + p0 + 4) >> 3, s2),
+            ];
+            let old = [p2, p1, p0, s0, s1, s2];
+            for k in 0..6 {
+                let new = pick(strong, hard[k], weak[k]);
+                v[k + 1][i] = pick(on[i], new, old[k]).clamp(0, max);
+            }
+        }
+    }
+    for (k, v) in v.iter().enumerate().take(2 * reach - 1).skip(1) {
+        let at = first + k * across;
+        if along == 1 {
+            for (s, &v) in p[at..][..N].iter_mut().zip(v) {
+                *s = v as u16;
+            }
+        } else {
+            for (s, &v) in p[at..].iter_mut().step_by(along).zip(v) {
+                *s = v as u16;
+            }
+        }
+    }
+}
+
 /// Widens neighbours for the prediction equations.
 fn wide<const N: usize>(v: &[u16; N]) -> [i32; N] {
     v.map(i32::from)
@@ -901,39 +1027,20 @@ impl Sample for u16 {
         add_block::<8>(&m, pred, ps, rec, rs, depth);
     }
 
-    fn luma_edge(
-        p: &mut [u16],
-        (q0, stride): Spot,
-        dir: EdgeDir,
-        bs: [u8; 4],
-        e: EdgeQp,
-        depth: u8,
-    ) {
-        let (across, along) = match dir {
-            EdgeDir::Vertical => (1, stride),
-            EdgeDir::Horizontal => (stride, 1),
-        };
-        for i in 0..16 {
-            filter_line::<true>(p, q0 + i * along, across, bs[i >> 2], e, depth);
-        }
+    fn luma_edge(p: &mut [u16], at: Spot, dir: EdgeDir, bs: [u8; 4], e: EdgeQp, depth: u8) {
+        filter_edge::<16, true>(p, at, dir, bs, e, depth);
     }
 
     fn chroma_edge(
         p: [&mut [u16]; 2],
-        (q0, stride): Spot,
+        at: Spot,
         dir: EdgeDir,
         bs: [u8; 4],
         e: [EdgeQp; 2],
         depth: u8,
     ) {
-        let (across, along) = match dir {
-            EdgeDir::Vertical => (1, stride),
-            EdgeDir::Horizontal => (stride, 1),
-        };
         for (p, e) in p.into_iter().zip(e) {
-            for i in 0..8 {
-                filter_line::<false>(p, q0 + i * along, across, bs[i >> 1], e, depth);
-            }
+            filter_edge::<8, false>(p, at, dir, bs, e, depth);
         }
     }
 
@@ -1107,6 +1214,43 @@ mod tests {
             u8::chroma_edge([&mut a, &mut a2], at, dir, bs, [e; 2], 8);
             u16::chroma_edge([&mut b, &mut b2], at, dir, bs, [e; 2], 8);
             assert!(same(&a, &b) && same(&a2, &b2), "chroma {dir:?} {bs:?}");
+        }
+    }
+
+    /// Beyond 8 bits, the whole-edge filter against the one-line filter.
+    #[test]
+    fn whole_edges_match_single_lines() {
+        let r = &mut Rng(6);
+        for round in 0..6000 {
+            let depth = 8 + r.below(7) as u8;
+            let (top, spread) = (1 << depth, 1 + r.below(40 << (depth - 8)) as u32);
+            let base = r.below((top - spread as i32).max(1) as u32);
+            let src: [u16; 1024] =
+                core::array::from_fn(|_| (base + r.below(spread)).min(top - 1) as u16);
+            let dir = [EdgeDir::Vertical, EdgeDir::Horizontal][round % 2];
+            let (across, along) = [(1, 32), (32, 1)][round % 2];
+            let bs = match r.below(4) {
+                0 => [4; 4],
+                _ => core::array::from_fn(|_| r.below(4) as u8),
+            };
+            let e = EdgeQp {
+                qp: r.below(52),
+                oa: r.below(13) - 6,
+                ob: r.below(13) - 6,
+            };
+            let q0 = 8 * 32 + 8;
+            let (mut a, mut b) = (src, src);
+            u16::luma_edge(&mut a, (q0, 32), dir, bs, e, depth);
+            for i in 0..16 {
+                filter_line::<true>(&mut b, q0 + i * along, across, bs[i / 4], e, depth);
+            }
+            assert!(a == b, "luma {dir:?} {bs:?} depth {depth}");
+            let mut c = a;
+            u16::chroma_edge([&mut a, &mut c], (q0, 32), dir, bs, [e; 2], depth);
+            for i in 0..8 {
+                filter_line::<false>(&mut b, q0 + i * along, across, bs[i / 2], e, depth);
+            }
+            assert!(a == b, "chroma {dir:?} {bs:?} depth {depth}");
         }
     }
 

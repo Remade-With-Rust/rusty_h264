@@ -19,7 +19,7 @@
 //! coverage-guided fuzzing the same entry point (`decode`) can be wrapped in a
 //! `cargo-fuzz` target later; this catches the broad classes today.
 
-use rusty_h264_decoder::Decoder;
+use rusty_h264_decoder::{Decoder, Decoder16};
 use rusty_h264_encoder::{Encoder, EncoderConfig};
 use rusty_h264_common::YuvFrame;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -88,6 +88,8 @@ fn seed_streams() -> Vec<Vec<u8>> {
     seeds.push(include_bytes!("../../../tests/conformance_data/mbaff_cavlc.264").to_vec());
     seeds.push(include_bytes!("../../../tests/conformance_data/paff.264").to_vec());
     seeds.push(include_bytes!("../../../tests/conformance_data/weighted_b.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/high10_mbaff.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/high10_fields.264").to_vec());
 
     seeds
 }
@@ -166,6 +168,10 @@ fn decodes_without_panic(bytes: &[u8]) -> Result<(), String> {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let mut dec = Decoder::new();
         let _ = dec.decode(bytes); // Ok or Err both fine; only a panic is a bug.
+        while dec.flush().is_some() {}
+        // The same bytes through the 16-bit decoder: another instance of the code.
+        let mut dec = Decoder16::new();
+        let _ = dec.decode(bytes);
         while dec.flush().is_some() {}
     }));
     r.map_err(|_| LAST_PANIC.lock().unwrap().clone())

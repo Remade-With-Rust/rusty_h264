@@ -1756,7 +1756,7 @@ impl<S: Sample> SliceDec<'_, S> {
             let (ky, kc) = match self.h.weight_mode {
                 1 => {
                     let bi = |(w0, o0): (i32, i32), (w1, o1): (i32, i32), d: i32| {
-                        let o = (o0.wrapping_add(o1).wrapping_add(1)) >> 1;
+                        let o = o0.wrapping_add(o1);
                         Some(BiW { w0, w1, o, d })
                     };
                     let (a, b) = (wi(0), wi(1));
