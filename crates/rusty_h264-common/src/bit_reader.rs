@@ -86,6 +86,22 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    /// Takes the next `n` whole bytes as a slice and advances past them (the
+    /// `pcm_sample` payload). The read position must sit on a byte boundary;
+    /// off one, or past the end of the buffer, this rejects and consumes nothing.
+    pub fn read_aligned_bytes(&mut self, n: usize) -> Result<&'a [u8], OutOfData> {
+        if !self.is_byte_aligned() {
+            return Err(OutOfData);
+        }
+        let bytes = self
+            .data
+            .get(self.pos / 8..)
+            .and_then(|rest| rest.get(..n))
+            .ok_or(OutOfData)?;
+        self.pos += n * 8;
+        Ok(bytes)
+    }
+
     /// Reads a single bit.
     pub fn read_bit(&mut self) -> Result<bool, OutOfData> {
         // `.get` rather than a `bit_len()` guard plus an index. `bit_len()` is
@@ -371,6 +387,18 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use crate::BitWriter;
+
+    #[test]
+    fn aligned_bytes_are_all_or_nothing() {
+        let mut r = BitReader::new(&[0x80, 1, 2, 3]);
+        r.read_bit().unwrap();
+        assert!(r.read_aligned_bytes(1).is_err(), "off a byte boundary");
+        r.align_to_byte().unwrap();
+        assert!(r.read_aligned_bytes(4).is_err(), "one byte short");
+        assert_eq!(r.bit_pos(), 8, "a refused read consumes nothing");
+        assert_eq!(r.read_aligned_bytes(3).unwrap(), [1, 2, 3]);
+        assert!(r.read_aligned_bytes(1).is_err());
+    }
 
     /// The one-load fast path must equal the byte-at-a-time zero-fill reference at
     /// EVERY bit position and width — including the last bytes, where the fast arm

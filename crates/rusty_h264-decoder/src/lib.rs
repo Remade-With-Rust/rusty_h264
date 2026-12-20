@@ -309,6 +309,7 @@ mod params;
 pub use mb16::MvField;
 #[cfg(feature = "std")]
 pub use mb16::MV_DUMP;
+use params::ActiveSps;
 pub use params::{Pps, Sps};
 
 /// Frame-MT worker count (`RS_H264_FRAME_THREADS`); one thread without `std`.
@@ -492,7 +493,7 @@ pub(crate) struct RefFrame {
     /// appeared.
     pub mv1: Vec<(i16, i16)>,
     pub ref_idx1: Vec<i8>,
-    /// The List-0 picture POC each block referenced, as a 32-ENTRY LUT rather
+    /// The picture POC each block referenced, as a 32-ENTRY LUT per list rather
     /// than a per-block expansion of it.
     ///
     /// This was `ref_poc: Vec<i32>` -- one POC per 4x4 block, 230 KB at 720p,
@@ -510,13 +511,82 @@ pub(crate) struct RefFrame {
     /// `ref_poc` were PARALLEL Vecs whose lengths nothing tied together, so a
     /// guard on one said nothing about the other. A fixed-size array cannot
     /// desynchronise from anything.
-    pub poc_lut: [i32; 32],
+    pub poc_luts: PocLuts,
     pub w4: usize,
     /// Long-term reference state. Long-term refs sit after short-term ones in
     /// `RefPicList0` (ordered by `long_term_idx` ascending) and survive the
     /// sliding window until explicitly unmarked (spec §8.2.4).
     pub long_term: bool,
     pub long_term_idx: u32,
+}
+
+/// `[RefPicList0, RefPicList1]` POCs of a decoded picture, `i32::MIN` past a
+/// list's end.
+type PocLut = [[i32; 32]; 2];
+
+/// The [`PocLut`] of each macroblock of a reference picture: one for the whole
+/// picture, or one per run of macroblocks when its slices had different lists.
+// Kept inline: `One` is what nearly every picture has, and boxing it would add an
+// allocation to each.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub(crate) enum PocLuts {
+    One(PocLut),
+    BySlice(Vec<(usize, PocLut)>),
+}
+
+impl Default for PocLuts {
+    fn default() -> Self {
+        Self::One([[i32::MIN; 32]; 2])
+    }
+}
+
+impl FromIterator<(usize, PocLut)> for PocLuts {
+    fn from_iter<I: IntoIterator<Item = (usize, PocLut)>>(runs: I) -> Self {
+        Self::BySlice(runs.into_iter().collect())
+    }
+}
+
+impl PocLuts {
+    #[inline]
+    fn at(&self, mb: usize) -> Option<&PocLut> {
+        match self {
+            Self::One(lut) => Some(lut),
+            Self::BySlice(runs) => {
+                let i = runs.partition_point(|r| r.0 <= mb).checked_sub(1)?;
+                runs.get(i).map(|r| &r.1)
+            }
+        }
+    }
+}
+
+/// One list of a motion field: vectors and reference indexes per 4x4 block.
+type MotionGrid<'a> = (&'a [(i16, i16)], &'a [i8]);
+
+/// Co-located motion for temporal direct (spec §8.4.1.2.1): the vector of block
+/// `idx` in macroblock `mb` and the POC of the picture it pointed at. A block
+/// without a List-0 reference answers with its List-1 one; `None` = intra.
+#[inline]
+pub(crate) fn col_motion(
+    l0: MotionGrid,
+    l1: MotionGrid,
+    luts: &PocLuts,
+    idx: usize,
+    mb: usize,
+) -> Option<((i16, i16), i32)> {
+    // Empty grids (a Baseline or placeholder reference) read as intra.
+    if *l0.1.get(idx)? >= 0 {
+        col_list(l0, &luts.at(mb)?[0], idx)
+    } else {
+        col_list(l1, &luts.at(mb)?[1], idx)
+    }
+}
+
+#[inline]
+fn col_list((mv, refs): MotionGrid, lut: &[i32; 32], idx: usize) -> Option<((i16, i16), i32)> {
+    let r = usize::try_from(*refs.get(idx)?).ok()?;
+    let poc = *lut.get(r)?;
+    (poc != i32::MIN).then_some((*mv.get(idx)?, poc))
 }
 
 impl Clone for RefFrame {
@@ -541,7 +611,7 @@ impl Clone for RefFrame {
             ref_idx: self.ref_idx.clone(),
             mv1: self.mv1.clone(),
             ref_idx1: self.ref_idx1.clone(),
-            poc_lut: self.poc_lut,
+            poc_luts: self.poc_luts.clone(),
             w4: self.w4,
             long_term: self.long_term,
             long_term_idx: self.long_term_idx,
@@ -594,7 +664,7 @@ pub(crate) struct LiveMeta {
     pub ref_idx: Vec<i8>,
     pub mv1: Vec<(i16, i16)>,
     pub ref_idx1: Vec<i8>,
-    pub poc_lut: [i32; 32],
+    pub poc_luts: PocLuts,
     pub w4: usize,
     /// True once finalize has published coloc motion (temporal direct may read).
     pub motion_ready: bool,
@@ -753,7 +823,7 @@ impl RefFrame {
                     ref_idx: vec![-1; n4],
                     mv1: vec![(0, 0); n4],
                     ref_idx1: vec![-1; n4],
-                    poc_lut: [i32::MIN; 32],
+                    poc_luts: PocLuts::default(),
                     w4,
                     ..LiveMeta::default()
                 }),
@@ -767,7 +837,7 @@ impl RefFrame {
             ref_idx: vec![-1; n4],
             mv1: vec![(0, 0); n4],
             ref_idx1: vec![-1; n4],
-            poc_lut: [i32::MIN; 32],
+            poc_luts: PocLuts::default(),
             w4,
             long_term: false,
             long_term_idx: 0,
@@ -938,7 +1008,7 @@ impl RefFrame {
 }
 
 /// A memory-management control operation (`dec_ref_pic_marking`, spec §7.4.3.3).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mmco {
     /// 1: mark a short-term reference (by PicNum) as unused.
     Unref(u32),
@@ -1012,8 +1082,7 @@ struct PendingPic {
     deblock: bool,
     filter_offset_a: i32,
     filter_offset_b: i32,
-    crop_r: usize,
-    crop_b: usize,
+    crop: mb16::Crop,
     max_refs: usize,
     log2_max_frame_num: u32,
     /// `false` for a non-reference picture (nal_ref_idc == 0): output it but do
@@ -1068,7 +1137,7 @@ pub struct Decoder {
     /// between them per slice (spec §7.3.2.1/.2).
     // 11.11: Arc'd so the per-slice "clone to end the map borrow" is a
     // refcount bump, not a struct copy (scaling lists included).
-    pub(crate) sps: alloc::collections::BTreeMap<u32, crate::sync::Arc<Sps>>,
+    pub(crate) sps: alloc::collections::BTreeMap<u32, crate::sync::Arc<ActiveSps>>,
     pub(crate) pps: alloc::collections::BTreeMap<u32, crate::sync::Arc<Pps>>,
     /// Decoded-picture buffer (most-recent first); `ref_idx` indexes into this.
     pub(crate) refs: Vec<Ref>,
@@ -1080,6 +1149,12 @@ pub struct Decoder {
     pub(crate) poc: PocState,
     /// `PicOrderCnt` of the most recently returned picture (display-order key).
     pub(crate) last_poc: i32,
+    /// Added to the stream's order count since the last operation 5 restart.
+    poc_base: i32,
+    /// Highest `last_poc` of this IDR period.
+    poc_high: Option<i32>,
+    /// The most recently returned picture carried operation 5.
+    pub(crate) last_reset: bool,
     /// `frame_num` of the previous short-term reference picture, for detecting
     /// gaps in `frame_num` (spec §8.2.5.2).
     pub(crate) prev_ref_frame_num: u32,
@@ -1136,16 +1211,16 @@ pub(crate) struct PocState {
 
 impl PocState {
     /// Derives `PicOrderCnt` for the current picture (spec §8.2.1) and advances
-    /// this state. Types 0 and 2 are exact; type 1 is approximated by frame-num
-    /// order (no B-stream in scope uses it).
+    /// this state. `delta` is `delta_pic_order_cnt[0..2]` for type 1; for type 0
+    /// `delta[1]` carries `delta_pic_order_cnt_bottom`.
     pub(crate) fn compute_poc(
         &mut self,
-        sps: &Sps,
+        sps: &ActiveSps,
         is_idr: bool,
         nal_ref_idc: u8,
         frame_num: u32,
         poc_lsb: u32,
-        delta_bottom: i32,
+        delta: [i32; 2],
     ) -> i32 {
         match sps.pic_order_cnt_type {
             0 => {
@@ -1164,14 +1239,14 @@ impl PocState {
                     prev_msb
                 };
                 let top = msb + lsb;
-                let poc = top.min(top + delta_bottom);
+                let poc = top.min(top.saturating_add(delta[1]));
                 if nal_ref_idc != 0 {
                     self.prev_msb = msb;
                     self.prev_lsb = lsb;
                 }
                 poc
             }
-            2 => {
+            t => {
                 let max_fn = 1i64 << sps.log2_max_frame_num;
                 let offset = if is_idr {
                     0
@@ -1180,20 +1255,58 @@ impl PocState {
                 } else {
                     self.prev_frame_num_offset
                 };
-                let poc = if is_idr {
-                    0
-                } else {
-                    2 * (offset + frame_num as i64) - i64::from(nal_ref_idc == 0)
-                };
                 self.prev_frame_num_offset = offset;
                 self.prev_frame_num = frame_num;
-                poc as i32
-            }
-            _ => {
-                self.prev_frame_num = frame_num;
-                frame_num as i32 * 2
+                let abs = offset + i64::from(frame_num);
+                let non_ref = nal_ref_idc == 0;
+                if t == 2 {
+                    if is_idr {
+                        0
+                    } else {
+                        (2 * abs - i64::from(non_ref)) as i32
+                    }
+                } else {
+                    let cycle = &sps.poc_cycle;
+                    let offs = &cycle.offset_for_ref_frame;
+                    let abs = if offs.is_empty() {
+                        0
+                    } else {
+                        abs - i64::from(non_ref && abs > 0)
+                    };
+                    let mut expected = 0i64;
+                    if abs > 0 {
+                        let n = offs.len() as i64;
+                        let (cycles, last) = ((abs - 1) / n, (abs - 1) % n);
+                        let sum = |v: &[i32]| v.iter().map(|&o| i64::from(o)).sum::<i64>();
+                        expected = cycles
+                            .saturating_mul(sum(offs))
+                            .saturating_add(sum(&offs[..=last as usize]));
+                    }
+                    if non_ref {
+                        expected =
+                            expected.saturating_add(i64::from(cycle.offset_for_non_ref_pic));
+                    }
+                    let top = expected.saturating_add(i64::from(delta[0]));
+                    let to_bottom =
+                        i64::from(cycle.offset_for_top_to_bottom) + i64::from(delta[1]);
+                    let bottom = top.saturating_add(to_bottom);
+                    top.min(bottom) as i32
+                }
             }
         }
+    }
+
+    /// Memory-management operation 5 on a REFERENCE picture whose POC fields
+    /// carried `delta_bottom`: the picture counts as `frame_num` 0 with its order
+    /// count rebased to 0, and the next picture derives from that (§8.2.1).
+    pub(crate) fn reset(&mut self, delta_bottom: i32) {
+        *self = Self {
+            prev_msb: 0,
+            // TopFieldOrderCnt after the rebase: top - Min(top, bottom).
+            prev_lsb: delta_bottom.min(0).saturating_neg(),
+            prev_frame_num: 0,
+            prev_frame_num_offset: 0,
+        };
     }
 }
 
@@ -1240,7 +1353,7 @@ impl Decoder {
             };
             match nal_type {
                 NalUnitType::Sps => {
-                    let s = Sps::parse(&rbsp)?;
+                    let s = ActiveSps::parse(&rbsp)?;
                     self.sps
                         .insert(s.seq_parameter_set_id, crate::sync::Arc::new(s));
                 }
@@ -1382,28 +1495,28 @@ impl Decoder {
         // pic_order_cnt fields (spec §7.3.3), for a frame picture. Captured to derive
         // PicOrderCnt for display ordering.
         let mut poc_lsb = 0u32;
-        let mut delta_poc_bottom = 0i32;
+        let mut delta_poc = [0i32; 2];
         if sps.pic_order_cnt_type == 0 {
             poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
             if pps.bottom_field_pic_order_present {
-                delta_poc_bottom = r.read_se()?;
+                delta_poc[1] = r.read_se()?;
             }
         } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
-            let _delta_pic_order_cnt_0 = r.read_se()?;
+            delta_poc[0] = r.read_se()?;
             if pps.bottom_field_pic_order_present {
-                let _delta_pic_order_cnt_1 = r.read_se()?;
+                delta_poc[1] = r.read_se()?;
             }
         }
         // PicOrderCnt is determined by the first slice of the picture; later
         // slices share it (and must not re-advance the POC state).
         let pic_poc = if first_mb_in_slice == 0 {
-            self.compute_poc(
+            self.poc.compute_poc(
                 sps,
                 is_idr,
                 nal_ref_idc,
                 frame_num,
                 poc_lsb,
-                delta_poc_bottom,
+                delta_poc,
             )
         } else {
             self.cur.as_ref().map_or(0, |p| p.poc)
@@ -1470,27 +1583,12 @@ impl Decoder {
         } else if is_idr {
             let _no_output_of_prior_pics = r.read_bit()?;
             idr_long_term = r.read_bit()?; // long_term_reference_flag
-        } else if r.read_bit()? {
-            // adaptive_ref_pic_marking_mode_flag
-            loop {
-                let op = r.read_ue()?;
-                match op {
-                    0 => break,
-                    1 => mmco_ops.push(Mmco::Unref(r.read_ue()?)),
-                    2 => mmco_ops.push(Mmco::UnrefLong(r.read_ue()?)),
-                    3 => {
-                        let diff = r.read_ue()?;
-                        let idx = r.read_ue()?;
-                        mmco_ops.push(Mmco::AssignLong(diff, idx));
-                    }
-                    4 => mmco_ops.push(Mmco::MaxLong(r.read_ue()?)),
-                    5 => mmco_ops.push(Mmco::Reset),
-                    6 => mmco_ops.push(Mmco::CurrentLong(r.read_ue()?)),
-                    _ => return Err(DecodeError::Unsupported("invalid MMCO")),
-                }
-                if mmco_ops.len() > 128 {
-                    return Err(DecodeError::Truncated);
-                }
+        } else {
+            parse_mmco(&mut r, &mut mmco_ops)?;
+            if first_mb_in_slice == 0 && mmco_ops.contains(&Mmco::Reset) {
+                // Affects the NEXT picture's order count; this one decodes with
+                // the `pic_poc` already derived.
+                self.poc.reset(delta_poc[1]);
             }
         }
         // cabac_init_idc (spec §7.3.3) — CABAC context-model preset, P/B slices only.
@@ -1589,8 +1687,11 @@ impl Decoder {
             // A recycled output frame of exactly this picture's coded size gives
             // the new picture its planes (see `Decoder::recycle_frame`).
             if let Some(f) = self.out_pool.take() {
+                // A bottom-cropped frame is a shortened plane of the coded size, so
+                // it is the CAPACITY that says whether the planes fit.
                 let n = (sps.pic_width_in_mbs * 16) * (sps.pic_height_in_mbs * 16);
-                if f.y.len() == n && f.u.len() == n / 4 && f.v.len() == n / 4 {
+                let fits = |v: &Vec<u8>, n: usize| v.len() <= n && v.capacity() >= n;
+                if fits(&f.y, n) && fits(&f.u, n / 4) && fits(&f.v, n / 4) {
                     self.grid_pool.offer_planes(f.y, f.u, f.v);
                 }
             }
@@ -1659,10 +1760,14 @@ impl Decoder {
                 deblock,
                 filter_offset_a,
                 filter_offset_b,
-                crop_r: sps.frame_crop_right as usize,
-                // into_frame crops in units of 2 luma rows; CropUnitY is 4 when field
+                // `Crop` counts in units of 2 luma rows; CropUnitY is 4 when field
                 // coding is permitted.
-                crop_b: sps.frame_crop_bottom as usize * sps.crop_unit_y() / 2,
+                crop: mb16::Crop {
+                    left: sps.frame_crop_left as usize,
+                    right: sps.frame_crop_right as usize,
+                    top: sps.frame_crop_top as usize * sps.crop_unit_y() / 2,
+                    bottom: sps.frame_crop_bottom as usize * sps.crop_unit_y() / 2,
+                },
                 max_refs: sps.max_num_ref_frames.max(1) as usize,
                 log2_max_frame_num: sps.log2_max_frame_num,
                 is_reference: nal_ref_idc != 0,
@@ -1699,8 +1804,12 @@ impl Decoder {
             pic.deblock = deblock;
             pic.filter_offset_a = filter_offset_a;
             pic.filter_offset_b = filter_offset_b;
-            pic.idr_long_term |= idr_long_term;
-            pic.mmco_ops.extend(mmco_ops);
+            // dec_ref_pic_marking() is the SAME in every slice of a picture
+            // (§7.4.3) and is carried out once, after the whole picture: the
+            // first slice's copy is the picture's. Collecting each slice's ran
+            // "assign long-term" again, which first frees the index the previous
+            // copy had just assigned -- and lost the reference.
+            self.sc_mmco = mmco_ops;
         }
 
         let pic = self
@@ -1796,8 +1905,7 @@ impl Decoder {
             deblock,
             filter_offset_a,
             filter_offset_b,
-            crop_r,
-            crop_b,
+            crop,
             max_refs,
             log2_max_frame_num,
             is_reference,
@@ -1805,7 +1913,11 @@ impl Decoder {
             mut mmco_ops,
             ..
         } = pic;
-        self.last_poc = poc;
+        // Operation 5 restarts the order count at this picture (§8.2.1), and all
+        // earlier pictures are output before it (C.4.4).
+        let reset = mmco_ops.contains(&Mmco::Reset);
+        self.last_reset = reset;
+        self.set_display_order(poc, is_idr, reset);
         // MEASUREMENT KNOB (`RFF_ABL_DEBLOCK=1`): skip the loop filter to price it
         // with ZERO instrument tax. The scope-based profiler charges an rdtsc pair
         // per scope, and at ~20M per-MB scopes that tax reached 1.3-1.4x of the
@@ -1813,11 +1925,7 @@ impl Decoder {
         // on the UNINSTRUMENTED binary is the honest price. Output is wrong while
         // set; decode WORK is unchanged (the filter reads and writes samples but
         // decides nothing), so the timing stays comparable.
-        if deblock && !abl_deblock() {
-            fd.deblock(filter_offset_a, filter_offset_b);
-        } else {
-            fd.flush_deferred();
-        }
+        fd.finish_filter(deblock && !abl_deblock(), filter_offset_a, filter_offset_b);
         // The necessary DPB plane clone (rec_y/u/v → RefFrame) — measured as its own
         // stage, OUTSIDE the Finalize scope so the two don't double-count.
         let reference = if is_reference {
@@ -1833,7 +1941,7 @@ impl Decoder {
         let _fg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::Finalize);
         if let Some(mut reference) = reference {
             reference.frame_num = frame_num;
-            reference.poc = poc;
+            reference.poc = if reset { 0 } else { poc };
             if crate::mb16::dump_mb_on() {
                 eprintln!("DPB-ADD fn={frame_num} poc={poc}");
             }
@@ -1870,7 +1978,7 @@ impl Decoder {
             }
         }
         self.sc_mmco = mmco_ops; // scratch back (capacity survives)
-        let (frame, pool) = fd.into_frame_recycle(crop_r, crop_b);
+        let (frame, pool) = fd.into_frame_recycle(crop);
         self.grid_pool = pool;
         self.reclaim_retired();
         Ok(Some(frame))
@@ -1910,7 +2018,7 @@ impl Decoder {
                 m.ref_idx = core::mem::take(&mut finished.ref_idx);
                 m.mv1 = core::mem::take(&mut finished.mv1);
                 m.ref_idx1 = core::mem::take(&mut finished.ref_idx1);
-                m.poc_lut = finished.poc_lut;
+                m.poc_luts = finished.poc_luts;
                 m.w4 = finished.w4;
                 m.motion_ready = true;
             }
@@ -1948,6 +2056,22 @@ impl Decoder {
             } else {
                 let dropped = self.refs.remove(i);
                 self.retired.push(dropped);
+            }
+        }
+    }
+
+    /// Sliding-window marking (§8.2.5.3): drops the oldest short-term references
+    /// until at most `cap` remain. Long-term ones never slide out. The evicted
+    /// frames are parked; their planes are reclaimed at the next picture
+    /// boundary (see `reclaim_retired`).
+    fn slide_window(&mut self, cap: usize) {
+        while self.refs.len() > cap {
+            match self.refs.iter().rposition(|r| !r.is_long_term()) {
+                Some(pos) => {
+                    let evicted = self.refs.remove(pos);
+                    self.retired.push(evicted);
+                }
+                None => break,
             }
         }
     }
@@ -2044,27 +2168,20 @@ impl Decoder {
                     ref_idx: Vec::new(),
                     mv1: Vec::new(),
                     ref_idx1: Vec::new(),
-                    poc_lut: [i32::MIN; 32],
+                    poc_luts: PocLuts::default(),
                     w4: 0,
                     long_term: false,
                     long_term_idx: 0,
                 }),
             );
-            if self.refs.len() > cap {
-                // Gap-frame insertion can push a REAL reference off the tail;
-                // park it so its planes are recycled. The synthesised
-                // "non-existing" frames carry empty planes and 
-                // skips those, so this cannot pollute the pool.
-                self.retired.extend(self.refs.drain(cap..));
-            }
+            // Same sliding window as a real picture (§8.2.5.2): only short-term
+            // references leave, a long-term one stays until MMCO removes it.
+            self.slide_window(cap);
             expected = (expected + 1) % max_fn;
         }
         self.prev_ref_frame_num = (frame_num + max_fn - 1) % max_fn;
     }
 
-    /// The `PicOrderCnt` of the most recently returned picture. Pictures are
-    /// returned in decode order; sorting them by this value yields display order
-    /// (the only difference is reordered B-pictures).
     /// GATE 1 content route of the last completed picture — the 4-way cost
     /// tier from big-oppy-decoder §2. Trailing signal: consumers apply it to
     /// the NEXT picture. `None` until the first picture completes.
@@ -2072,21 +2189,34 @@ impl Decoder {
         self.last_route
     }
 
+    /// The `PicOrderCnt` of the most recently returned picture. Pictures are
+    /// returned in decode order; sorting each IDR period by this value yields
+    /// display order (the only difference is reordered B-pictures).
+    ///
+    /// After a memory-management operation 5 the stream restarts its count in the
+    /// middle of an IDR period. The values returned here keep rising across such
+    /// a restart, so the sort stays right with nothing to handle.
     pub fn last_poc(&self) -> i32 {
         self.last_poc
     }
 
-    fn compute_poc(
-        &mut self,
-        sps: &Sps,
-        is_idr: bool,
-        nal_ref_idc: u8,
-        frame_num: u32,
-        poc_lsb: u32,
-        delta_bottom: i32,
-    ) -> i32 {
-        self.poc
-            .compute_poc(sps, is_idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom)
+    /// Records the returned picture's display-order key (see [`Self::last_poc`]).
+    fn set_display_order(&mut self, poc: i32, is_idr: bool, reset: bool) {
+        // Room for pictures that follow the restart in decode order and precede
+        // it in display order (negative order counts).
+        const LEAD: i32 = 1024;
+        if is_idr {
+            self.poc_base = 0;
+            self.poc_high = None;
+        }
+        let poc = if reset {
+            self.poc_base = self.poc_high.map_or(0, |h| h.saturating_add(LEAD));
+            0
+        } else {
+            poc
+        };
+        self.last_poc = self.poc_base.saturating_add(poc);
+        self.poc_high = self.poc_high.max(Some(self.last_poc));
     }
 
     /// Inserts the just-decoded picture into the DPB and marks references
@@ -2123,17 +2253,7 @@ impl Decoder {
             // are retained).
             let out_fn = reference.frame_num;
             self.refs.insert(0, crate::sync::Arc::new(reference));
-            while self.refs.len() > max_refs {
-                match self.refs.iter().rposition(|r| !r.long_term) {
-                    Some(pos) => {
-                        // Park the evicted frame; its planes are reclaimed on the
-                        // next picture boundary (see `reclaim_retired`).
-                        let evicted = self.refs.remove(pos);
-                        self.retired.push(evicted);
-                    }
-                    None => break,
-                }
-            }
+            self.slide_window(max_refs);
             return out_fn;
         }
 
@@ -2207,15 +2327,7 @@ impl Decoder {
         if ops.is_empty() {
             let out_fn = reference.fn_num();
             self.refs.insert(0, reference);
-            while self.refs.len() > max_refs {
-                match self.refs.iter().rposition(|r| !r.is_long_term()) {
-                    Some(pos) => {
-                        let evicted = self.refs.remove(pos);
-                        self.retired.push(evicted);
-                    }
-                    None => break,
-                }
-            }
+            self.slide_window(max_refs);
             return out_fn;
         }
 
@@ -2223,8 +2335,7 @@ impl Decoder {
             match op {
                 Mmco::Unref(diff) => {
                     let target = curr - (diff as i64 + 1);
-                    self.refs
-                        .retain(|r| r.is_long_term() || pic_num(r) != target);
+                    self.retire_retain(|r| r.is_long_term() || pic_num(r) != target);
                 }
                 Mmco::UnrefLong(ltpn) => {
                     self.retire_retain(|r| !(r.is_long_term() && r.lt_idx() == ltpn));
@@ -2447,6 +2558,73 @@ fn resolve_scaling(sps: &Sps, pps: &Pps) -> ([[i32; 16]; 6], [[i32; 64]; 2]) {
     (out4, out8)
 }
 
+/// Whether a picture's marking carries operation 5, read from its first slice
+/// header with `r` just past the picture-order fields. The frame-threading
+/// scheduler needs it before a worker has decoded the picture.
+#[cfg(feature = "std")]
+pub(crate) fn header_has_reset(
+    r: &mut BitReader,
+    pps: &Pps,
+    slice_type: u32,
+) -> Result<bool, DecodeError> {
+    let is_p = matches!(slice_type, 0 | 5);
+    let is_b = matches!(slice_type, 1 | 6);
+    if pps.redundant_pic_cnt_present_flag {
+        r.read_ue()?;
+    }
+    if is_b {
+        r.read_bit()?; // direct_spatial_mv_pred_flag
+    }
+    if is_p || is_b {
+        let mut num_l0 = pps.num_ref_idx_l0_default as usize;
+        let mut num_l1 = pps.num_ref_idx_l1_default as usize;
+        if r.read_bit()? {
+            num_l0 = r.read_ue()? as usize + 1;
+            if is_b {
+                num_l1 = r.read_ue()? as usize + 1;
+            }
+        }
+        let mut mods = Vec::new();
+        for _ in 0..if is_b { 2 } else { 1 } {
+            if r.read_bit()? {
+                mods.clear();
+                parse_ref_pic_list_modification(r, &mut mods)?;
+            }
+        }
+        if (is_p && pps.weighted_pred) || (is_b && pps.weighted_bipred_idc == 1) {
+            parse_pred_weight_table(r, num_l0, num_l1, is_b)?;
+        }
+    }
+    let mut ops = Vec::new();
+    parse_mmco(r, &mut ops)?;
+    Ok(ops.contains(&Mmco::Reset))
+}
+
+/// Parses a non-IDR `dec_ref_pic_marking()` (spec §7.3.3.3) into `out`.
+fn parse_mmco(r: &mut BitReader, out: &mut Vec<Mmco>) -> Result<(), DecodeError> {
+    if !r.read_bit()? {
+        return Ok(()); // adaptive_ref_pic_marking_mode_flag = 0: sliding window
+    }
+    loop {
+        out.push(match r.read_ue()? {
+            0 => return Ok(()),
+            1 => Mmco::Unref(r.read_ue()?),
+            2 => Mmco::UnrefLong(r.read_ue()?),
+            3 => {
+                let diff = r.read_ue()?;
+                Mmco::AssignLong(diff, r.read_ue()?)
+            }
+            4 => Mmco::MaxLong(r.read_ue()?),
+            5 => Mmco::Reset,
+            6 => Mmco::CurrentLong(r.read_ue()?),
+            _ => return Err(DecodeError::Unsupported("invalid MMCO")),
+        });
+        if out.len() > 128 {
+            return Err(DecodeError::Truncated);
+        }
+    }
+}
+
 /// Parses a `ref_pic_list_modification` command list (spec §7.3.3.1) into
 /// `(modification_of_pic_nums_idc, value)` pairs, stopping at idc 3.
 fn parse_ref_pic_list_modification(
@@ -2529,24 +2707,19 @@ fn build_ref_list_b(
     greater.sort_by_key(|r| r.pic_poc()); // nearest future first
     long.sort_by_key(|r| r.lt_idx());
 
+    // With nothing on one side of the current picture both lists come out the
+    // same, and List1 then starts with its second entry (§8.2.4.2.3). The rule
+    // is about the FULL lists: they are cut to the active counts afterwards, so
+    // it applies even when only one List1 entry is active.
+    let same = less.is_empty() || greater.is_empty();
     let mut init0 = less.clone();
     init0.extend(greater.clone());
     init0.extend(long.clone());
     let mut init1 = greater;
     init1.extend(less);
     init1.extend(long);
-
-    // When List1 (truncated to its active length) equals List0 and has more than
-    // one entry, swap its first two entries (spec §8.2.4.2.3).
-    let eq_len = num0.min(num1).min(init0.len()).min(init1.len());
-    if num1 > 1
-        && init1.len() > 1
-        && (0..eq_len).all(|i| same_picture(&init0[i], &init1[i]))
-        && eq_len == num1.min(init1.len())
-        && eq_len == num0.min(init0.len())
-    {
-        // Slice pattern: `swap(0, 1)` checks both indexes even under the
-        // `len() > 1` guard above; destructuring proves them.
+    if same {
+        // Slice pattern: `swap(0, 1)` checks both indexes; destructuring proves them.
         if let [a, b, ..] = &mut init1[..] {
             core::mem::swap(a, b);
         }
@@ -2555,16 +2728,6 @@ fn build_ref_list_b(
     let list0 = apply_list_modification(init0, curr_frame_num, max_frame_num, num0, mods0)?;
     let list1 = apply_list_modification(init1, curr_frame_num, max_frame_num, num1, mods1)?;
     Ok((list0, list1))
-}
-
-/// Two DPB entries refer to the same picture (used for the List1 swap rule).
-fn same_picture(a: &RefFrame, b: &RefFrame) -> bool {
-    a.is_long_term() == b.is_long_term()
-        && if a.is_long_term() {
-            a.lt_idx() == b.lt_idx()
-        } else {
-            a.pic_poc() == b.pic_poc()
-        }
 }
 
 /// Applies `ref_pic_list_modification` to an initialized reference list and
@@ -2686,7 +2849,7 @@ mod tests {
             ref_idx: Vec::new(),
             mv1: Vec::new(),
             ref_idx1: Vec::new(),
-            poc_lut: [i32::MIN; 32],
+            poc_luts: PocLuts::default(),
             w4: 0,
             long_term: false,
             long_term_idx: 0,
@@ -2718,6 +2881,111 @@ mod tests {
         let (l0, l1) = build_ref_list_b(&dpb, 6, 3, 16, 3, 3, &[], &[]).unwrap();
         assert_eq!(l0.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![4, 2, 0]);
         assert_eq!(l1.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![2, 4, 0]);
+    }
+
+    #[test]
+    fn b_ref_list1_swap_is_on_the_full_list() {
+        // Nothing after the current picture, one active List1 entry: the lists are
+        // equal BEFORE they are cut, so List1 still starts with the second entry.
+        let dpb = vec![ref_at(4, 2), ref_at(2, 1), ref_at(0, 0)];
+        let (l0, l1) = build_ref_list_b(&dpb, 6, 3, 16, 3, 1, &[], &[]).unwrap();
+        assert_eq!(l0.iter().map(|r| r.poc).collect::<Vec<_>>(), [4, 2, 0]);
+        assert_eq!(l1.iter().map(|r| r.poc).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn frame_num_gap_keeps_long_term_references() {
+        let mut d = Decoder::new();
+        let mut long = ref_at(0, 0);
+        crate::sync::Arc::get_mut(&mut long).unwrap().long_term = true;
+        d.refs = vec![ref_at(2, 1), long];
+        d.prev_ref_frame_num = 1;
+        d.insert_frame_num_gaps(5, 16, 2, 16, 16);
+        assert_eq!(d.refs.len(), 2);
+        assert!(d.refs[1].long_term, "only short-term references slide out");
+        assert_eq!(d.refs[0].frame_num, 4);
+    }
+
+    #[test]
+    fn poc_type_1_follows_the_cycle() {
+        // SPS: Baseline, type 1, offset_for_non_ref_pic -1, top_to_bottom 0,
+        // cycle [2, 4], MaxFrameNum 16.
+        let mut w = rusty_h264_common::BitWriter::new();
+        for v in [66, 0, 30] {
+            w.write_bits(v, 8);
+        }
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(1);
+        w.write_bit(false);
+        for v in [-1, 0] {
+            w.write_se(v);
+        }
+        w.write_ue(2);
+        for v in [2, 4] {
+            w.write_se(v);
+        }
+        w.write_ue(1);
+        w.write_bit(false);
+        w.write_ue(0);
+        w.write_ue(0);
+        for b in [true, true, false, false] {
+            w.write_bit(b);
+        }
+        w.rbsp_trailing_bits();
+        let sps = ActiveSps::parse(&w.into_bytes()).unwrap();
+        let mut st = PocState::default();
+        let mut poc = |idr, r, n, d| st.compute_poc(&sps, idr, r, n, 0, d);
+        assert_eq!(poc(true, 1, 0, [0, 0]), 0);
+        assert_eq!(poc(false, 1, 1, [0, 0]), 2);
+        assert_eq!(poc(false, 0, 2, [0, 0]), 1, "non-reference: before frame 2");
+        assert_eq!(poc(false, 1, 2, [0, 0]), 6);
+        assert_eq!(poc(false, 1, 3, [1, -3]), 6, "Min(top 9, bottom 6)");
+        // frame_num wraps: 16 frames = 8 cycles of 6.
+        assert_eq!(poc(false, 1, 0, [0, 0]), 48);
+    }
+
+    #[test]
+    fn colocated_motion_falls_back_to_list_1() {
+        let (mut a, mut b) = ([i32::MIN; 32], [i32::MIN; 32]);
+        a[0] = 10;
+        b[0] = 20;
+        let luts = PocLuts::BySlice(vec![(0, [a, b]), (1, [b, a])]);
+        let (mv0, mv1) = ([(1, 1); 3], [(2, 2); 3]);
+        let get = |idx, mb| {
+            col_motion((&mv0, &[0, -1, -1]), (&mv1, &[-1, 0, -1]), &luts, idx, mb)
+        };
+        assert_eq!(get(0, 0), Some(((1, 1), 10)));
+        assert_eq!(get(1, 0), Some(((2, 2), 20)));
+        assert_eq!(get(2, 0), None, "intra");
+        assert_eq!(get(1, 5), Some(((2, 2), 10)), "the second slice's lists");
+    }
+
+    #[test]
+    fn crop_offsets_cannot_wrap() {
+        // 1x1 macroblock, frame_crop_left = right = 2^31: a u32 sum is 0.
+        let mut w = rusty_h264_common::BitWriter::new();
+        for v in [66, 0, 30] {
+            w.write_bits(v, 8);
+        }
+        for v in [0, 0, 2, 1] {
+            w.write_ue(v);
+        }
+        w.write_bit(false);
+        w.write_ue(0);
+        w.write_ue(0);
+        for b in [true, true, true] {
+            w.write_bit(b);
+        }
+        for v in [1u32 << 31, 1 << 31, 0, 0] {
+            w.write_ue(v);
+        }
+        w.write_bit(false);
+        w.rbsp_trailing_bits();
+        assert_eq!(
+            Sps::parse(&w.into_bytes()).unwrap_err(),
+            DecodeError::Unsupported("crop exceeds frame")
+        );
     }
 
     #[test]

@@ -68,13 +68,17 @@ Input is **Annex-B** (start codes). `YuvFrame` carries raw planar 4:2:0 (I420).
   temporal direct). Baseline/Main I + P + B streams decode fully pixel-exact
   end to end.
 
-Not yet: CABAC `I_PCM` (errors gracefully), High-profile 8×8 CABAC residual,
-and full JVT-suite conformance.
+Not yet, and refused with `DecodeError::Unsupported`: interlaced coding (field
+pictures and MBAFF), slice groups (FMO), SP/SI slices, and explicit weighted
+prediction in B slices.
 
 ## How correctness is enforced
 
 - **35 of 35** clean streams from openh264's conformance corpus decode
   **byte-for-byte identical** to Cisco's `h264dec`.
+- On the official **JVT-AVC_V1** suite **77 of 135** streams match their reference
+  MD5, 58 are refused for the features above, and **none decodes wrongly**, with one
+  thread or several. `python bench/jvt_conformance.py` in the repository reruns it.
 - The CABAC bring-up was verified **symbol-by-symbol** against an instrumented
   openh264 oracle (comparing the arithmetic decoder's `dif`/`rng`/`cnt` state),
   then gated **pixel-exact vs ffmpeg**.

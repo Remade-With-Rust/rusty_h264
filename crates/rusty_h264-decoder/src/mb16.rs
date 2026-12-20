@@ -213,12 +213,13 @@ pub struct FrameDecoder {
     /// Running luma QP (`QPy`), carried across macroblocks and stepped by each
     /// `mb_qp_delta` (spec §7.4.5). Equals `qp` on constant-QP streams.
     cur_qp: u8,
+    /// Set by `decode_ipcm`, taken by the CAVLC loop: this macroblock filters as qP 0.
+    pcm_mb: bool,
     /// `chroma_qp_index_offset` from the active PPS (§8.5.8).
     chroma_qp_offset: i32,
     cw: usize,
     ch: usize,
     ccw: usize,
-    cch: usize,
     rec_y: Vec<u8>,
     rec_u: Vec<u8>,
     rec_v: Vec<u8>,
@@ -291,7 +292,15 @@ pub struct FrameDecoder {
     route_coded_mbs: u32,
     /// Per-slice `(first_mb, idc == 2)` in decode order — drives the
     /// `disable_deblocking_filter_idc == 2` cross-slice-edge suppression.
-    slice_bounds: Vec<(usize, bool)>,
+    slice_bounds: Vec<SliceRec>,
+    /// Reference POC maps (List0, List1) per slice, with the first macroblock
+    /// each applies to. Filled only once a picture has a second slice, and holds
+    /// more than one entry only when the slices' lists really differ.
+    slice_maps: Vec<(usize, Vec<i32>, Vec<i32>)>,
+    /// Loop-filter parameters of the current slice, and whether two slices of
+    /// this picture disagree on them (see [`Self::deblock_by_slice`]).
+    cur_db: Option<DbParams>,
+    db_mixed: bool,
     /// The CURRENT slice's `disable_deblocking_filter_idc == 2`, latched by
     /// `set_deblock_params` and recorded per slice by the decode loops.
     cur_idc2: bool,
@@ -703,6 +712,60 @@ impl GridPool {
     }
 }
 
+/// What one slice told the loop filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbParams {
+    ena: bool,
+    oa: i32,
+    ob: i32,
+}
+
+/// One slice of the picture being decoded (raster-contiguous, ascending).
+#[derive(Debug, Clone, Copy)]
+struct SliceRec {
+    first_mb: usize,
+    /// `disable_deblocking_filter_idc == 2`.
+    idc2: bool,
+    db: Option<DbParams>,
+}
+
+/// [`rusty_h264_common::deblock::pack_mb_into`] for a picture whose slices have
+/// different reference lists: macroblock `addr`'s indexes resolve through the
+/// lists of its OWN slice. A row's strengths are derived once the row is
+/// complete, which can be after the next slice replaced the current lists.
+#[cold]
+#[inline(never)]
+fn pack_mb_by_slice(
+    info: &rusty_h264_common::deblock::BlockInfo,
+    maps: &[(usize, Vec<i32>, Vec<i32>)],
+    ref_idx1: &[i8],
+    (mb_x, mb_y, addr): (usize, usize, usize),
+    uniform_known: bool,
+    rec: &mut rusty_h264_common::deblock::MbPack,
+) {
+    let at = maps.partition_point(|m| m.0 <= addr).saturating_sub(1);
+    let Some((_, poc0, poc1)) = maps.get(at) else {
+        return;
+    };
+    let has1 = !poc1.is_empty();
+    let info = rusty_h264_common::deblock::BlockInfo {
+        poc0,
+        poc1,
+        ref_id1: if has1 { ref_idx1 } else { &[] },
+        ..*info
+    };
+    rusty_h264_common::deblock::pack_mb_into(&info, has1, mb_x, mb_y, uniform_known, rec);
+}
+
+/// The POC of each entry of a reference list, `i32::MIN` past its end.
+fn poc_table(pocs: impl Iterator<Item = i32>) -> [i32; 32] {
+    let mut t = [i32::MIN; 32];
+    for (slot, poc) in t.iter_mut().zip(pocs) {
+        *slot = poc;
+    }
+    t
+}
+
 /// A reconstruction plane of `n` samples: a recycled plane of EXACTLY that size
 /// is reused AS IS, anything else is a fresh zeroed allocation as before.
 ///
@@ -718,6 +781,12 @@ impl GridPool {
 /// planes are exercised on every picture.
 fn reuse_plane(v: Vec<u8>, n: usize) -> Vec<u8> {
     if v.len() == n {
+        v
+    } else if v.len() < n && v.capacity() >= n {
+        // A bottom-cropped output frame (1080 of 1088 rows): only the rows
+        // `crop_plane` cut off need to exist again.
+        let mut v = v;
+        v.resize(n, 0);
         v
     } else {
         vec![0; n]
@@ -829,11 +898,11 @@ impl FrameDecoder {
             mb_h,
             qp,
             cur_qp: qp,
+            pcm_mb: false,
             chroma_qp_offset,
             cw,
             ch,
             ccw,
-            cch,
             rec_y: reuse_plane(pool.rec_y, cw * ch),
             rec_u: reuse_plane(pool.rec_u, ccw * cch),
             rec_v: reuse_plane(pool.rec_v, ccw * cch),
@@ -885,6 +954,9 @@ impl FrameDecoder {
             route_skip_mbs: 0,
             route_coded_mbs: 0,
             slice_bounds: Vec::new(),
+            slice_maps: Vec::new(),
+            cur_db: None,
+            db_mixed: false,
             cur_idc2: false,
             mb_t8x8: refill(pool.mb_t8x8, mb_w * mb_h, false),
             mb_umot: refill(pool.mb_umot, mb_w * mb_h, false),
@@ -1042,6 +1114,23 @@ impl FrameDecoder {
             self.ch,
             self.flt_rows,
         );
+    }
+
+    /// Records a slice starting at `first_mb`, after its lists and loop-filter
+    /// parameters were set.
+    fn note_slice(&mut self, first_mb: usize) {
+        self.slice_bounds.push(SliceRec {
+            first_mb,
+            idc2: self.cur_idc2,
+            db: self.cur_db,
+        });
+        self.any_idc2 |= self.cur_idc2;
+        if let Some((_, p0, p1)) = self.slice_maps.last() {
+            if *p0 != self.ref_poc0 || *p1 != self.ref_poc1 {
+                self.slice_maps
+                    .push((first_mb, self.ref_poc0.clone(), self.ref_poc1.clone()));
+            }
+        }
     }
 
     /// Sets the explicit weighted-prediction tables for this slice.
@@ -1266,10 +1355,24 @@ impl FrameDecoder {
     /// picture: the running QP (each slice carries its own `slice_qp`) and the
     /// reference list (each slice may reorder it).
     pub fn begin_slice(&mut self, slice_qp: u8, refs: Vec<crate::Ref>, num_ref_active: usize) {
+        if self.slice_maps.is_empty() {
+            if let Some(s) = self.slice_bounds.first() {
+                self.slice_maps.push((
+                    s.first_mb,
+                    core::mem::take(&mut self.ref_poc0),
+                    core::mem::take(&mut self.ref_poc1),
+                ));
+            }
+        }
         self.cur_qp = slice_qp;
         self.qp = slice_qp;
         self.refs = refs;
         self.num_ref_active = num_ref_active;
+        // Slice types may mix within a picture: an I or P slice after a B slice is
+        // not a B slice. `set_b_context` raises this again for the next one.
+        self.is_b = false;
+        self.refs1.clear();
+        self.num_ref_active1 = 0;
         self.weights = None; // re-set per slice if a pred_weight_table is present
         self.weights_id0 = false;
         self.weights_l0id = false;
@@ -1433,10 +1536,13 @@ impl FrameDecoder {
     /// Per-slice deblock parameters, needed DURING decode by the row-interleave
     /// path. `ena` is already resolved against `RFF_ABL_DEBLOCK` by the caller.
     pub fn set_deblock_params(&mut self, ena: bool, oa: i32, ob: i32, idc2: bool) {
-        // Latch: the FIRST disabling slice turns row filtering off for the rest
-        // of the picture (see `row_hook`); rows already filtered stay counted
-        // in `flt_rows` and the picture-end tail handles the remainder.
-        self.db_ena = ena && (self.flt_rows == 0 || self.db_ena);
+        // Latch: two slices that disagree turn row filtering off for the rest of
+        // the picture (see `row_hook`). Rows already filtered stay counted in
+        // `flt_rows`; `deblock_by_slice` does the remainder at picture end.
+        let db = DbParams { ena, oa, ob };
+        self.db_mixed |= self.cur_db.is_some_and(|prev| prev != db);
+        self.cur_db = Some(db);
+        self.db_ena = ena && !self.db_mixed;
         self.db_oa = oa;
         self.db_ob = ob;
         self.cur_idc2 = idc2;
@@ -1444,7 +1550,7 @@ impl FrameDecoder {
 
     /// Slice index owning `addr` (slices are raster-contiguous, bounds ascending).
     fn slice_of(&self, addr: usize) -> usize {
-        match self.slice_bounds.binary_search_by(|&(f, _)| f.cmp(&addr)) {
+        match self.slice_bounds.binary_search_by(|s| s.first_mb.cmp(&addr)) {
             Ok(i) => i,
             Err(i) => i - 1,
         }
@@ -1534,6 +1640,7 @@ impl FrameDecoder {
             kind: &self.mb_kind,
         };
         let has1 = !info.ref_id1.is_empty();
+        let by_slice = self.slice_maps.len() > 1;
         core::mem::swap(&mut self.pk_prev, &mut self.pk_cur);
         // ROW-LENGTH ROWS, WRITTEN IN PLACE. These were cleared here and `push`ed
         // once per macroblock, so every 288-byte record was built in a stack
@@ -1590,14 +1697,25 @@ impl FrameDecoder {
             let Some(slot) = self.pk_cur.get_mut(mb_x) else {
                 continue;
             };
-            rusty_h264_common::deblock::pack_mb_into(
-                &info,
-                has1,
-                mb_x,
-                r,
-                known_uniform,
-                slot,
-            );
+            if by_slice {
+                pack_mb_by_slice(
+                    &info,
+                    &self.slice_maps,
+                    &self.ref_idx1,
+                    (mb_x, r, row0 + mb_x),
+                    known_uniform,
+                    slot,
+                );
+            } else {
+                rusty_h264_common::deblock::pack_mb_into(
+                    &info,
+                    has1,
+                    mb_x,
+                    r,
+                    known_uniform,
+                    slot,
+                );
+            }
             // UNIFORMITY, DECIDED ONCE, WHERE THE RECORD IS BUILT.
             //
             // Two kinds state the answer the `mb_uniform` kernel would spend six
@@ -1754,7 +1872,7 @@ impl FrameDecoder {
             for mb_x in 0..mb_w {
                 let slot = r * mb_w + mb_x;
                 let si = self.slice_of(slot);
-                if !self.slice_bounds.get(si).is_some_and(|b| b.1) {
+                if !self.slice_bounds.get(si).is_some_and(|s| s.idc2) {
                     continue;
                 }
                 if mb_x > 0 && self.slice_of(slot - 1) != si {
@@ -1865,9 +1983,8 @@ impl FrameDecoder {
             self.derive_bs_row(r);
             self.bs_rows += 1;
             // Row filtering requires deblock enabled on EVERY slice so far
-            // (`db_ena` latches false once any slice disables it): a mixed
-            // picture falls back to the picture-end tail so "latest slice
-            // wins" semantics are preserved.
+            // (`db_ena` latches false once two slices disagree): a mixed
+            // picture is finished by `deblock_by_slice`.
             if self.db_ena {
                 self.save_bak(r);
                 self.filter_row(r);
@@ -2057,7 +2174,7 @@ impl FrameDecoder {
             v.extend_from_slice(src);
             v
         };
-        let (mv, ref_idx, mv1, ref_idx1, poc_lut, w4) = if self.b_possible {
+        let (mv, ref_idx, mv1, ref_idx1, poc_luts, w4) = if self.b_possible {
             (
                 take_mv(&self.mv_y),
                 take_ref(&self.ref_idx_y),
@@ -2070,12 +2187,15 @@ impl FrameDecoder {
                 // `poc_lut[ref_idx[i]]`. `ref_idx` travels in the same struct,
                 // and the one consumer (temporal direct's MapColToList0) reads a
                 // single entry, so it does the lookup itself now. 230 KB -> 128 B.
-                {
-                    let mut poc_lut = [i32::MIN; 32];
-                    for (i, f) in self.refs.iter().take(32).enumerate() {
-                        poc_lut[i & 31] = f.pic_poc();
-                    }
-                    poc_lut
+                if self.slice_maps.len() > 1 {
+                    let table = |p: &Vec<i32>| poc_table(p.iter().copied());
+                    let maps = self.slice_maps.iter();
+                    maps.map(|(mb, p0, p1)| (*mb, [table(p0), table(p1)])).collect()
+                } else {
+                    crate::PocLuts::One([
+                        poc_table(self.refs.iter().map(|f| f.pic_poc())),
+                        poc_table(self.refs1.iter().map(|f| f.pic_poc())),
+                    ])
                 },
                 self.mb_w * 4,
             )
@@ -2085,7 +2205,7 @@ impl FrameDecoder {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
-                [i32::MIN; 32],
+                crate::PocLuts::default(),
                 0,
             )
         };
@@ -2147,7 +2267,7 @@ impl FrameDecoder {
             ref_idx,
             mv1,
             ref_idx1,
-            poc_lut,
+            poc_luts,
             w4,
             long_term: false,
             long_term_idx: 0,
@@ -2433,8 +2553,7 @@ impl FrameDecoder {
         // every downstream ctxIdxInc read inherits. Confirmed against ffmpeg
         // on an x264 `--slices 4` stream, which desynced without this.
         self.slice_first_mb = first_mb;
-        self.slice_bounds.push((first_mb, self.cur_idc2));
-        self.any_idc2 |= self.cur_idc2;
+        self.note_slice(first_mb);
         let mut last_delta_qp = 0i32;
         let mut addr = first_mb;
 
@@ -3970,9 +4089,12 @@ impl FrameDecoder {
                     // unchanged (no mb_qp_delta — its ctxInc resets), CodedBlockPattern
                     // luma/chroma inferred 15/2, every coded_block_flag (incl. DC) 1,
                     // nnz 16, chroma pred mode 0.
+                    // `mb_qp` feeds ONLY the loop filter, where an I_PCM macroblock
+                    // counts as qP 0 (§8.7.2.2); `cur_qp` keeps the running QPy.
                     if let Some(p) = self.mb_qp.get_mut(addr) {
-                        *p = self.cur_qp;
+                        *p = 0;
                     }
+                    self.pcm_mb = false;
                     if let Some(p) = cat.get_mut(addr) {
                         *p = 25;
                     }
@@ -5193,8 +5315,7 @@ impl FrameDecoder {
     ) -> Result<usize, MbError> {
         let total = self.mb_w * self.mb_h;
         self.slice_first_mb = first_mb;
-        self.slice_bounds.push((first_mb, self.cur_idc2));
-        self.any_idc2 |= self.cur_idc2;
+        self.note_slice(first_mb);
         self.edc_active = edc_on();
         let mut addr = first_mb;
         // Same malformed-header divide-by-zero as the sibling slice loop above.
@@ -5315,8 +5436,10 @@ impl FrameDecoder {
                 self.span_flush();
                 self.decode_mb(r, mbx, mby, is_p)?;
             }
+            // I_PCM filters as qP 0 (§8.7.2.2) and leaves the running QPy alone.
+            let pcm = core::mem::take(&mut self.pcm_mb);
             if let Some(p) = self.mb_qp.get_mut(addr) {
-                *p = self.cur_qp;
+                *p = if pcm { 0 } else { self.cur_qp };
             }
             addr += 1;
             mbx += 1;
@@ -7078,7 +7201,7 @@ impl FrameDecoder {
 
     /// Temporal direct prediction for a region (spec §8.4.1.2.3): for each 4×4
     /// (or per-8×8 corner under `direct_8x8_inference`), take the co-located
-    /// List-0 motion from `RefPicList1[0]`, map its reference into the current
+    /// motion (List-0, or List-1 where it has none) from `RefPicList1[0]`, map its reference into the current
     /// List-0 by POC, and scale the motion vector by the POC distances.
     fn decode_b_direct_temporal(
         &mut self,
@@ -7106,70 +7229,40 @@ impl FrameDecoder {
                 // Co-located 4×4 (the 8×8's MB-corner under inference) — shared with
                 // the spatial path's colZeroFlag, which must map identically.
                 let (colx, coly) = self.col_block(sx / 4, sy / 4);
+                let mb = mb_y * self.mb_w + mb_x;
                 let (mvcol, refpoc) = {
                     let Some(col) = self.refs1.first() else {
                         return;
                     };
-                    if let Some(live) = col.live.as_ref() {
+                    let at = |w4: usize| (mb_y * 4 + coly) * w4 + (mb_x * 4 + colx);
+                    let found = if let Some(live) = col.live.as_ref() {
                         col.wait_motion_ready();
-                        let meta = live.meta.read_pf();
-                        let idx = (mb_y * 4 + coly) * meta.w4 + (mb_x * 4 + colx);
-                        // `mv` and `ref_poc` are PARALLEL Vecs: the `mv.len()`
-                        // guard said nothing about `ref_poc`.
-                        // `ref_poc[idx]` was `poc_lut[ref_idx[idx]]` materialised
-                        // per block; do the lookup instead. The bounds test is the
-                        // same one the expansion applied when it was built, so an
-                        // out-of-range index still reads i32::MIN.
-                        match (meta.mv.get(idx), meta.ref_idx.get(idx)) {
-                            (Some(&m), Some(&r)) if meta.w4 != 0 => {
-                                let pc = if (0..32).contains(&r) {
-                                    meta.poc_lut[r as usize & 31]
-                                } else {
-                                    i32::MIN
-                                };
-                                if pc != i32::MIN {
-                                    (m, pc)
-                                } else {
-                                    ((0, 0), i32::MIN)
-                                }
-                            }
-                            _ => ((0, 0), i32::MIN),
-                        }
+                        let m = live.meta.read_pf();
+                        let l0 = (m.mv.as_slice(), m.ref_idx.as_slice());
+                        let l1 = (m.mv1.as_slice(), m.ref_idx1.as_slice());
+                        crate::col_motion(l0, l1, &m.poc_luts, at(m.w4), mb)
                     } else {
-                        let idx = (mb_y * 4 + coly) * col.w4 + (mb_x * 4 + colx);
-                        // intra co-located → zero motion, refIdxL0 = 0
-                        match (col.mv.get(idx), col.ref_idx.get(idx)) {
-                            (Some(&m), Some(&r)) if col.w4 != 0 => {
-                                let pc = if (0..32).contains(&r) {
-                                    col.poc_lut[r as usize & 31]
-                                } else {
-                                    i32::MIN
-                                };
-                                if pc != i32::MIN {
-                                    (m, pc)
-                                } else {
-                                    ((0, 0), i32::MIN)
-                                }
-                            }
-                            _ => ((0, 0), i32::MIN),
-                        }
-                    }
+                        let l0 = (col.mv.as_slice(), col.ref_idx.as_slice());
+                        let l1 = (col.mv1.as_slice(), col.ref_idx1.as_slice());
+                        crate::col_motion(l0, l1, &col.poc_luts, at(col.w4), mb)
+                    };
+                    // intra co-located -> zero motion, refIdxL0 = 0
+                    found.unwrap_or(((0, 0), i32::MIN))
                 };
                 // MapColToList0: the current-list index of the co-located reference.
                 let (refi0, mvc) = if refpoc == i32::MIN {
                     (0, (0, 0))
                 } else {
-                    let r = self
-                        .refs
-                        .iter()
-                        .position(|f| f.pic_poc() == refpoc)
-                        .unwrap_or(0) as i32;
-                    (r, mvcol)
+                    // `ref_poc0` is this slice's List-0 POCs, flat: no visit to each
+                    // reference picture per block.
+                    let r = self.ref_poc0.iter().position(|&p| p == refpoc);
+                    (r.unwrap_or(0) as i32, mvcol)
                 };
-                let Some(r0) = self.refs.get(refi0 as usize) else {
+                let (Some(r0), Some(&poc0)) =
+                    (self.refs.get(refi0 as usize), self.ref_poc0.get(refi0 as usize))
+                else {
                     return;
                 };
-                let poc0 = r0.pic_poc();
                 let td = (poc1 - poc0).clamp(-128, 127);
                 let tb = (self.cur_poc - poc0).clamp(-128, 127);
                 let (mv0, mv1) = if td == 0 || r0.long_term {
@@ -9839,26 +9932,23 @@ impl FrameDecoder {
     /// prediction/transform/quant (spec §7.3.5, §8.3.5).
     fn decode_ipcm(&mut self, r: &mut BitReader, mb_x: usize, mb_y: usize) -> Result<(), MbError> {
         r.align_to_byte()?;
-        // ROW SLICES throughout. A PCM macroblock wrote 384 samples one at a
-        // time, each a separately bounds-checked index into a whole plane, and
-        // then 104 more scattered context stores below. Every extent here is a
-        // literal (16, 8, 4, 2), so one slice per row makes the inner index
-        // provable and the stores become a straight walk.
+        self.pcm_mb = true;
+        // The 384 samples are whole bytes: 16 luma rows, then 8 rows per chroma
+        // plane, each one copy.
+        let pcm = r.read_aligned_bytes(384)?;
+        let (luma, chroma) = pcm.split_at(256);
         let (lx, ly) = (mb_x * 16, mb_y * 16);
-        for dy in 0..16 {
-            let row = &mut self.rec_y[(ly + dy) * self.cw + lx..][..16];
-            for px in row.iter_mut() {
-                *px = r.read_bits(8)? as u8;
-            }
+        for (dy, src) in luma.chunks_exact(16).enumerate() {
+            self.rec_y[(ly + dy) * self.cw + lx..][..16].copy_from_slice(src);
         }
         let (cx, cy) = (mb_x * 8, mb_y * 8);
         let ccw = self.ccw;
-        for plane in [&mut self.rec_u, &mut self.rec_v] {
-            for dy in 0..8 {
-                let row = &mut plane[(cy + dy) * ccw + cx..][..8];
-                for px in row.iter_mut() {
-                    *px = r.read_bits(8)? as u8;
-                }
+        for (plane, samples) in [&mut self.rec_u, &mut self.rec_v]
+            .into_iter()
+            .zip(chroma.chunks_exact(64))
+        {
+            for (dy, src) in samples.chunks_exact(8).enumerate() {
+                plane[(cy + dy) * ccw + cx..][..8].copy_from_slice(src);
             }
         }
         // Neighbor context: an I_PCM block contributes TotalCoeff = 16, counts as
@@ -10161,7 +10251,13 @@ impl FrameDecoder {
                 *s = v;
             }
         }
-        let avail_corner = avail_top && avail_left && self.intra_nbr_ok(bx - 1, by - 1);
+        // Block D answers for itself: with a slice starting mid-row it can be in
+        // another slice while the blocks above and left are in this one, and under
+        // constrained intra it can be usable while one of those two is not.
+        let avail_corner = bx > 0
+            && by > 0
+            && self.nbr_in_slice((bx - 1) / 4, (by - 1) / 4)
+            && self.intra_nbr_ok(bx - 1, by - 1);
         if avail_corner {
             corner = self.top_y_px(py, px - 1);
         }
@@ -10389,6 +10485,77 @@ impl FrameDecoder {
         self.edc_flush();
     }
 
+    /// Finishes the loop filter for the picture. `deblock` and the offsets are
+    /// the last slice's, which speak for the whole picture unless two of its
+    /// slices disagreed.
+    pub fn finish_filter(&mut self, deblock: bool, offset_a: i32, offset_b: i32) {
+        if self.db_mixed {
+            self.deblock_by_slice();
+        } else if deblock {
+            self.deblock(offset_a, offset_b);
+        } else {
+            self.flush_deferred();
+        }
+    }
+
+    /// The loop filter for a picture whose slices carry different parameters
+    /// (§7.4.3: on/off and both offsets are per slice, and an edge follows the
+    /// slice of the macroblock it belongs to). Walks the rows the row hook left,
+    /// one slice's run of macroblocks at a time, in raster order.
+    #[cold]
+    #[inline(never)]
+    fn deblock_by_slice(&mut self) {
+        self.flush_deferred();
+        while self.bs_rows < self.mb_h {
+            self.derive_bs_row(self.bs_rows);
+            self.bs_rows += 1;
+        }
+        let total = self.mb_w * self.mb_h;
+        // All-zero strengths filter nothing, so one run at a time shows through.
+        let mut run = vec![rusty_h264_common::deblock::MbBs::default(); total];
+        for r in self.flt_rows..self.mb_h {
+            let row = r * self.mb_w..(r + 1) * self.mb_w;
+            for i in 0..self.slice_bounds.len() {
+                let SliceRec { first_mb, db, .. } = self.slice_bounds[i];
+                let next = self.slice_bounds.get(i + 1).map_or(total, |s| s.first_mb);
+                let mbs = first_mb.max(row.start)..next.min(row.end);
+                let Some(db) = db.filter(|db| db.ena && !mbs.is_empty()) else {
+                    continue;
+                };
+                run[mbs.clone()].copy_from_slice(&self.bs_frame[mbs.clone()]);
+                let info = rusty_h264_common::deblock::BlockInfo {
+                    inter: &[],
+                    nnz: &[],
+                    mv: &[],
+                    ref_id: &[],
+                    mv1: &[],
+                    ref_id1: &[],
+                    w4: self.mb_w * 4,
+                    t8x8: &self.mb_t8x8,
+                    bs: &run,
+                    poc0: &[],
+                    poc1: &[],
+                    kind: &[],
+                };
+                rusty_h264_common::deblock::filter_frame_rows_pre(
+                    &mut self.rec_y,
+                    &mut self.rec_u,
+                    &mut self.rec_v,
+                    self.mb_w,
+                    self.mb_h,
+                    r..r + 1,
+                    &self.mb_qp,
+                    self.chroma_qp_offset,
+                    db.oa,
+                    db.ob,
+                    &info,
+                );
+                run[mbs].fill(rusty_h264_common::deblock::MbBs::default());
+            }
+        }
+        self.flt_rows = self.mb_h;
+    }
+
     pub fn deblock(&mut self, offset_a: i32, offset_b: i32) {
         self.span_flush(); // deferred grid spans feed bS derivation below
         self.edc_flush(); // backstop: no pixel job may survive to filtering
@@ -10503,7 +10670,7 @@ impl FrameDecoder {
     /// Crops the reconstructed coded-size planes to the display window.
     /// `into_frame`, additionally handing the per-picture grids back for reuse by
     /// the next picture. See `GridPool` for why this is worth doing.
-    pub fn into_frame_recycle(mut self, crop_r: usize, crop_b: usize) -> (YuvFrame, GridPool) {
+    pub fn into_frame_recycle(mut self, crop: Crop) -> (YuvFrame, GridPool) {
         let [c0, c1] = core::mem::take(&mut self.nnz_c);
         let pool = GridPool {
             // The planes leave as the output frame; they return only through
@@ -10550,46 +10717,50 @@ impl FrameDecoder {
             ref_poc0: core::mem::take(&mut self.ref_poc0),
             ref_poc1: core::mem::take(&mut self.ref_poc1),
         };
-        (self.into_frame(crop_r, crop_b), pool)
+        (self.into_frame(crop), pool)
     }
 
-    pub fn into_frame(self, crop_r: usize, crop_b: usize) -> YuvFrame {
-        // No cropping (the common case): the reconstruction planes ARE the output —
-        // move them out instead of allocating + copying three full planes per frame.
-        if crop_r == 0 && crop_b == 0 {
-            return YuvFrame {
-                width: self.cw,
-                height: self.ch,
-                y: self.rec_y,
-                u: self.rec_u,
-                v: self.rec_v,
-            };
-        }
-        let dw = self.cw - 2 * crop_r;
-        let dh = self.ch - 2 * crop_b;
-        let mut y = vec![0u8; dw * dh];
-        for row in 0..dh {
-            y[row * dw..row * dw + dw]
-                .copy_from_slice(&self.rec_y[row * self.cw..row * self.cw + dw]);
-        }
-        let (cdw, cdh) = (dw / 2, dh / 2);
-        let mut u = vec![0u8; cdw * cdh];
-        let mut v = vec![0u8; cdw * cdh];
-        for row in 0..cdh {
-            u[row * cdw..row * cdw + cdw]
-                .copy_from_slice(&self.rec_u[row * self.ccw..row * self.ccw + cdw]);
-            v[row * cdw..row * cdw + cdw]
-                .copy_from_slice(&self.rec_v[row * self.ccw..row * self.ccw + cdw]);
-        }
-        let _ = self.cch;
+    pub fn into_frame(self, crop: Crop) -> YuvFrame {
+        let (cw, ccw) = (self.cw, self.ccw);
+        // `Sps::parse` refuses a window that does not leave a sample, so these
+        // only saturate if that check is ever lost.
+        let width = cw.saturating_sub(2 * (crop.left + crop.right));
+        let height = self.ch.saturating_sub(2 * (crop.top + crop.bottom));
+        let (cdw, cdh) = (width / 2, height / 2);
         YuvFrame {
-            width: dw,
-            height: dh,
-            y,
-            u,
-            v,
+            width,
+            height,
+            y: crop_plane(self.rec_y, cw, 2 * crop.left, 2 * crop.top, width, height),
+            u: crop_plane(self.rec_u, ccw, crop.left, crop.top, cdw, cdh),
+            v: crop_plane(self.rec_v, ccw, crop.left, crop.top, cdw, cdh),
         }
     }
+}
+
+/// `frame_cropping` offsets in units of two luma samples / one chroma sample.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Crop {
+    pub left: usize,
+    pub right: usize,
+    pub top: usize,
+    pub bottom: usize,
+}
+
+/// The `w` x `h` window at (`x`, `y`) of a `stride`-wide plane.
+///
+/// A full-width window from the top row is a prefix of the plane, so the plane
+/// is MOVED out and shortened. That is every uncropped picture and every
+/// 1088 -> 1080 one, which used to zero and copy three whole planes per frame.
+fn crop_plane(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+    if x == 0 && y == 0 && w == stride {
+        plane.truncate(w * h);
+        return plane;
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for row in plane.chunks_exact(stride.max(1)).skip(y).take(h) {
+        out.extend_from_slice(&row[x..x + w]);
+    }
+    out
 }
 
 /// Reads `ref_idx_l0` as `te(v)` with range `num_ref_active - 1`: a single flag
@@ -14331,6 +14502,15 @@ mod tests {
 
     fn fd(qp: u8, offset: i32) -> FrameDecoder {
         FrameDecoder::new(1, 1, qp, offset, Vec::new(), 1, false, false, true)
+    }
+
+    #[test]
+    fn a_slice_after_a_b_slice_is_not_a_b_slice() {
+        let mut d = FrameDecoder::new(1, 2, 26, 0, Vec::new(), 0, false, false, true);
+        d.set_b_context(Vec::new(), 1, true, 0, 0, true);
+        assert!(d.is_b);
+        d.begin_slice(26, Vec::new(), 0);
+        assert!(!d.is_b && d.num_ref_active1 == 0);
     }
 
     #[test]

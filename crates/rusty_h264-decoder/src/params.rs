@@ -147,6 +147,36 @@ impl Sps {
     /// Parses an SPS RBSP (emulation bytes already removed). Rejects anything
     /// outside Constrained Baseline cleanly; never panics.
     pub fn parse(rbsp: &[u8]) -> Result<Self, DecodeError> {
+        ActiveSps::parse(rbsp).map(|s| s.sps)
+    }
+}
+
+/// `pic_order_cnt_type == 1` picture-order cycle (spec §7.4.2.1.1).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PocCycle {
+    pub offset_for_non_ref_pic: i32,
+    pub offset_for_top_to_bottom: i32,
+    pub offset_for_ref_frame: alloc::vec::Vec<i32>,
+}
+
+/// An [`Sps`] plus what only the decoder itself needs from it. Kept beside the
+/// public struct, not in it, so `Sps` keeps its shape for outside callers.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSps {
+    sps: Sps,
+    pub poc_cycle: PocCycle,
+}
+
+impl core::ops::Deref for ActiveSps {
+    type Target = Sps;
+    fn deref(&self) -> &Sps {
+        &self.sps
+    }
+}
+
+impl ActiveSps {
+    pub fn parse(rbsp: &[u8]) -> Result<Self, DecodeError> {
+        let mut poc_cycle = PocCycle::default();
         let mut r = BitReader::new(rbsp);
         let profile_idc = r.read_bits(8)? as u8;
         let _constraints = r.read_bits(8)?;
@@ -235,19 +265,15 @@ impl Sps {
                 ));
             }
         } else if pic_order_cnt_type == 1 {
-            // Parse the type-1 cycle so later fields stay aligned; CBP output
-            // order is decode order, so only the always-zero flag is retained
-            // (the slice header needs it to know whether delta_pic_order_cnt is
-            // present).
             delta_pic_order_always_zero = r.read_bit()?;
-            let _offset_for_non_ref_pic = r.read_se()?;
-            let _offset_for_top_to_bottom = r.read_se()?;
+            poc_cycle.offset_for_non_ref_pic = r.read_se()?;
+            poc_cycle.offset_for_top_to_bottom = r.read_se()?;
             let n = r.read_ue()?;
             if n > 255 {
                 return Err(DecodeError::Unsupported("oversized poc cycle"));
             }
             for _ in 0..n {
-                let _offset = r.read_se()?;
+                poc_cycle.offset_for_ref_frame.push(r.read_se()?);
             }
         } else if pic_order_cnt_type != 2 {
             return Err(DecodeError::Unsupported("invalid pic_order_cnt_type"));
@@ -286,14 +312,15 @@ impl Sps {
             cb = r.read_ue()?;
             // Reject crop windows that exceed the coded frame (would underflow
             // the display-size subtraction in into_frame / display_*).
-            if (cl + cr) as usize * 2 >= pic_width_in_mbs * 16
-                || (ct + cb) as usize * crop_unit_y >= pic_height_in_mbs * 16
+            // Summed in u64: two hostile offsets can wrap a u32 back to a small sum.
+            if (u64::from(cl) + u64::from(cr)) * 2 >= pic_width_in_mbs as u64 * 16
+                || (u64::from(ct) + u64::from(cb)) * crop_unit_y >= pic_height_in_mbs as u64 * 16
             {
                 return Err(DecodeError::Unsupported("crop exceeds frame"));
             }
         }
         // vui_parameters_present_flag and trailing bits ignored.
-        Ok(Self {
+        let sps = Sps {
             profile_idc,
             level_idc,
             seq_parameter_set_id,
@@ -316,7 +343,8 @@ impl Sps {
             has_scaling,
             transform_bypass,
             frame_mbs_only: frame_mbs_only_flag,
-        })
+        };
+        Ok(Self { sps, poc_cycle })
     }
 }
 

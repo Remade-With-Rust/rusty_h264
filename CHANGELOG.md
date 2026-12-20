@@ -4,7 +4,67 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.17.5] - 2026-12-19
+
+A decoder correctness release, and a faster one. The official JVT-AVC_V1 suite (135 streams, Fluster's
+list and MD5s) goes from 67 matching and **8 wrong** to **77 matching and none wrong**;
+the remaining 58 use features the decoder refuses (interlaced coding, FMO, SP/SI,
+explicit weighted B). Thanks to @virzak for running the suite and reporting it (#44).
+
+### Fixed
+
+- **Slices that start in the middle of a macroblock row** (`slice-max-size`,
+  `slice-max-mbs`: the usual layout for streaming) decoded 8x8-transform intra blocks
+  from a sample of another slice. Wrong pictures, no error.
+- **Cropping** applied only the right and bottom offsets; left and top are honoured now
+  (CVFC1). Offsets whose 32-bit sum wraps are refused.
+- **I_PCM macroblocks** are deblocked as QP 0 (CAPCM1, CAPM3).
+- **Reference marking** repeated in every slice of a picture is carried out once. Run
+  again, "assign long-term" dropped the picture it had just marked, and the stream ended
+  in `bitstream truncated` (MR1, MR3, MR4, MR5).
+- **Memory-management operation 5** restarts the picture order count, so later pictures
+  come out in the right place. `Decoder::last_poc` keeps rising across such a restart:
+  callers that sort by it need no change.
+- **List 1** starts with its second entry when both lists are the same, also when only one
+  entry is active (HCMP1, last frame).
+- **Pictures that mix slice types**: an I or P slice after a B slice was read as a B slice
+  (CABAST3, CABASTBR3, refused before), and edge strengths used the reference lists of
+  whichever slice came last.
+- **Loop-filter settings that differ between slices of one picture** apply per slice, not
+  the last slice's to the whole picture.
+- **Temporal direct** uses the co-located block's List 1 motion when it has no List 0.
+- **`pic_order_cnt_type` 1** is computed as specified; it was approximated by frame order.
+- **A gap in `frame_num`** no longer pushes a long-term reference out.
+- **Threaded decoding** keeps the parameter sets each picture started with. A stream that
+  redefines an id half way failed or decoded wrongly with more than one thread (six more
+  suite streams: CABA3, CACQP3, CAWP1, CVWP1, CVWP2, CVWP3).
+
+### Changed
+
+- Pictures cropped only at the bottom (every 1080p stream: 1088 coded rows) move out of
+  the decoder instead of being copied, and `recycle_frame` reuses their planes.
+- I_PCM samples are copied a row at a time.
+- **Builds that do not target AVX2 get three more AVX2 kernels**, found at run time: the
+  8x8 inverse transform, the bi-prediction average over a skipped run, and the horizontal
+  luma edge of the loop filter. They were compiled only under `-C target-cpu=x86-64-v3`,
+  which this workspace sets and a user of the published crate normally does not.
+- Temporal direct looks references up in the slice's flat table.
+
+Executed instructions per stream against 0.17.4, for a default (baseline x86-64) build,
+counted with callgrind, 12 to 30 frames each, x264 streams at QP 26:
+
+| Stream | 0.17.4 | 0.17.5 | Change |
+|---|--:|--:|--:|
+| 1080p Main | 455.2 M | 415.5 M | **-8.7%** |
+| 720p High, 4 slices | 364.0 M | 345.1 M | **-5.2%** |
+| CIF High | 159.7 M | 153.6 M | **-3.8%** |
+| 720p Main | 354.5 M | 344.0 M | **-3.0%** |
+| 720p High | 541.6 M | 525.9 M | **-2.9%** |
+| CIF Baseline (CAVLC) | 123.0 M | 119.6 M | **-2.8%** |
+| 720p Baseline (CAVLC) | 227.0 M | 221.5 M | **-2.4%** |
+| CIF Main | 155.4 M | 152.6 M | **-1.8%** |
+
+## [0.17.3] - 2026-11-19
 
 ### Fixed
 
