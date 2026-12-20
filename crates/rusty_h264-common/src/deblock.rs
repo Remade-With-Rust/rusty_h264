@@ -3903,6 +3903,14 @@ pub enum EdgeDir {
     Horizontal,
 }
 
+/// `alpha`, `beta` and the `tc0` values of strengths 1 to 3 (Tables 8-16, 8-17),
+/// for 8-bit samples.
+pub fn edge_thresholds(qp: i32, offset_a: i32, offset_b: i32) -> (i32, i32, [i32; 3]) {
+    let ia = qp.saturating_add(offset_a).clamp(0, 51) as usize;
+    let ib = qp.saturating_add(offset_b).clamp(0, 51) as usize;
+    (ALPHA[ia], BETA[ib], TC0[ia])
+}
+
 /// Filters one line of luma samples across an edge. `q0` is the first sample
 /// after the edge, `step` the distance between samples along the line.
 #[allow(clippy::too_many_arguments)]

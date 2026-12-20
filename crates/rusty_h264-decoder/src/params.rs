@@ -167,6 +167,8 @@ pub(crate) struct ActiveSps {
     pub poc_cycle: PocCycle,
     /// `mb_adaptive_frame_field_flag`: frame pictures are MBAFF frames.
     pub mbaff: bool,
+    /// Bits per luma and chroma sample, 8 to 14.
+    pub depth: [u8; 2],
 }
 
 impl core::ops::Deref for ActiveSps {
@@ -177,7 +179,18 @@ impl core::ops::Deref for ActiveSps {
 }
 
 impl ActiveSps {
+    /// Parses an SPS for 8-bit samples; others are refused.
     pub fn parse(rbsp: &[u8]) -> Result<Self, DecodeError> {
+        let sps = Self::parse_deep(rbsp)?;
+        if sps.depth != [8; 2] {
+            return Err(DecodeError::Unsupported("bit depth > 8"));
+        }
+        Ok(sps)
+    }
+
+    /// Parses an SPS for samples of 8 to 14 bits.
+    pub fn parse_deep(rbsp: &[u8]) -> Result<Self, DecodeError> {
+        let mut depth = [8u8; 2];
         let mut poc_cycle = PocCycle::default();
         let mut r = BitReader::new(rbsp);
         let profile_idc = r.read_bits(8)? as u8;
@@ -200,8 +213,11 @@ impl ActiveSps {
             if chroma_format_idc != 1 {
                 return Err(DecodeError::Unsupported("non-4:2:0 chroma"));
             }
-            if r.read_ue()? != 0 || r.read_ue()? != 0 {
-                return Err(DecodeError::Unsupported("bit depth > 8"));
+            for d in &mut depth {
+                match r.read_ue()? {
+                    n @ 0..=6 => *d += n as u8,
+                    _ => return Err(DecodeError::Unsupported("bit depth > 14")),
+                }
             }
             transform_bypass = r.read_bit()?;
             if r.read_bit()? {
@@ -347,6 +363,7 @@ impl ActiveSps {
             sps,
             poc_cycle,
             mbaff,
+            depth,
         })
     }
 }

@@ -16,13 +16,14 @@
 use super::*;
 use crate::cabac::Cabac;
 use crate::sync::{Arc, Once};
-use rusty_h264_common::deblock::{
-    filter_chroma_edge, filter_chroma_line_at, filter_luma_edge, filter_luma_line_at, EdgeDir,
-};
-use rusty_h264_common::inter::{mc_chroma_padded_pair, mc_luma_padded_pre, with_mc_scratch};
+use rusty_h264_common::cavlc::decode_residual_block_deep;
+use rusty_h264_common::deblock::EdgeDir;
 use rusty_h264_common::transform::ZIG4;
+use sample::{grey, BiW, EdgeQp, Near, Sample, Window};
 
+pub(crate) mod deep;
 pub(crate) mod engine;
+pub(crate) mod sample;
 
 const TOP: usize = 0;
 const BOT: usize = 1;
@@ -96,7 +97,8 @@ pub(crate) struct Mb {
     uniform: bool,
     /// No 8x8 block is split: motion changes only between them.
     whole8: bool,
-    /// Luma QP as the loop filter sees it (0 for I_PCM).
+    /// Luma and chroma QP as the loop filter sees them (QP 0 for I_PCM), plus the
+    /// bit-depth offset `6 * (depth - 8)`, which keeps them from going negative.
     qp: u8,
     qpc: [u8; 2],
     /// Luma bits 0..4, chroma value in bits 4..6.
@@ -152,15 +154,15 @@ impl Mb {
 
 /// Edge-padded planes of a frame or a field, ready for motion compensation.
 #[derive(Default)]
-struct Planes([Vec<u8>; 3]);
+struct Planes<S>([Vec<S>; 3]);
 
 /// `h` rows of `w` samples with `pad` replicated samples on every side.
 /// The buffer comes from `pool` if that has one big enough.
-fn pad_rows<'a>(
-    pool: &mut Vec<Vec<u8>>,
+fn pad_rows<'a, S: Sample>(
+    pool: &mut Vec<Vec<S>>,
     (w, h, pad): (usize, usize, usize),
-    row: impl Fn(usize) -> &'a [u8],
-) -> Vec<u8> {
+    row: impl Fn(usize) -> &'a [S],
+) -> Vec<S> {
     let pw = w + 2 * pad;
     let n = pw * (h + 2 * pad);
     let spare = pool
@@ -172,8 +174,8 @@ fn pad_rows<'a>(
     for y in 0..h + 2 * pad {
         let r = row(y.saturating_sub(pad).min(h - 1));
         let (l, e) = (
-            r.first().copied().unwrap_or(0),
-            r.last().copied().unwrap_or(0),
+            r.first().copied().unwrap_or_default(),
+            r.last().copied().unwrap_or_default(),
         );
         let n = out.len();
         out.resize(n + pad, l);
@@ -184,25 +186,28 @@ fn pad_rows<'a>(
 }
 
 /// A decoded reference picture: a frame, or two fields sharing a frame.
-pub(crate) struct Pic {
+pub(crate) struct Pic<S> {
     id: i32,
     /// Coded size of the frame in samples.
     cw: usize,
     ch: usize,
+    /// Bits per luma and chroma sample.
+    depth: [u8; 2],
     /// Padded planes of the top field, the bottom field and the frame. What was
     /// decoded is stored; the other forms are made when a slice first needs them.
-    views: [Once<Planes>; 3],
+    views: [Once<Planes<S>>; 3],
     /// Macroblock records, for direct prediction: of the two fields, or of the
     /// frame, as the picture was coded.
     grids: [Once<Vec<Mb>>; 3],
 }
 
-impl Pic {
-    fn new(id: i32, cw: usize, ch: usize) -> Self {
+impl<S: Sample> Pic<S> {
+    fn new(id: i32, cw: usize, ch: usize, depth: [u8; 2]) -> Self {
         Self {
             id,
             cw,
             ch,
+            depth,
             views: [Once::new(), Once::new(), Once::new()],
             grids: [Once::new(), Once::new(), Once::new()],
         }
@@ -218,7 +223,7 @@ impl Pic {
     }
 
     /// Stores the padded planes of `st`, taken from unpadded frame buffers.
-    fn store(&self, st: usize, planes: [&[u8]; 3], pool: &mut Vec<Vec<u8>>) {
+    fn store(&self, st: usize, planes: [&[S]; 3], pool: &mut Vec<Vec<S>>) {
         let (step, first) = if st == FRM { (1, 0) } else { (2, st) };
         let _ = self.views[st].set(Planes(core::array::from_fn(|c| {
             let (w, h, pad) = self.dims(c);
@@ -230,7 +235,7 @@ impl Pic {
 
     /// Makes sure `st` can be read. A field of a frame needs nothing: see
     /// [`Self::source`]. A frame made of two fields is woven here.
-    fn prepare(&self, st: usize, pool: &mut Vec<Vec<u8>>) {
+    fn prepare(&self, st: usize, pool: &mut Vec<Vec<S>>) {
         let have = |s: usize| self.views[s].get();
         if have(st).is_some() || have(FRM).is_some() {
             return;
@@ -242,7 +247,7 @@ impl Pic {
             let (w, h, pad) = self.dims(c);
             let stride = w + 2 * pad;
             let [Some(t), Some(b)] = fields else {
-                return vec![128; stride * (h + 2 * pad)];
+                return vec![grey(self.depth[(c > 0) as usize]); stride * (h + 2 * pad)];
             };
             let of = [t, b];
             pad_rows(pool, (w, h, pad), |r| {
@@ -255,7 +260,7 @@ impl Pic {
 
     /// Where to read `st` from: the planes, and `Some(parity)` if they are a
     /// frame's and only every other line counts.
-    fn source(&self, st: usize) -> Option<(&Planes, Option<usize>)> {
+    fn source(&self, st: usize) -> Option<(&Planes<S>, Option<usize>)> {
         match self.views[st].get() {
             Some(p) => Some((p, None)),
             None => self.views[FRM].get().map(|p| (p, Some(st & 1))),
@@ -265,8 +270,8 @@ impl Pic {
 
 /// One entry of a reference list: a frame or a field of one.
 #[derive(Clone)]
-struct RefEnt {
-    pic: Arc<Pic>,
+struct RefEnt<S> {
+    pic: Arc<Pic<S>>,
     /// `TOP`, `BOT` or `FRM`.
     st: usize,
     /// Picture number in the decoder's own count, times 4, plus 1 / 2 / 3 for top
@@ -277,8 +282,8 @@ struct RefEnt {
     long: bool,
 }
 
-impl RefEnt {
-    fn new(pic: &Arc<Pic>, st: usize, pocs: [i32; 2], long: bool) -> Self {
+impl<S: Sample> RefEnt<S> {
+    fn new(pic: &Arc<Pic<S>>, st: usize, pocs: [i32; 2], long: bool) -> Self {
         Self {
             pic: pic.clone(),
             st,
@@ -290,7 +295,7 @@ impl RefEnt {
     fn poc(&self) -> i32 {
         poc_of(self.pocs, self.st)
     }
-    fn field(&self, st: usize) -> RefEnt {
+    fn field(&self, st: usize) -> Self {
         Self::new(&self.pic, st, self.pocs, self.long)
     }
 }
@@ -322,6 +327,8 @@ struct Hdr {
     weight_mode: u8,
     weights: WeightTable,
     scaling: Option<([[i32; 16]; 6], [[i32; 64]; 2])>,
+    /// Bits per luma and chroma sample.
+    depth: [u8; 2],
 }
 
 /// Loop-filter parameters of a slice.
@@ -376,28 +383,30 @@ impl Coef {
     };
 }
 
-struct Pred {
-    y: [u8; 256],
-    c: [[u8; 64]; 2],
+struct Pred<S> {
+    y: [S; 256],
+    c: [[S; 64]; 2],
 }
 
-impl Pred {
-    const NEW: Pred = Pred {
-        y: [0; 256],
-        c: [[0; 64]; 2],
-    };
+impl<S: Sample> Pred<S> {
+    fn boxed() -> Box<Self> {
+        Box::new(Self {
+            y: [S::default(); 256],
+            c: [[S::default(); 64]; 2],
+        })
+    }
 }
 
-struct SliceDec<'a> {
+struct SliceDec<'a, S: Sample> {
     h: &'a Hdr,
     /// Picture width in macroblocks, and rows of macroblocks in this picture (of
     /// one field for a field picture).
     w: usize,
     rows: usize,
     mbs: &'a mut [Mb],
-    y: &'a mut [u8],
-    u: &'a mut [u8],
-    v: &'a mut [u8],
+    y: &'a mut [S],
+    u: &'a mut [S],
+    v: &'a mut [S],
     field_pic: bool,
     bottom: bool,
     mbaff: bool,
@@ -409,7 +418,7 @@ struct SliceDec<'a> {
     filtered: usize,
     /// Reference lists for field macroblocks of the top / bottom field (MBAFF
     /// only) and for everything else.
-    lists: [[Vec<RefEnt>; 2]; 3],
+    lists: [[Vec<RefEnt<S>>; 2]; 3],
 
     // Current macroblock.
     mx: usize,
@@ -421,9 +430,9 @@ struct SliceDec<'a> {
     qp: u8,
     last_dqp: i32,
     co: Box<Coef>,
-    pred: Box<Pred>,
+    pred: Box<Pred<S>>,
     /// Work space of [`Self::mc`], one per list; absent only inside it.
-    tmp: Option<[Box<Pred>; 2]>,
+    tmp: Option<[Box<Pred<S>>; 2]>,
     /// Macroblock and field mode `nb` was found for.
     nb_of: (usize, bool),
 }
@@ -443,7 +452,7 @@ type MbResult<T> = Result<T, MbError>;
 
 const NO_REF: MbError = MbError::Unsupported("inter without reference");
 
-impl SliceDec<'_> {
+impl<S: Sample> SliceDec<'_, S> {
     // ---- geometry ---------------------------------------------------------
 
     /// Offset of the macroblock's first sample in a plane `w` samples wide whose
@@ -611,6 +620,7 @@ impl SliceDec<'_> {
             v: self.v,
             field_pic: self.field_pic.then_some(self.bottom as usize),
             mbaff: self.mbaff,
+            depth: self.h.depth,
         }
         .run(rows);
     }
@@ -782,12 +792,26 @@ impl SliceDec<'_> {
         };
     }
 
+    /// `QpBdOffset` of luma (0) and chroma (1).
+    #[inline(always)]
+    fn qp_off(&self, c: usize) -> i32 {
+        if S::DEEP {
+            6 * (self.h.depth[c] as i32 - 8)
+        } else {
+            0
+        }
+    }
+
+    /// `qp` includes the luma bit-depth offset.
     fn set_qp_fields(&mut self, qp: u8) {
         self.m.qp = qp;
-        self.m.qpc = self
-            .h
-            .chroma_off
-            .map(|o| chroma_qp((qp as i32).saturating_add(o).clamp(0, 51) as u8));
+        let (luma, off) = (self.qp_off(0), self.qp_off(1));
+        self.m.qpc = self.h.chroma_off.map(|o| {
+            let i = (qp as i32 - luma).saturating_add(o).clamp(-off, 51);
+            // Below 30 chroma QP is the index itself (Table 8-15).
+            let qp = if i < 0 { i } else { chroma_qp(i as u8) as i32 };
+            (qp + off) as u8
+        });
     }
 
     fn skip_mb(&mut self) -> MbResult<()> {
@@ -820,10 +844,11 @@ impl SliceDec<'_> {
     // ---- macroblock syntax ------------------------------------------------
 
     fn step_qp(&mut self, delta: i32) -> MbResult<()> {
+        let range = 52 + self.qp_off(0);
         self.qp = (self.qp as i32)
             .wrapping_add(delta)
-            .wrapping_add(52)
-            .rem_euclid(52) as u8;
+            .wrapping_add(range)
+            .rem_euclid(range) as u8;
         if self.h.transform_bypass && self.qp == 0 {
             return Err(MbError::Unsupported(
                 "transform-bypass (lossless) macroblock",
@@ -837,10 +862,10 @@ impl SliceDec<'_> {
         self.h.num_ref[list] << (self.mbaff && self.field) as usize
     }
 
-    fn pcm(&mut self, bytes: &[u8]) {
+    fn pcm(&mut self, samples: &[S; 384]) {
         let (yo, ys) = self.place(self.w * 16, 16);
         let (co, cs) = self.place(self.w * 8, 8);
-        let (luma, chroma) = bytes.split_at(256);
+        let (luma, chroma) = samples.split_at(256);
         for (r, s) in luma.chunks_exact(16).enumerate() {
             self.y[yo + r * ys..][..16].copy_from_slice(s);
         }
@@ -857,7 +882,7 @@ impl SliceDec<'_> {
         self.m.cbp = 0x2F;
         self.m.cbf_dc = u16::MAX;
         self.last_dqp = 0;
-        self.set_qp_fields(0);
+        self.set_qp_fields(self.qp_off(0) as u8);
     }
 
     fn mb_cavlc(&mut self, r: &mut BitReader) -> MbResult<()> {
@@ -874,8 +899,9 @@ impl SliceDec<'_> {
         }
         if mt == 25 {
             r.align_to_byte()?;
-            let b = r.read_aligned_bytes(384)?;
-            self.pcm(b);
+            let mut b = [S::default(); 384];
+            S::pcm(r, self.h.depth, &mut b)?;
+            self.pcm(&b);
             return Ok(());
         }
         self.intra_mb(&mut Syn::Vlc(r), mt)
@@ -902,12 +928,11 @@ impl SliceDec<'_> {
         };
         if mt >= 25 {
             let at = cab.pcm_start_byte();
-            let b = data
-                .get(at..)
-                .and_then(|d| d.get(..384))
-                .ok_or(MbError::Truncated)?;
-            self.pcm(b);
-            cab.reinit_at(at + 384);
+            let mut r = BitReader::new(data.get(at..).ok_or(MbError::Truncated)?);
+            let mut b = [S::default(); 384];
+            S::pcm(&mut r, self.h.depth, &mut b)?;
+            self.pcm(&b);
+            cab.reinit_at(at + r.bit_pos().div_ceil(8));
             return Ok(());
         }
         self.intra_mb(&mut Syn::Bac(cab), mt)
@@ -1388,7 +1413,7 @@ impl SliceDec<'_> {
     // ---- direct prediction ------------------------------------------------
 
     /// Motion co-located with 4x4 block (bx, by) (§8.4.1.2.1), `None` if intra.
-    fn colocated(&self, e: &RefEnt, bx: usize, by: usize) -> Option<Col> {
+    fn colocated(&self, e: &RefEnt<S>, bx: usize, by: usize) -> Option<Col> {
         let pic = &*e.pic;
         let w = self.w;
         let par = self.parity();
@@ -1622,7 +1647,7 @@ impl SliceDec<'_> {
         &self,
         list: usize,
         (bx, by, bw, bh): Region,
-        Pred { y, c }: &mut Pred,
+        Pred { y, c }: &mut Pred<S>,
     ) -> MbResult<()> {
         let blk = raster(bx, by);
         let e = self.lists[self.set()][list]
@@ -1655,12 +1680,14 @@ impl SliceDec<'_> {
             at: (x0, y0),
             block: (w, h),
             mv: (mx, my),
+            depth: self.h.depth[0],
         };
         let chroma = Window {
             size: (pw / 2, ph / 2, crate::CPAD),
             at: (x0 / 2, y0 / 2),
             block: (cw, ch),
             mv: (mx, cmy),
+            depth: self.h.depth[1],
         };
         // Packed rows as wide as the block; whole-width blocks so land where
         // they belong in a `Pred`.
@@ -1670,12 +1697,12 @@ impl SliceDec<'_> {
         let (cu, cv) = (&mut cu[co..co + cw * ch], &mut cv[co..co + cw * ch]);
         match lines {
             None => {
-                luma.luma(py, pw + 2 * crate::LPAD, y);
-                chroma.chroma(pu, pv, pw / 2 + 2 * crate::CPAD, cu, cv);
+                S::mc_luma(&luma, py, pw + 2 * crate::LPAD, y);
+                S::mc_chroma(&chroma, [pu, pv], pw / 2 + 2 * crate::CPAD, [cu, cv]);
             }
             Some(par) => {
                 luma.field_luma(py, par, y);
-                chroma.field_chroma(pu, pv, par, cu, cv);
+                chroma.field_chroma([pu, pv], par, [cu, cv]);
             }
         }
         Ok(())
@@ -1686,7 +1713,7 @@ impl SliceDec<'_> {
         let mut tmp = self
             .tmp
             .take()
-            .unwrap_or_else(|| [Box::new(Pred::NEW), Box::new(Pred::NEW)]);
+            .unwrap_or_else(|| [Pred::boxed(), Pred::boxed()]);
         // Whole-width blocks are predicted in place, others packed and copied.
         let wide = bw == 4;
         if wide {
@@ -1698,9 +1725,9 @@ impl SliceDec<'_> {
             core::mem::swap(&mut self.pred, t);
         } else {
             let (w, h) = (bw * 4, bh * 4);
-            restride(&mut self.pred.y, 16, bx * 4, by * 4, &t.y, w, h);
+            place_block(&mut self.pred.y, 16, (bx * 4, by * 4), &t.y, (w, h));
             for (d, s) in self.pred.c.iter_mut().zip(&t.c) {
-                restride(d, 8, bx * 2, by * 2, s, w / 2, h / 2);
+                place_block(d, 8, (bx * 2, by * 2), s, (w / 2, h / 2));
             }
         }
         self.tmp = Some(tmp);
@@ -1709,7 +1736,7 @@ impl SliceDec<'_> {
 
     /// The prediction of [`Self::mc`], left in the first work space: in its place
     /// for a whole-width block, else packed at the start.
-    fn mc_into(&self, (bx, by, bw, bh): Region, [pa, pb]: &mut [Box<Pred>; 2]) -> MbResult<()> {
+    fn mc_into(&self, (bx, by, bw, bh): Region, [pa, pb]: &mut [Box<Pred<S>>; 2]) -> MbResult<()> {
         let b8 = quad(raster(bx, by));
         let refs = [self.m.ref_idx[0][b8], self.m.ref_idx[1][b8]];
         let first = (refs[0] < 0) as usize;
@@ -1747,19 +1774,19 @@ impl SliceDec<'_> {
                 }
                 _ => (None, [None; 2]),
             };
-            blend(&mut pa.y[ys.clone()], &pb.y[ys], ky);
+            let [dy, dc] = self.h.depth;
+            S::blend(&mut pa.y[ys.clone()], &pb.y[ys], ky, dy);
             for c in 0..2 {
-                blend(&mut pa.c[c][cs.clone()], &pb.c[c][cs.clone()], kc[c]);
+                S::blend(&mut pa.c[c][cs.clone()], &pb.c[c][cs.clone()], kc[c], dc);
             }
         } else if self.h.weight_mode == 1 {
             let i = wi(first);
-            weigh(&mut pa.y[ys], wt.luma_wo(first, i), wt.luma_log2_denom);
+            let [dy, dc] = self.h.depth;
+            let wo = wt.luma_wo(first, i);
+            S::weigh(&mut pa.y[ys], wo, wt.luma_log2_denom, dy);
             for (c, p) in pa.c.iter_mut().enumerate() {
-                weigh(
-                    &mut p[cs.clone()],
-                    wt.chroma_wo(first, i, c),
-                    wt.chroma_log2_denom,
-                );
+                let wo = wt.chroma_wo(first, i, c);
+                S::weigh(&mut p[cs.clone()], wo, wt.chroma_log2_denom, dc);
             }
         }
         Ok(())
@@ -1815,16 +1842,18 @@ impl SliceDec<'_> {
             }
         }
         match s {
-            Syn::Vlc(r) if self.field => residual_vlc::<true>(r, &self.m, &mut self.co, &mut n)?,
-            Syn::Vlc(r) => residual_vlc::<false>(r, &self.m, &mut self.co, &mut n)?,
+            Syn::Vlc(r) if self.field => {
+                residual_vlc::<true, S>(r, &self.m, &mut self.co, &mut n)?
+            }
+            Syn::Vlc(r) => residual_vlc::<false, S>(r, &self.m, &mut self.co, &mut n)?,
             Syn::Bac(cab) => {
                 let absent = if self.m.intra() { u16::MAX } else { 0 };
                 let dc = [self.nb.left[0].0, self.nb.top]
                     .map(|i| self.mbs.get(i).map_or(absent, |m| m.cbf_dc));
                 if self.field {
-                    residual_bac::<true>(cab, &mut self.m, &mut self.co, &mut n, dc);
+                    residual_bac::<true, S>(cab, &mut self.m, &mut self.co, &mut n, dc);
                 } else {
-                    residual_bac::<false>(cab, &mut self.m, &mut self.co, &mut n, dc);
+                    residual_bac::<false, S>(cab, &mut self.m, &mut self.co, &mut n, dc);
                 }
             }
         }
@@ -1856,6 +1885,7 @@ impl SliceDec<'_> {
     fn dq(&self, qp: u8, list: usize) -> DequantQp {
         match &self.h.scaling {
             Some((s, _)) => DequantQp::weighted(qp, &s[list]),
+            None if S::DEEP => DequantQp::flat(qp),
             None => DQ_FLAT[(qp as usize).min(51)],
         }
     }
@@ -1863,6 +1893,7 @@ impl SliceDec<'_> {
     fn dq8(&self, list: usize) -> Dequant8Qp {
         match &self.h.scaling {
             Some((_, s)) => Dequant8Qp::build(self.m.qp, &s[list]),
+            None if S::DEEP => Dequant8Qp::build(self.m.qp, &[16; 64]),
             None => DQ8_FLAT[(self.m.qp as usize).min(51)],
         }
     }
@@ -1908,7 +1939,7 @@ impl SliceDec<'_> {
                 let p = &self.pred.y;
                 if self.m.nnz[raster(x, y)] != 0 {
                     let b = &self.co.luma[i];
-                    reconstruct_4x4_scan_into::<false>(b, &q, 0, p, po, 16, self.y, ro, s);
+                    S::add4::<false>(b, &q, 0, p, (po, 16), self.y, (ro, s), self.h.depth[0]);
                 } else {
                     for r in 0..4 {
                         self.y[ro + r * s..][..4].copy_from_slice(&p[po + r * 16..][..4]);
@@ -1922,8 +1953,8 @@ impl SliceDec<'_> {
     fn add_8x8(&mut self, k: usize, q: &Dequant8Qp, ro: usize, s: usize, po: usize) {
         let p = &self.pred.y;
         if self.m.nz & QUADS[k & 3] != 0 {
-            let d = dequantize_8x8_dq(&self.co.luma8[k & 3], q);
-            reconstruct_8x8_into(&d, p, po, 16, self.y, ro, s);
+            let b = &self.co.luma8[k & 3];
+            S::add8(b, q, p, (po, 16), self.y, (ro, s), self.h.depth[0]);
         } else {
             for r in 0..8 {
                 self.y[ro + r * s..][..8].copy_from_slice(&p[po + r * 16..][..8]);
@@ -1954,9 +1985,10 @@ impl SliceDec<'_> {
                 let (po, ro) = (y * 8 + x, o + y * s + x);
                 if cbp == 2 && self.m.nnz[16 + 4 * c + k] != 0 {
                     let b = &self.co.cac[c][k];
-                    reconstruct_4x4_scan_into::<true>(b, &q, dc[k], p, po, 8, plane, ro, s);
+                    S::add4::<true>(b, &q, dc[k], p, (po, 8), plane, (ro, s), self.h.depth[1]);
                 } else {
-                    reconstruct_4x4_dc_into((dc[k] + 32) >> 6, p, po, 8, plane, ro, s);
+                    let d = dc[k].wrapping_add(32) >> 6;
+                    S::add_flat(d, p, (po, 8), plane, (ro, s), self.h.depth[1]);
                 }
             }
         }
@@ -1998,8 +2030,8 @@ impl SliceDec<'_> {
                 (_, 0) => ok.top,
                 _ => I4_TR_IN_MB >> i & 1 != 0,
             };
-            let mut top = [0u8; 8];
-            let mut left = [0u8; 4];
+            let mut top = [S::default(); 8];
+            let mut left = [S::default(); 4];
             if top_ok {
                 let n = if tr { 8 } else { 4 };
                 top[..n].copy_from_slice(&self.y[at - s..][..n]);
@@ -2017,13 +2049,21 @@ impl SliceDec<'_> {
             let corner = if top_ok && left_ok {
                 self.y[at - s - 1]
             } else {
-                0
+                S::default()
             };
             let mode = self.m.i4[raster(x, y)];
-            let p = intra4x4_pred(mode, top_ok, left_ok, &top, &left, corner);
+            let near = Near {
+                top_ok: top_ok,
+                left_ok: left_ok,
+                corner_ok: top_ok && left_ok,
+                top,
+                left,
+                corner,
+            };
+            let p = S::pred4(mode, &near, self.h.depth[0]);
             if self.m.nnz[raster(x, y)] != 0 {
                 let b = &self.co.luma[i];
-                reconstruct_4x4_scan_into::<false>(b, &q, 0, &p, 0, 4, self.y, at, s);
+                S::add4::<false>(b, &q, 0, &p, (0, 4), self.y, (at, s), self.h.depth[0]);
             } else {
                 for (r, row) in p.chunks_exact(4).enumerate() {
                     self.y[at + r * s..][..4].copy_from_slice(row);
@@ -2042,8 +2082,8 @@ impl SliceDec<'_> {
             let left_ok = x > 0 || ok.left[2 * y];
             let tr = [ok.top, ok.c, true, false][k];
             let d_ok = [ok.d, ok.top, ok.left[1], true][k];
-            let mut top = [0u8; 16];
-            let mut left = [0u8; 8];
+            let mut top = [S::default(); 16];
+            let mut left = [S::default(); 8];
             if top_ok {
                 let n = if tr { 16 } else { 8 };
                 top[..n].copy_from_slice(&self.y[at - s..][..n]);
@@ -2057,9 +2097,21 @@ impl SliceDec<'_> {
                     *l = self.y[at + r * s - 1];
                 }
             }
-            let corner = if d_ok { self.y[at - s - 1] } else { 0 };
+            let corner = if d_ok {
+                self.y[at - s - 1]
+            } else {
+                S::default()
+            };
             let mode = self.m.i4[raster(2 * x, 2 * y)];
-            let p = intra8x8_pred(mode, top_ok, left_ok, d_ok, &top, &left, corner);
+            let near = Near {
+                top_ok: top_ok,
+                left_ok: left_ok,
+                corner_ok: d_ok,
+                top,
+                left,
+                corner,
+            };
+            let p = S::pred8(mode, &near, self.h.depth[0]);
             for (r, row) in p.chunks_exact(8).enumerate() {
                 self.pred.y[r * 16..][..8].copy_from_slice(row);
             }
@@ -2070,9 +2122,9 @@ impl SliceDec<'_> {
     fn recon_i16(&mut self, ok: &IntraOk, mode: u32) {
         let (o, s) = self.place(self.w * 16, 16);
         let left_ok = ok.left == [true; 4];
-        let mut top = [0u8; 16];
-        let mut left = [0u8; 16];
-        let mut corner = 0;
+        let mut top = [S::default(); 16];
+        let mut left = [S::default(); 16];
+        let mut corner = S::default();
         if ok.top {
             top.copy_from_slice(&self.y[o - s..][..16]);
         }
@@ -2085,7 +2137,15 @@ impl SliceDec<'_> {
             }
         }
         let mode = I16Mode::from_id(mode);
-        let p = luma16x16_pred(mode, ok.top, left_ok, &top, &left, corner);
+        let near = Near {
+                top_ok: ok.top,
+                left_ok: left_ok,
+                corner_ok: ok.top && left_ok,
+                top,
+                left,
+                corner,
+            };
+        let p = S::pred16(mode, &near, self.h.depth[0]);
         let qp = self.m.qp;
         let w00 = self.h.scaling.as_ref().map(|(w, _)| w[0][0]);
         let dc = inverse_quant_luma_dc_scan(&self.co.dc, qp, w00);
@@ -2095,9 +2155,10 @@ impl SliceDec<'_> {
             let d = dc[raster(x, y)];
             if self.m.nnz[raster(x, y)] != 0 {
                 let b = &self.co.luma[i];
-                reconstruct_4x4_scan_into::<true>(b, &q, d, &p, po, 16, self.y, ro, s);
+                S::add4::<true>(b, &q, d, &p, (po, 16), self.y, (ro, s), self.h.depth[0]);
             } else {
-                reconstruct_4x4_dc_into((d + 32) >> 6, &p, po, 16, self.y, ro, s);
+                let d = d.wrapping_add(32) >> 6;
+                S::add_flat(d, &p, (po, 16), self.y, (ro, s), self.h.depth[0]);
             }
         }
     }
@@ -2108,9 +2169,9 @@ impl SliceDec<'_> {
         let mode = self.m.chroma_mode;
         for c in 0..2 {
             let plane = if c == 0 { &*self.u } else { &*self.v };
-            let mut top = [0u8; 8];
-            let mut left = [0u8; 8];
-            let mut corner = 0;
+            let mut top = [S::default(); 8];
+            let mut left = [S::default(); 8];
+            let mut corner = S::default();
             if ok.top {
                 top.copy_from_slice(&plane[o - s..][..8]);
             }
@@ -2122,11 +2183,20 @@ impl SliceDec<'_> {
             if ok.top && halves[0] {
                 corner = plane[o - s - 1];
             }
-            self.pred.c[c] = chroma8x8_pred(mode, ok.top, halves[0], &top, &left, corner);
+            let mut near = Near {
+                top_ok: ok.top,
+                left_ok: halves[0],
+                corner_ok: ok.top && halves[0],
+                top,
+                left,
+                corner,
+            };
+            self.pred.c[c] = S::pred_chroma(mode, &near, self.h.depth[1]);
             if halves[0] != halves[1] && mode == 0 {
                 // Constrained intra prediction beside a frame pair: the upper
                 // and lower halves see different left macroblocks.
-                let low = chroma8x8_pred(0, ok.top, halves[1], &top, &left, corner);
+                near.left_ok = halves[1];
+                let low = S::pred_chroma(0, &near, self.h.depth[1]);
                 self.pred.c[c][32..].copy_from_slice(&low[32..]);
             }
         }
@@ -2134,55 +2204,7 @@ impl SliceDec<'_> {
     }
 }
 
-/// A block to predict: the reference picture's size and padding, the block's
-/// position and size, and its vector.
-#[derive(Clone, Copy)]
-struct Window {
-    size: (usize, usize, usize),
-    at: (usize, usize),
-    block: (usize, usize),
-    mv: (i32, i32),
-}
-
-// `luma` and `chroma` name the padding as constants instead of passing `size`'s:
-// the motion kernels are compiled for the one value every caller in the program
-// passes, and a variable here costs progressive streams 0.3% of their instructions.
-// The stride's range is spelled out for the same reason: the kernels skip a check
-// that no stride below the padding can fail.
 impl Window {
-    #[inline]
-    fn luma(&self, p: &[u8], stride: usize, out: &mut [u8]) {
-        let stride = stride.clamp(2 * crate::LPAD, MAX_STRIDE);
-        let ((pw, ph, _), (x, y), (w, h)) = (self.size, self.at, self.block);
-        with_mc_scratch(|scr| {
-            let (mx, my) = self.mv;
-            mc_luma_padded_pre(scr, p, stride, crate::LPAD, pw, ph, x, y, w, h, mx, my, out)
-        });
-    }
-
-    #[inline]
-    fn chroma(&self, u: &[u8], v: &[u8], stride: usize, cu: &mut [u8], cv: &mut [u8]) {
-        let stride = stride.clamp(2 * crate::CPAD, MAX_STRIDE);
-        let ((pw, ph, _), (x, y), (w, h)) = (self.size, self.at, self.block);
-        let (mx, my) = self.mv;
-        mc_chroma_padded_pair(
-            u,
-            v,
-            stride,
-            crate::CPAD,
-            pw,
-            ph,
-            x,
-            y,
-            w,
-            h,
-            mx,
-            my,
-            cu,
-            cv,
-        );
-    }
-
     /// The same block, from every other line of a frame, as an offset into the
     /// frame's plane and a window the kernels accept. `frac` is the number of
     /// fraction bits, `before` / `after` the lines the filter reads around the
@@ -2225,13 +2247,13 @@ impl Window {
     ///
     /// The padding is the usual one because the kernels take no other (see `luma`).
     #[cold]
-    fn gather(
+    fn gather<S: Sample>(
         &self,
-        p: &[u8],
+        p: &[S],
         par: usize,
         frac: u32,
         (before, after): (usize, usize),
-        t: &mut [u8],
+        t: &mut [S],
     ) -> Self {
         let (pw, ph, pad) = self.size;
         let stride = pw + 2 * pad;
@@ -2244,15 +2266,15 @@ impl Window {
             let y = (y0 + r as i32).clamp(0, ph as i32 - 1) as usize;
             // The line with its padding, which repeats the edge samples.
             let line = (pad + 2 * y + par) * stride;
-            let line = p.get(line..line + stride).unwrap_or(&[128]);
+            let line = p.get(line..line + stride).unwrap_or(&[]);
             let src = usize::try_from(from).ok();
             if let Some(src) = src.and_then(|f| line.get(f..f + tw)) {
                 row.copy_from_slice(src);
                 continue;
             }
             for (k, s) in row.iter_mut().enumerate() {
-                let x = (from + k as i32).clamp(0, line.len() as i32 - 1);
-                *s = line[x as usize];
+                let x = (from + k as i32).clamp(0, stride as i32 - 1);
+                *s = line.get(x as usize).copied().unwrap_or_default();
             }
         }
         let mask = (1 << frac) - 1;
@@ -2265,26 +2287,27 @@ impl Window {
     }
 
     #[inline]
-    fn field_luma(&self, p: &[u8], par: usize, out: &mut [u8]) {
+    fn field_luma<S: Sample>(&self, p: &[S], par: usize, out: &mut [S]) {
         if let Some((o, win)) = self.in_frame(par, 2, 2, 3) {
             let stride = 2 * (self.size.0 + 2 * self.size.2);
-            return win.luma(p.get(o..).unwrap_or(&[]), stride, out);
+            return S::mc_luma(&win, p.get(o..).unwrap_or(&[]), stride, out);
         }
-        let mut t = [0u8; 48 * 48];
-        self.gather(p, par, 2, (2, 3), &mut t).luma(&t, 48, out);
+        let mut t = [S::default(); 48 * 48];
+        let win = self.gather(p, par, 2, (2, 3), &mut t);
+        S::mc_luma(&win, &t, 48, out);
     }
 
     #[inline]
-    fn field_chroma(&self, u: &[u8], v: &[u8], par: usize, cu: &mut [u8], cv: &mut [u8]) {
+    fn field_chroma<S: Sample>(&self, p: [&[S]; 2], par: usize, out: [&mut [S]; 2]) {
         if let Some((o, win)) = self.in_frame(par, 3, 0, 1) {
             let stride = 2 * (self.size.0 + 2 * self.size.2);
-            let (u, v) = (u.get(o..).unwrap_or(&[]), v.get(o..).unwrap_or(&[]));
-            return win.chroma(u, v, stride, cu, cv);
+            return S::mc_chroma(&win, p.map(|p| p.get(o..).unwrap_or(&[])), stride, out);
         }
-        let mut t = [[0u8; 24 * 24]; 2];
-        self.gather(u, par, 3, (0, 1), &mut t[0]);
-        let win = self.gather(v, par, 3, (0, 1), &mut t[1]);
-        win.chroma(&t[0], &t[1], 24, cu, cv);
+        let mut t = [[S::default(); 24 * 24]; 2];
+        let [tu, tv] = &mut t;
+        self.gather(p[0], par, 3, (0, 1), tu);
+        let win = self.gather(p[1], par, 3, (0, 1), tv);
+        S::mc_chroma(&win, [&t[0], &t[1]], 24, out);
     }
 }
 
@@ -2329,48 +2352,27 @@ fn scale_factor(tb: i32, td: i32) -> i32 {
     ((tb * tx + 32) >> 6).clamp(-1024, 1023)
 }
 
-/// `((a * w0 + b * w1 + 2^d) >> (d + 1)) + o` (8-299).
-#[derive(Clone, Copy)]
-struct BiW {
-    w0: i32,
-    w1: i32,
-    o: i32,
-    d: i32,
-}
-
-/// Averages `b` into `a`, weighted if `k` is given.
-fn blend(a: &mut [u8], b: &[u8], k: Option<BiW>) {
-    let Some(BiW { w0, w1, o, d }) = k else {
-        for (p, &q) in a.iter_mut().zip(b) {
-            *p = ((*p as u16 + q as u16 + 1) >> 1) as u8;
-        }
-        return;
-    };
-    if (o, d) == (0, 5) && w0.wrapping_add(w1) == 64 && (-64..=128).contains(&w1) {
-        // Implicit weights: every step fits 16 bits (see `wavg`).
-        for (p, &q) in a.iter_mut().zip(b) {
-            *p = wavg(*p, q, w0, w1);
-        }
-        return;
+/// Copies a packed block into a buffer of `stride` samples a row.
+#[inline]
+fn place_block<S: Sample>(
+    dst: &mut [S],
+    stride: usize,
+    (x, y): (usize, usize),
+    src: &[S],
+    (w, h): (usize, usize),
+) {
+    // Constant widths: a runtime one makes every row a call.
+    macro_rules! rows {
+        ($n:expr) => {
+            for (r, row) in src.chunks_exact($n).enumerate().take(h) {
+                dst[(y + r) * stride + x..][..$n].copy_from_slice(row);
+            }
+        };
     }
-    for (p, &q) in a.iter_mut().zip(b) {
-        let s = (*p as i32)
-            .wrapping_mul(w0)
-            .wrapping_add((q as i32).wrapping_mul(w1));
-        let v = s.wrapping_add(1 << d) >> (d + 1);
-        *p = v.wrapping_add(o).clamp(0, 255) as u8;
-    }
-}
-
-/// Explicit weighting of a single-list prediction (8-298).
-fn weigh(p: &mut [u8], (w, o): (i32, i32), d: i32) {
-    if (w, o) == (1 << d, 0) {
-        return;
-    }
-    let round = if d > 0 { 1 << (d - 1) } else { 0 };
-    for s in p {
-        let v = (*s as i32).wrapping_mul(w).wrapping_add(round) >> d;
-        *s = v.wrapping_add(o).clamp(0, 255) as u8;
+    match w {
+        8 => rows!(8),
+        4 => rows!(4),
+        _ => rows!(2),
     }
 }
 
@@ -2406,7 +2408,21 @@ fn to_frame_scan<const AC: usize>(b: &mut [i32; 16]) {
     }
 }
 
-fn residual_vlc<const FLD: bool>(
+/// One CAVLC block. Deep samples have levels past 16 bits.
+#[inline(always)]
+fn vlc_block<const MAX: usize, const N: usize, S: Sample>(
+    r: &mut BitReader,
+    nc: i32,
+    out: &mut [i32; N],
+) -> Result<u8, OutOfData> {
+    if S::DEEP {
+        decode_residual_block_deep::<MAX, N>(r, nc, out)
+    } else {
+        decode_residual_block_into::<MAX, N>(r, nc, out)
+    }
+}
+
+fn residual_vlc<const FLD: bool, S: Sample>(
     r: &mut BitReader,
     m: &Mb,
     co: &mut Coef,
@@ -2416,7 +2432,7 @@ fn residual_vlc<const FLD: bool>(
     let nc = |n: &Counts, x: usize, y: usize| vlc_nc(n.y[y + 1][x], n.y[y][x + 1]);
     if i16x16 {
         co.dc = [0; 16];
-        decode_residual_block_into::<16, 16>(r, nc(n, 0, 0), &mut co.dc)?;
+        vlc_block::<16, 16, S>(r, nc(n, 0, 0), &mut co.dc)?;
         if FLD {
             to_frame_scan::<0>(&mut co.dc);
         }
@@ -2429,9 +2445,9 @@ fn residual_vlc<const FLD: bool>(
         let ctx = nc(n, x, y);
         let mut b = [0i32; 16];
         let count = if i16x16 {
-            decode_residual_block_into::<15, 16>(r, ctx, &mut b)?
+            vlc_block::<15, 16, S>(r, ctx, &mut b)?
         } else {
-            decode_residual_block_into::<16, 16>(r, ctx, &mut b)?
+            vlc_block::<16, 16, S>(r, ctx, &mut b)?
         };
         n.y[y + 1][x + 1] = count;
         if m.t8 {
@@ -2458,7 +2474,7 @@ fn residual_vlc<const FLD: bool>(
     if m.cbp >> 4 != 0 {
         co.cdc = [[0; 4]; 2];
         for b in co.cdc.iter_mut() {
-            decode_residual_block_into::<4, 4>(r, -1, b)?;
+            vlc_block::<4, 4, S>(r, -1, b)?;
         }
     }
     if m.cbp >> 4 == 2 {
@@ -2468,7 +2484,7 @@ fn residual_vlc<const FLD: bool>(
                 let t = &mut n.c[c];
                 let ctx = vlc_nc(t[y + 1][x], t[y][x + 1]);
                 let mut b = [0i32; 16];
-                let count = decode_residual_block_into::<15, 16>(r, ctx, &mut b)?;
+                let count = vlc_block::<15, 16, S>(r, ctx, &mut b)?;
                 t[y + 1][x + 1] = count;
                 if count != 0 {
                     if FLD {
@@ -2482,11 +2498,33 @@ fn residual_vlc<const FLD: bool>(
     Ok(())
 }
 
+/// The part of a level past 2 (9.3.2.3), with room for the levels of deep samples:
+/// a unary prefix of at most 13, then an Exp-Golomb code.
+fn deep_level(e: &mut Eng, data: &[u8], ctx: &mut Ctx, c: usize) -> i32 {
+    let mut n = 0;
+    while n < 13 && e.decode_decision(data, ctx, c) != 0 {
+        n += 1;
+    }
+    if n < 13 {
+        return n;
+    }
+    let mut k = 0;
+    // No level of a 14-bit stream needs more; damaged data must not run on.
+    while k < 22 && e.decode_bypass(data) != 0 {
+        n += 1 << k;
+        k += 1;
+    }
+    for b in (0..k).rev() {
+        n += (e.decode_bypass(data) as i32) << b;
+    }
+    n
+}
+
 /// One CABAC coefficient block (§9.3.3.1.3). `cbf` is the coded-block-flag
 /// context increment, `None` for an 8x8 block, which has no flag. Coefficients
 /// land at their frame-scan index (4x4) or raster position (8x8).
 #[inline(always)]
-fn block_bac<const FLD: bool, const RP: usize, const N: usize>(
+fn block_bac<const FLD: bool, const RP: usize, const N: usize, S: Sample>(
     e: &mut Eng,
     data: &[u8],
     ctx: &mut Ctx,
@@ -2538,7 +2576,11 @@ fn block_bac<const FLD: bool, const RP: usize, const N: usize>(
         sig &= !(1 << i);
         let mut level = 1 + e.decode_decision(data, ctx, one + c1) as i32;
         if level == 2 {
-            level += cabac_ueg_level(e, data, ctx, abs + c2) as i32;
+            level += if S::DEEP {
+                deep_level(e, data, ctx, abs + c2)
+            } else {
+                cabac_ueg_level(e, data, ctx, abs + c2) as i32
+            };
             c2 = (c2 + 1).min(maxc2);
             c1 = 0;
         } else if c1 != 0 {
@@ -2560,7 +2602,7 @@ fn block_bac<const FLD: bool, const RP: usize, const N: usize>(
 
 /// All coefficients of a macroblock, CABAC. `dc` holds the DC flags of the left
 /// and upper macroblocks.
-fn residual_bac<const FLD: bool>(
+fn residual_bac<const FLD: bool, S: Sample>(
     cab: &mut Cabac,
     m: &mut Mb,
     co: &mut Coef,
@@ -2577,7 +2619,7 @@ fn residual_bac<const FLD: bool>(
     let i16x16 = m.kind == Kind::I16;
     if i16x16 {
         co.dc = [0; 16];
-        let c = block_bac::<FLD, RP_I16_DC, 16>(e, data, ctx, dc_inc(RP_I16_DC), &mut co.dc);
+        let c = block_bac::<FLD, RP_I16_DC, 16, S>(e, data, ctx, dc_inc(RP_I16_DC), &mut co.dc);
         m.cbf_dc |= ((c != 0) as u16) << RP_I16_DC;
     }
     for k in 0..4 {
@@ -2585,7 +2627,7 @@ fn residual_bac<const FLD: bool>(
             continue;
         }
         if m.t8 {
-            let c = block_bac::<FLD, RP_LUMA_8X8, 64>(e, data, ctx, None, &mut co.luma8[k]);
+            let c = block_bac::<FLD, RP_LUMA_8X8, 64, S>(e, data, ctx, None, &mut co.luma8[k]);
             let (x, y) = (2 * (k & 1), 2 * (k >> 1));
             for (dy, dx) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
                 n.y[y + dy][x + dx] = c;
@@ -2597,9 +2639,9 @@ fn residual_bac<const FLD: bool>(
             let c = inc(n.y[y + 1][x], n.y[y][x + 1]);
             let b = &mut co.luma[i];
             n.y[y + 1][x + 1] = if i16x16 {
-                block_bac::<FLD, RP_I16_AC, 16>(e, data, ctx, c, b)
+                block_bac::<FLD, RP_I16_AC, 16, S>(e, data, ctx, c, b)
             } else {
-                block_bac::<FLD, RP_LUMA_4X4, 16>(e, data, ctx, c, b)
+                block_bac::<FLD, RP_LUMA_4X4, 16, S>(e, data, ctx, c, b)
             };
         }
     }
@@ -2607,7 +2649,7 @@ fn residual_bac<const FLD: bool>(
         for c in 0..2 {
             co.cdc[c] = [0; 4];
             let bit = RP_CHROMA_DC + c;
-            let k = block_bac::<FLD, RP_CHROMA_DC, 4>(e, data, ctx, dc_inc(bit), &mut co.cdc[c]);
+            let k = block_bac::<FLD, RP_CHROMA_DC, 4, S>(e, data, ctx, dc_inc(bit), &mut co.cdc[c]);
             m.cbf_dc |= ((k != 0) as u16) << bit;
         }
     }
@@ -2618,7 +2660,7 @@ fn residual_bac<const FLD: bool>(
                 let t = &mut n.c[c];
                 let i = inc(t[y + 1][x], t[y][x + 1]);
                 let b = &mut co.cac[c][k];
-                t[y + 1][x + 1] = block_bac::<FLD, RP_CHROMA_AC, 16>(e, data, ctx, i, b);
+                t[y + 1][x + 1] = block_bac::<FLD, RP_CHROMA_AC, 16, S>(e, data, ctx, i, b);
             }
         }
     }
@@ -2630,16 +2672,17 @@ fn residual_bac<const FLD: bool>(
 // ===========================================================================
 
 /// The loop filter over rows of one picture: a frame, or one field of it.
-struct Filter<'a> {
+struct Filter<'a, S: Sample> {
     w: usize,
     mbs: &'a [Mb],
     slices: &'a [SliceDb],
-    y: &'a mut [u8],
-    u: &'a mut [u8],
-    v: &'a mut [u8],
+    y: &'a mut [S],
+    u: &'a mut [S],
+    v: &'a mut [S],
     /// `Some(parity)` for a field picture.
     field_pic: Option<usize>,
     mbaff: bool,
+    depth: [u8; 2],
 }
 
 /// Whether the motion of two blocks differs enough to filter between them.
@@ -2713,7 +2756,7 @@ fn avg(a: u8, b: u8) -> i32 {
     (a as i32 + b as i32 + 1) >> 1
 }
 
-impl Filter<'_> {
+impl<S: Sample> Filter<'_, S> {
     fn run(&mut self, rows: core::ops::Range<usize>) {
         let step = if self.mbaff { 2 } else { 1 };
         for y in rows.step_by(step) {
@@ -2730,10 +2773,27 @@ impl Filter<'_> {
             return;
         }
         let (p, q) = (s.p, s.q);
-        filter_luma_edge(self.y, y.0, y.1, dir, bs, avg(p.qp, q.qp), sl.oa, sl.ob);
-        if let Some((o, st)) = c {
-            let qp = [avg(p.qpc[0], q.qpc[0]), avg(p.qpc[1], q.qpc[1])];
-            filter_chroma_edge(self.u, self.v, o, st, dir, bs, qp, sl.oa, sl.ob);
+        let e = self.edge_qp(0, p.qp, q.qp, sl);
+        S::luma_edge(self.y, y, dir, bs, e, self.depth[0]);
+        if let Some(at) = c {
+            let e = [0, 1].map(|k| self.edge_qp(1, p.qpc[k], q.qpc[k], sl));
+            S::chroma_edge([self.u, self.v], at, dir, bs, e, self.depth[1]);
+        }
+    }
+
+    /// The filter's QP between two macroblocks, for luma (0) or chroma (1). The
+    /// stored ones carry the bit-depth offset, and their average does too.
+    #[inline(always)]
+    fn edge_qp(&self, c: usize, p: u8, q: u8, sl: SliceDb) -> EdgeQp {
+        let off = if S::DEEP {
+            6 * (self.depth[c] as i32 - 8)
+        } else {
+            0
+        };
+        EdgeQp {
+            qp: avg(p, q) - off,
+            oa: sl.oa,
+            ob: sl.ob,
         }
     }
 
@@ -2867,7 +2927,8 @@ impl Filter<'_> {
         };
         for l in 0..16 {
             let (p, bs) = at(l);
-            filter_luma_line_at(self.y, y.0 + l * y.1, 1, bs, avg(p.qp, q.qp), sl.oa, sl.ob);
+            let e = self.edge_qp(0, p.qp, q.qp, sl);
+            S::luma_line(self.y, y.0 + l * y.1, bs, e, self.depth[0]);
         }
         for r in 0..8 {
             let l = if q.field {
@@ -2876,10 +2937,9 @@ impl Filter<'_> {
                 (r >> 1) * 4 + (r & 1)
             };
             let (p, bs) = at(l);
-            for (k, plane) in [&mut *self.u, &mut *self.v].into_iter().enumerate() {
-                let qp = avg(p.qpc[k], q.qpc[k]);
-                filter_chroma_line_at(plane, c.0 + r * c.1, 1, bs, qp, sl.oa, sl.ob);
-            }
+            let e = [0, 1].map(|k| self.edge_qp(1, p.qpc[k], q.qpc[k], sl));
+            S::chroma_line(self.u, c.0 + r * c.1, bs, e[0], self.depth[1]);
+            S::chroma_line(self.v, c.0 + r * c.1, bs, e[1], self.depth[1]);
         }
     }
 }
@@ -2901,34 +2961,21 @@ mod tests {
         assert!((0..16).all(|k| ZIG4[F2Z[k]] == FIELD4[k]));
     }
 
-    #[test]
-    fn weighted_blend_with_unit_weights_is_the_average() {
-        let a: Vec<u8> = (0..=255).collect();
-        let b: Vec<u8> = (0..=255).rev().map(|v: u8| v.wrapping_mul(7)).collect();
-        for d in 0..8 {
-            let k = BiW {
-                w0: 1 << d,
-                w1: 1 << d,
-                o: 0,
-                d,
-            };
-            let (mut x, mut y) = (a.clone(), a.clone());
-            blend(&mut x, &b, None);
-            blend(&mut y, &b, Some(k));
-            assert_eq!(x, y);
-        }
-    }
-
     /// Reading a field out of the frame's planes against reading its own.
     #[test]
     fn fields_read_from_the_frame() {
+        fields_read::<u8>();
+        fields_read::<u16>();
+    }
+
+    fn fields_read<S: Sample + core::fmt::Debug>() {
         let (w, h) = (64, 96);
-        let y: Vec<u8> = (0..w * h).map(|i| (i * i * 31 % 251) as u8).collect();
-        let c: Vec<u8> = (0..w * h / 4).map(|i| (i * i * 17 % 251) as u8).collect();
-        let pool = &mut vec![vec![7; 9000]; 2];
-        let whole = Pic::new(0, w, h);
+        let y: Vec<S> = (0..w * h).map(|i| S::from_i32((i * i * 31 % 251) as i32)).collect();
+        let c: Vec<S> = (0..w * h / 4).map(|i| S::from_i32((i * i * 17 % 251) as i32)).collect();
+        let pool = &mut vec![vec![S::from_i32(7); 9000]; 2];
+        let whole = Pic::new(0, w, h, [8; 2]);
         whole.store(FRM, [&y, &c, &c], pool);
-        let split = Pic::new(1, w, h);
+        let split = Pic::new(1, w, h, [8; 2]);
         split.store(TOP, [&y, &c, &c], pool);
         split.store(BOT, [&y, &c, &c], pool);
         let mut seed = 5u32;
@@ -2953,29 +3000,26 @@ mod tests {
                 at,
                 block: (bw, bh),
                 mv,
+                depth: 8,
             };
-            let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+            let (mut a, mut b) = ([S::default(); 256], [S::default(); 256]);
             l.field_luma(&f.0[0], par, &mut a[..bw * bh]);
-            l.luma(&s.0[0], w + 2 * crate::LPAD, &mut b[..bw * bh]);
+            S::mc_luma(&l, &s.0[0], w + 2 * crate::LPAD, &mut b[..bw * bh]);
             assert!(a == b, "luma {at:?} {bw}x{bh} {mv:?} {par}");
             let k = Window {
                 size: (w / 2, h / 4, crate::CPAD),
                 at: (at.0 / 2, at.1 / 2),
                 block: (bw / 2, bh / 2),
                 mv,
+                depth: 8,
             };
             let n = bw * bh / 4;
-            let (mut a, mut b) = ([[0u8; 64]; 2], [[0u8; 64]; 2]);
+            let (mut a, mut b) = ([[S::default(); 64]; 2], [[S::default(); 64]; 2]);
             let [u, v] = &mut a;
-            k.field_chroma(&f.0[1], &f.0[2], par, &mut u[..n], &mut v[..n]);
+            k.field_chroma([&f.0[1], &f.0[2]], par, [&mut u[..n], &mut v[..n]]);
             let [u, v] = &mut b;
-            k.chroma(
-                &s.0[1],
-                &s.0[2],
-                w / 2 + 2 * crate::CPAD,
-                &mut u[..n],
-                &mut v[..n],
-            );
+            let stride = w / 2 + 2 * crate::CPAD;
+            S::mc_chroma(&k, [&s.0[1], &s.0[2]], stride, [&mut u[..n], &mut v[..n]]);
             assert!(a == b, "chroma {at:?} {bw}x{bh} {mv:?} {par}");
         }
     }
@@ -2986,13 +3030,13 @@ mod tests {
         let y: Vec<u8> = (0..w * h).map(|i| (i * 31 % 251) as u8).collect();
         let c: Vec<u8> = (0..w * h / 4).map(|i| (i * 17 % 251) as u8).collect();
         let pool = &mut vec![vec![7; 4000]; 2];
-        let whole = Pic::new(0, w, h);
+        let whole = Pic::new(0, w, h, [8; 2]);
         whole.store(FRM, [&y, &c, &c], pool);
-        let split = Pic::new(1, w, h);
+        let split = Pic::new(1, w, h, [8; 2]);
         split.store(TOP, [&y, &c, &c], pool);
         split.store(BOT, [&y, &c, &c], pool);
         split.prepare(FRM, pool);
-        let get = |p: &Pic| p.views[FRM].get().map(|p| p.0.clone());
+        let get = |p: &Pic<u8>| p.views[FRM].get().map(|p| p.0.clone());
         assert_eq!(get(&whole), get(&split));
     }
 }
