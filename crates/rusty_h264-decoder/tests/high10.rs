@@ -60,7 +60,9 @@ fn bytes(frames: &[YuvFrame16]) -> Vec<u8> {
 fn check(decode: impl Fn(&[u8]) -> Vec<YuvFrame16>) {
     for (name, stream, want) in VECTORS {
         let frames = decode(stream);
-        assert!(frames.iter().all(|f| (f.bit_depth, f.bit_depth_chroma) == (10, 10)));
+        assert!(frames
+            .iter()
+            .all(|f| (f.bit_depth, f.bit_depth_chroma) == (10, 10)));
         let got = bytes(&frames);
         match want {
             Ok(pictures) => assert!(got == *pictures, "{name}"),

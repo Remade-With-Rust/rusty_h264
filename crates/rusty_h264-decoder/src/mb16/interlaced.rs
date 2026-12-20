@@ -1842,9 +1842,7 @@ impl<S: Sample> SliceDec<'_, S> {
             }
         }
         match s {
-            Syn::Vlc(r) if self.field => {
-                residual_vlc::<true, S>(r, &self.m, &mut self.co, &mut n)?
-            }
+            Syn::Vlc(r) if self.field => residual_vlc::<true, S>(r, &self.m, &mut self.co, &mut n)?,
             Syn::Vlc(r) => residual_vlc::<false, S>(r, &self.m, &mut self.co, &mut n)?,
             Syn::Bac(cab) => {
                 let absent = if self.m.intra() { u16::MAX } else { 0 };
@@ -2138,13 +2136,13 @@ impl<S: Sample> SliceDec<'_, S> {
         }
         let mode = I16Mode::from_id(mode);
         let near = Near {
-                top_ok: ok.top,
-                left_ok: left_ok,
-                corner_ok: ok.top && left_ok,
-                top,
-                left,
-                corner,
-            };
+            top_ok: ok.top,
+            left_ok: left_ok,
+            corner_ok: ok.top && left_ok,
+            top,
+            left,
+            corner,
+        };
         let p = S::pred16(mode, &near, self.h.depth[0]);
         let qp = self.m.qp;
         let w00 = self.h.scaling.as_ref().map(|(w, _)| w[0][0]);
@@ -2970,8 +2968,12 @@ mod tests {
 
     fn fields_read<S: Sample + core::fmt::Debug>() {
         let (w, h) = (64, 96);
-        let y: Vec<S> = (0..w * h).map(|i| S::from_i32((i * i * 31 % 251) as i32)).collect();
-        let c: Vec<S> = (0..w * h / 4).map(|i| S::from_i32((i * i * 17 % 251) as i32)).collect();
+        let y: Vec<S> = (0..w * h)
+            .map(|i| S::from_i32((i * i * 31 % 251) as i32))
+            .collect();
+        let c: Vec<S> = (0..w * h / 4)
+            .map(|i| S::from_i32((i * i * 17 % 251) as i32))
+            .collect();
         let pool = &mut vec![vec![S::from_i32(7); 9000]; 2];
         let whole = Pic::new(0, w, h, [8; 2]);
         whole.store(FRM, [&y, &c, &c], pool);

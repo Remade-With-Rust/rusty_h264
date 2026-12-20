@@ -19,9 +19,9 @@
 //! coverage-guided fuzzing the same entry point (`decode`) can be wrapped in a
 //! `cargo-fuzz` target later; this catches the broad classes today.
 
+use rusty_h264_common::YuvFrame;
 use rusty_h264_decoder::{Decoder, Decoder16};
 use rusty_h264_encoder::{Encoder, EncoderConfig};
-use rusty_h264_common::YuvFrame;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 
@@ -38,7 +38,11 @@ impl Rng {
         z ^ (z >> 31)
     }
     fn upto(&mut self, n: usize) -> usize {
-        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
     }
 }
 
@@ -186,7 +190,10 @@ fn decoder_never_panics_on_mutated_streams() {
     // assertion below reports the reproducing case + location.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
-        let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -199,7 +206,8 @@ fn decoder_never_panics_on_mutated_streams() {
     let mut rng = Rng(0xC0FF_EE12_3456_789A);
     let iters_per_seed = 4000;
     // Distinct panic site -> (count, one reproducing input as hex).
-    let mut sites: std::collections::BTreeMap<String, (usize, String)> = std::collections::BTreeMap::new();
+    let mut sites: std::collections::BTreeMap<String, (usize, String)> =
+        std::collections::BTreeMap::new();
     let mut record = |site: String, bytes: &[u8]| {
         let e = sites.entry(site).or_insert_with(|| (0, hex(bytes)));
         e.0 += 1;
@@ -238,5 +246,8 @@ fn decoder_never_panics_on_mutated_streams() {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join("")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }

@@ -158,21 +158,7 @@ impl Sample for u8 {
         let ((pw, ph, _), (x, y), (w, h)) = (win.size, win.at, win.block);
         with_mc_scratch(|scr| {
             let (mx, my) = win.mv;
-            mc_luma_padded_pre(
-                scr,
-                p,
-                stride,
-                crate::LPAD,
-                pw,
-                ph,
-                x,
-                y,
-                w,
-                h,
-                mx,
-                my,
-                out,
-            )
+            mc_luma_padded_pre(scr, p, stride, crate::LPAD, pw, ph, x, y, w, h, mx, my, out)
         });
     }
 
@@ -202,8 +188,11 @@ impl Sample for u8 {
     #[inline]
     fn blend(a: &mut [u8], b: &[u8], k: Option<BiW>, _: u8) {
         match k {
-            Some(k) if k.o == 0 && k.d == 5 && k.w0.wrapping_add(k.w1) == 64
-                && (-64..=128).contains(&k.w1) =>
+            Some(k)
+                if k.o == 0
+                    && k.d == 5
+                    && k.w0.wrapping_add(k.w1) == 64
+                    && (-64..=128).contains(&k.w1) =>
             {
                 // Implicit weights: every step fits 16 bits (see `wavg`).
                 for (p, &q) in a.iter_mut().zip(b) {
@@ -318,7 +307,10 @@ fn blend_any<S: Sample>(a: &mut [S], b: &[S], k: Option<BiW>, depth: u8) {
     };
     let o = o.wrapping_shl(depth as u32 - 8).wrapping_add(1) >> 1;
     for (p, &q) in a.iter_mut().zip(b) {
-        let s = p.i32().wrapping_mul(w0).wrapping_add(q.i32().wrapping_mul(w1));
+        let s = p
+            .i32()
+            .wrapping_mul(w0)
+            .wrapping_add(q.i32().wrapping_mul(w1));
         *p = clip((s.wrapping_add(1 << d) >> (d + 1)).wrapping_add(o), depth);
     }
 }
@@ -391,9 +383,8 @@ fn luma_block<const W: usize>(win: &Window, p: &[u16], stride: usize, out: &mut 
     patch(win.size, p, stride, at, (W + 5, h + 5), &mut t);
     let max = (1 << win.depth) - 1;
     let half = |v: [i32; W]| v.map(|v| ((v + 16) >> 5).clamp(0, max));
-    let mean = |a: [i32; W], b: [i32; W]| -> [i32; W] {
-        core::array::from_fn(|x| (a[x] + b[x] + 1) >> 1)
-    };
+    let mean =
+        |a: [i32; W], b: [i32; W]| -> [i32; W] { core::array::from_fn(|x| (a[x] + b[x] + 1) >> 1) };
     // For row `y` of the block: full samples, the half samples between them, those
     // below them, and the ones in the middle. `dx`, `dy` pick a neighbour.
     let full = |y: usize, dx: usize| -> [i32; W] {
@@ -502,9 +493,7 @@ fn directional<const N: usize>(mode: u8, top: &[i32], left: &[i32], corner: i32,
                     let k = y + (x >> 1);
                     match z {
                         z if z > last => l(N as i32 - 1),
-                        z if z == last => {
-                            (l(N as i32 - 2) + 3 * l(N as i32 - 1) + 2) >> 2
-                        }
+                        z if z == last => (l(N as i32 - 2) + 3 * l(N as i32 - 1) + 2) >> 2,
                         z if z & 1 == 0 => (l(k) + l(k + 1) + 1) >> 1,
                         _ => (l(k) + 2 * l(k + 1) + l(k + 2) + 2) >> 2,
                     }
@@ -526,7 +515,9 @@ fn pred_square<const N: usize>(
     out: &mut [i32],
 ) {
     match mode {
-        0 => out.chunks_exact_mut(N).for_each(|r| r.copy_from_slice(&top[..N])),
+        0 => out
+            .chunks_exact_mut(N)
+            .for_each(|r| r.copy_from_slice(&top[..N])),
         1 => out
             .chunks_exact_mut(N)
             .zip(left)
@@ -556,7 +547,13 @@ fn plane<const N: usize>(top: &[i32], left: &[i32], corner: i32, depth: u8, out:
             })
             .sum()
     };
-    let slope = |s: i32| if N == 16 { (5 * s + 32) >> 6 } else { (34 * s + 32) >> 6 };
+    let slope = |s: i32| {
+        if N == 16 {
+            (5 * s + 32) >> 6
+        } else {
+            (34 * s + 32) >> 6
+        }
+    };
     let (b, c) = (slope(edge(top)), slope(edge(left)));
     let a = 16 * (left[N - 1] + top[N - 1]);
     let mid = half as i32 - 1;
@@ -1110,16 +1107,25 @@ mod tests {
             // DC takes any neighbours, the other modes need theirs.
             let mode = (round % 9) as u8;
             let (a, b) = near(r, mode != 2);
-            assert!(same(&u8::pred4(mode, &a, 8), &u16::pred4(mode, &b, 8)), "4x4 {mode}");
+            assert!(
+                same(&u8::pred4(mode, &a, 8), &u16::pred4(mode, &b, 8)),
+                "4x4 {mode}"
+            );
             let (a, b) = near(r, mode != 2);
-            assert!(same(&u8::pred8(mode, &a, 8), &u16::pred8(mode, &b, 8)), "8x8 {mode}");
+            assert!(
+                same(&u8::pred8(mode, &a, 8), &u16::pred8(mode, &b, 8)),
+                "8x8 {mode}"
+            );
             let mode = I16Mode::from_id(round % 4);
             let (a, b) = near(r, mode != I16Mode::Dc);
             let same16 = same(&u8::pred16(mode, &a, 8), &u16::pred16(mode, &b, 8));
             assert!(same16, "16x16 {mode:?}");
             let mode = (round % 4) as u8;
             let (a, b) = near(r, mode != 0);
-            let same_c = same(&u8::pred_chroma(mode, &a, 8), &u16::pred_chroma(mode, &b, 8));
+            let same_c = same(
+                &u8::pred_chroma(mode, &a, 8),
+                &u16::pred_chroma(mode, &b, 8),
+            );
             assert!(same_c, "chroma {mode}");
         }
     }
@@ -1264,7 +1270,12 @@ mod tests {
                 0 => None,
                 1 => {
                     let w1 = r.below(193) - 64;
-                    Some(BiW { w0: 64 - w1, w1, o: 0, d: 5 })
+                    Some(BiW {
+                        w0: 64 - w1,
+                        w1,
+                        o: 0,
+                        d: 5,
+                    })
                 }
                 _ => Some(BiW {
                     w0: r.below(256) - 128,

@@ -560,7 +560,16 @@ impl<S: Sample> Engine<S> {
     }
 
     /// Placeholder references for skipped `frame_num` values (§8.2.5.2).
-    fn fill_gap(&mut self, prev: u32, frame_num: u32, max_fn: u32, cap: usize, w: usize, h: usize, depth: [u8; 2]) {
+    fn fill_gap(
+        &mut self,
+        prev: u32,
+        frame_num: u32,
+        max_fn: u32,
+        cap: usize,
+        w: usize,
+        h: usize,
+        depth: [u8; 2],
+    ) {
         if frame_num == prev || frame_num == (prev + 1) % max_fn {
             return;
         }
@@ -585,7 +594,8 @@ impl<S: Sample> Engine<S> {
     fn mark(&mut self, c: &mut Cur<S>) {
         let mine = bits(c.st);
         let max_fn = c.max_frame_num;
-        let me = |dpb: &[Entry<S>], c: &Cur<S>| dpb.iter().position(|e| Arc::ptr_eq(&e.pic, &c.pic));
+        let me =
+            |dpb: &[Entry<S>], c: &Cur<S>| dpb.iter().position(|e| Arc::ptr_eq(&e.pic, &c.pic));
         let mut as_long = None;
         if c.is_idr {
             if c.idr_long {
@@ -877,7 +887,13 @@ impl<S: Sample> Engine<S> {
             r.align_to_byte()?;
             let (data, at) = (r.data(), r.bit_pos() / 8);
             let intra = !h.mb.is_p && !h.mb.is_b;
-            let mut cab = Cabac::new(data, at, h.qp as i32 - 6 * (sps.depth[0] as i32 - 8), h.cabac_init_idc, intra);
+            let mut cab = Cabac::new(
+                data,
+                at,
+                h.qp as i32 - 6 * (sps.depth[0] as i32 - 8),
+                h.cabac_init_idc,
+                intra,
+            );
             d.run_cabac(&mut cab, data, first)
         } else {
             d.run_cavlc(r, first)
@@ -1146,7 +1162,10 @@ impl Decoder {
             }
         };
         // Out of `self`, which the engine gets as its host.
-        let (sps, pps) = (core::mem::take(&mut self.sps), core::mem::take(&mut self.pps));
+        let (sps, pps) = (
+            core::mem::take(&mut self.sps),
+            core::mem::take(&mut self.pps),
+        );
         let res = e.decode_slice(self, (&sps, &pps), rbsp, is_idr, nal_ref_idc);
         (self.sps, self.pps) = (sps, pps);
         self.interlaced = Some(e);
