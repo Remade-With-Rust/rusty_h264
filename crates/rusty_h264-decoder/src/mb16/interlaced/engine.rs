@@ -11,8 +11,8 @@ use rusty_h264_common::YuvFrame;
 
 /// A picture in the decoded picture buffer with at least one field marked as a
 /// reference.
-struct Entry {
-    pic: Arc<Pic>,
+struct Entry<S> {
+    pic: Arc<Pic<S>>,
     frame_num: u32,
     /// Order counts of the fields; `i32::MAX` for one not decoded.
     pocs: [i32; 2],
@@ -23,7 +23,7 @@ struct Entry {
     long_idx: u32,
 }
 
-impl Entry {
+impl<S: Sample> Entry<S> {
     fn poc(&self) -> i32 {
         poc_of(self.pocs, FRM)
     }
@@ -38,7 +38,7 @@ impl Entry {
         }
     }
 
-    fn entry(&self, st: usize, long: bool) -> RefEnt {
+    fn entry(&self, st: usize, long: bool) -> RefEnt<S> {
         RefEnt::new(&self.pic, st, self.pocs, long)
     }
 }
@@ -49,9 +49,9 @@ fn bits(st: usize) -> u8 {
 }
 
 /// The frame being decoded: one frame picture, or one or two field pictures.
-struct Cur {
-    pic: Arc<Pic>,
-    planes: [Vec<u8>; 3],
+struct Cur<S> {
+    pic: Arc<Pic<S>>,
+    planes: [Vec<S>; 3],
     grid: Vec<Mb>,
     slices: Vec<SliceDb>,
     /// Macroblock rows the loop filter has been over.
@@ -83,21 +83,52 @@ struct Cur {
 }
 
 /// A finished frame on its way to the caller.
-pub(crate) struct Finished {
+pub(crate) struct Finished<F> {
     pub poc: i32,
     /// Counts IDR periods, see `Decoder::period`.
     pub period: u32,
-    pub frame: YuvFrame,
+    pub frame: F,
 }
 
-#[derive(Default)]
-pub(crate) struct Engine {
-    dpb: Vec<Entry>,
-    cur: Option<Box<Cur>>,
+/// A finished, cropped frame.
+pub(crate) struct Planar<S> {
+    pub width: usize,
+    pub height: usize,
+    pub depth: [u8; 2],
+    pub planes: [Vec<S>; 3],
+}
+
+/// What an [`Engine`] needs from the decoder that owns it: the state that outlives
+/// a switch between the two paths, and a place to put frames.
+pub(crate) trait Host<S> {
+    fn poc(&mut self) -> &mut PocState;
+    fn prev_ref_frame_num(&mut self) -> &mut u32;
+    fn period(&mut self) -> &mut u32;
+    /// Planes to decode into, from a frame the caller handed back.
+    fn spare(&mut self) -> Option<[Vec<S>; 3]>;
+    /// Takes a finished frame with its order count. `reset`: it carried operation 5.
+    fn output(&mut self, poc: i32, idr: bool, reset: bool, frame: Planar<S>);
+}
+
+pub(crate) struct Engine<S> {
+    dpb: Vec<Entry<S>>,
+    cur: Option<Box<Cur<S>>>,
     next_id: i32,
     /// Macroblock records and padded planes of pictures no longer needed.
     grids: Vec<Vec<Mb>>,
-    planes: Vec<Vec<u8>>,
+    planes: Vec<Vec<S>>,
+}
+
+impl<S> Default for Engine<S> {
+    fn default() -> Self {
+        Self {
+            dpb: Vec::new(),
+            cur: None,
+            next_id: 0,
+            grids: Vec::new(),
+            planes: Vec::new(),
+        }
+    }
 }
 
 /// Slice header fields used here (§7.3.3).
@@ -209,7 +240,10 @@ fn parse_head(
             return Err(DecodeError::Unsupported("invalid cabac_init_idc"));
         }
     }
-    let qp = pps.pic_init_qp.saturating_add(r.read_se()?).clamp(0, 51) as u8;
+    // QPs carry the bit-depth offset from here on, so they start at 0.
+    let off = 6 * (sps.depth[0] as i32 - 8);
+    let qp = pps.pic_init_qp.saturating_add(r.read_se()?);
+    let qp = (qp.clamp(-off, 51) + off) as u8;
     let mut db = SliceDb {
         idc: 0,
         oa: 0,
@@ -252,20 +286,21 @@ fn parse_head(
             transform_bypass: sps.transform_bypass,
             weight_mode,
             weights,
+            depth: sps.depth,
             scaling: (sps.has_scaling || pps.pic_scaling_matrix_present)
                 .then(|| resolve_scaling(sps, pps)),
         },
     }))
 }
 
-impl Engine {
+impl Engine<u8> {
     /// Takes over the references of the progressive path. `field_pocs` maps a
     /// picture's `frame_num` and order count to the counts of its two fields.
     pub(crate) fn adopt(refs: &[crate::Ref], field_pocs: &[(u32, i32, [i32; 2])]) -> Self {
         let mut e = Self::default();
         for (id, r) in refs.iter().enumerate() {
             let id = id as i32;
-            let pic = Pic::new(id, r.cw, r.ch);
+            let pic = Pic::new(id, r.cw, r.ch, [8; 2]);
             let planes = match r.frozen.get() {
                 Some(f) => [f.py.clone(), f.pu.clone(), f.pv.clone()],
                 None => [r.py.clone(), r.pu.clone(), r.pv.clone()],
@@ -291,7 +326,9 @@ impl Engine {
         e.next_id = refs.len() as i32;
         e
     }
+}
 
+impl<S: Sample> Engine<S> {
     /// Whether a picture with this header is the second field of the current
     /// frame (§7.4.1.2.4).
     fn is_second_field(&self, h: &Head) -> bool {
@@ -304,24 +341,15 @@ impl Engine {
         })
     }
 
-    fn alloc(&mut self, w: usize, h: usize, rows: usize, spare: Option<YuvFrame>) -> Planes3 {
+    /// Planes for a new frame. Every sample is written before the frame is output;
+    /// see `flush` for the lines of a missing field.
+    fn alloc(w: usize, h: usize, spare: Option<[Vec<S>; 3]>) -> [Vec<S>; 3] {
         let n = w * h * 256;
-        let plane = |v: Option<Vec<u8>>, n: usize| {
-            // Every sample is written before the frame is output; see
-            // `flush_half_frame` for the lines of a missing field.
-            let mut v = v.unwrap_or_default();
-            v.resize(n, 0);
-            v
-        };
-        let planes = match spare {
-            Some(f) if f.y.capacity() >= n => [
-                plane(Some(f.y), n),
-                plane(Some(f.u), n / 4),
-                plane(Some(f.v), n / 4),
-            ],
-            _ => [plane(None, n), plane(None, n / 4), plane(None, n / 4)],
-        };
-        (planes, self.fresh_grid(w * rows))
+        let [y, u, v] = spare.filter(|p| p[0].capacity() >= n).unwrap_or_default();
+        [(y, n), (u, n / 4), (v, n / 4)].map(|(mut p, n)| {
+            p.resize(n, S::default());
+            p
+        })
     }
 
     fn fresh_grid(&mut self, n: usize) -> Vec<Mb> {
@@ -349,7 +377,7 @@ impl Engine {
         }
     }
 
-    fn recycle(&mut self, pic: Arc<Pic>) {
+    fn recycle(&mut self, pic: Arc<Pic<S>>) {
         let Ok(mut p) = Arc::try_unwrap(pic) else {
             return;
         };
@@ -369,7 +397,7 @@ impl Engine {
         h: &Head,
         pocs: [i32; 2],
         max_fn: u32,
-    ) -> Result<[Vec<RefEnt>; 2], DecodeError> {
+    ) -> Result<[Vec<RefEnt<S>>; 2], DecodeError> {
         let mut out = [Vec::new(), Vec::new()];
         if !h.mb.is_p && !h.mb.is_b {
             return Ok(out);
@@ -378,10 +406,10 @@ impl Engine {
         let frame = h.st == FRM;
         // A frame needs both fields marked, a field either.
         let has = |marks: u8| if frame { marks == 3 } else { marks != 0 };
-        let mut short: Vec<&Entry> = self.dpb.iter().filter(|e| has(e.short)).collect();
-        let mut long: Vec<&Entry> = self.dpb.iter().filter(|e| has(e.long)).collect();
+        let mut short: Vec<&Entry<S>> = self.dpb.iter().filter(|e| has(e.short)).collect();
+        let mut long: Vec<&Entry<S>> = self.dpb.iter().filter(|e| has(e.long)).collect();
         long.sort_by_key(|e| e.long_idx);
-        let list = |s: &[&Entry], l: &[&Entry]| -> Vec<RefEnt> {
+        let list = |s: &[&Entry<S>], l: &[&Entry<S>]| -> Vec<RefEnt<S>> {
             if frame {
                 let s = s.iter().map(|e| e.entry(FRM, false));
                 s.chain(l.iter().map(|e| e.entry(FRM, true))).collect()
@@ -398,7 +426,7 @@ impl Engine {
         } else {
             let now = poc_of(pocs, h.st);
             // The first field of the current frame may share its order count.
-            let (mut past, mut future): (Vec<&Entry>, Vec<&Entry>) = short
+            let (mut past, mut future): (Vec<&Entry<S>>, Vec<&Entry<S>>) = short
                 .iter()
                 .partition(|e| e.poc() < now || (!frame && e.poc() == now));
             past.sort_by_key(|e| core::cmp::Reverse(e.poc()));
@@ -426,11 +454,11 @@ impl Engine {
     /// `ref_pic_list_modification` (§8.2.4.3), then the cut to the active count.
     fn modify(
         &self,
-        mut list: Vec<RefEnt>,
+        mut list: Vec<RefEnt<S>>,
         h: &Head,
         which: usize,
         max_fn: u32,
-    ) -> Result<Vec<RefEnt>, DecodeError> {
+    ) -> Result<Vec<RefEnt<S>>, DecodeError> {
         let n = h.mb.num_ref[which];
         list.truncate(n);
         let frame = h.st == FRM;
@@ -532,7 +560,16 @@ impl Engine {
     }
 
     /// Placeholder references for skipped `frame_num` values (§8.2.5.2).
-    fn fill_gap(&mut self, prev: u32, frame_num: u32, max_fn: u32, cap: usize, w: usize, h: usize) {
+    fn fill_gap(
+        &mut self,
+        prev: u32,
+        frame_num: u32,
+        max_fn: u32,
+        cap: usize,
+        w: usize,
+        h: usize,
+        depth: [u8; 2],
+    ) {
         if frame_num == prev || frame_num == (prev + 1) % max_fn {
             return;
         }
@@ -542,7 +579,7 @@ impl Engine {
             let n = (frame_num + max_fn - k) % max_fn;
             self.slide(cap.saturating_sub(1), n, max_fn);
             self.dpb.push(Entry {
-                pic: Arc::new(Pic::new(self.next_id, w * 16, h * 16)),
+                pic: Arc::new(Pic::new(self.next_id, w * 16, h * 16, depth)),
                 frame_num: n,
                 pocs: [0; 2],
                 short: 3,
@@ -554,10 +591,11 @@ impl Engine {
     }
 
     /// Marks references after a reference picture, and enters it.
-    fn mark(&mut self, c: &mut Cur) {
+    fn mark(&mut self, c: &mut Cur<S>) {
         let mine = bits(c.st);
         let max_fn = c.max_frame_num;
-        let me = |dpb: &[Entry], c: &Cur| dpb.iter().position(|e| Arc::ptr_eq(&e.pic, &c.pic));
+        let me =
+            |dpb: &[Entry<S>], c: &Cur<S>| dpb.iter().position(|e| Arc::ptr_eq(&e.pic, &c.pic));
         let mut as_long = None;
         if c.is_idr {
             if c.idr_long {
@@ -672,10 +710,8 @@ impl Engine {
     }
 }
 
-type Planes3 = ([Vec<u8>; 3], Vec<Mb>);
-
 /// Takes fields from `frames` in turns, starting with parity `st` (§8.2.4.2.5).
-fn alternate(frames: &[&Entry], st: usize, long: bool) -> Vec<RefEnt> {
+fn alternate<S: Sample>(frames: &[&Entry<S>], st: usize, long: bool) -> Vec<RefEnt<S>> {
     let mut of = [st, 1 - st].map(|p| {
         frames
             .iter()
@@ -724,24 +760,18 @@ fn adopt_grid(r: &crate::RefFrame, refs: &[crate::Ref]) -> Vec<Mb> {
     grid
 }
 
-impl Decoder {
-    /// Whether a slice needs this module: anything interlaced, and the few
-    /// progressive tools the main path lacks.
-    pub(crate) fn needs_interlaced(
-        sps: &ActiveSps,
-        pps: &Pps,
-        field_pic: bool,
-        is_b: bool,
-    ) -> bool {
-        field_pic
-            || sps.mbaff
-            || (is_b && pps.weighted_bipred_idc == 1)
-            || pps.second_chroma_qp_index_offset != pps.chroma_qp_index_offset
-    }
+/// Parameter sets by id.
+type Sets<'a> = (
+    &'a alloc::collections::BTreeMap<u32, Arc<ActiveSps>>,
+    &'a alloc::collections::BTreeMap<u32, Arc<Pps>>,
+);
 
-    /// Decodes one slice here. Finished frames go to `self.late`.
-    pub(crate) fn decode_slice_interlaced(
+impl<S: Sample> Engine<S> {
+    /// Decodes one slice. Finished frames go to `host`.
+    pub(crate) fn decode_slice(
         &mut self,
+        host: &mut impl Host<S>,
+        (all_sps, all_pps): Sets,
         rbsp: &[u8],
         is_idr: bool,
         nal_ref_idc: u8,
@@ -752,45 +782,25 @@ impl Decoder {
         if slice_type > 9 || slice_type % 5 > 2 {
             return Err(DecodeError::Unsupported("SP/SI slices"));
         }
-        let pps_id = r.read_ue()?;
-        let pps = self.pps.get(&pps_id).cloned();
+        let pps = all_pps.get(&r.read_ue()?);
         let pps = pps.ok_or(DecodeError::MissingParameterSet)?;
-        let sps = self.sps.get(&pps.seq_parameter_set_id).cloned();
+        let sps = all_sps.get(&pps.seq_parameter_set_id);
         let sps = sps.ok_or(DecodeError::MissingParameterSet)?;
-        let head = parse_head(
-            &mut r,
-            &sps,
-            &pps,
-            is_idr,
-            nal_ref_idc,
-            first_mb,
-            slice_type,
-        )?;
+        let head = parse_head(&mut r, sps, pps, is_idr, nal_ref_idc, first_mb, slice_type)?;
         let Some(mut h) = head else {
             return Ok(());
         };
-        let mut e = match self.interlaced.take() {
-            Some(e) => e,
-            None => {
-                if self.cur.take().is_some() {
-                    return Err(DecodeError::Truncated);
-                }
-                let refs = core::mem::take(&mut self.refs);
-                Box::new(Engine::adopt(&refs, &self.field_pocs))
-            }
-        };
-        let res = self.interlaced_slice(&mut e, &mut r, &sps, pps.entropy_coding_mode_flag, &mut h);
+        let res = self.slice(host, &mut r, sps, pps.entropy_coding_mode_flag, &mut h);
         if res.is_err() {
             // The picture cannot be completed.
-            e.cur = None;
+            self.cur = None;
         }
-        self.interlaced = Some(e);
         res
     }
 
-    fn interlaced_slice(
+    fn slice(
         &mut self,
-        e: &mut Engine,
+        host: &mut impl Host<S>,
         r: &mut BitReader,
         sps: &ActiveSps,
         cabac: bool,
@@ -800,15 +810,15 @@ impl Decoder {
         let max_fn = 1u32 << sps.log2_max_frame_num;
         let pic_rows = if h.st == FRM { rows } else { rows / 2 };
         if h.first_mb == 0 {
-            self.begin_interlaced(e, sps, h, w, rows, max_fn)?;
+            self.begin(host, sps, h, w, rows, max_fn)?;
         }
         // A slice goes on exactly where the one before it stopped. In particular,
         // none belongs to a picture that already has all its macroblocks.
         let first = h.first_mb.saturating_mul(1 + h.mbaff as usize);
-        let here = |c: &&mut Box<Cur>| {
+        let here = |c: &&mut Box<Cur<S>>| {
             c.st == h.st && c.mbaff == h.mbaff && c.w == w && c.next == first && first < c.total
         };
-        let c = e
+        let c = self
             .cur
             .as_mut()
             .filter(here)
@@ -819,10 +829,10 @@ impl Decoder {
         c.slices.push(h.db);
         let pocs = c.pocs;
         let slice = c.slices.len() as u32;
-        let [l0, l1] = e.ref_lists(h, pocs, max_fn)?;
-        let mut lists: [[Vec<RefEnt>; 2]; 3] = Default::default();
+        let [l0, l1] = self.ref_lists(h, pocs, max_fn)?;
+        let mut lists: [[Vec<RefEnt<S>>; 2]; 3] = Default::default();
         for l in l0.iter().chain(&l1) {
-            l.pic.prepare(l.st, &mut e.planes);
+            l.pic.prepare(l.st, &mut self.planes);
         }
         if h.mbaff {
             for par in [TOP, BOT] {
@@ -833,13 +843,13 @@ impl Decoder {
                         .flat_map(|f| [f.field(par), f.field(1 - par)])
                         .collect();
                     for f in d.iter() {
-                        f.pic.prepare(f.st, &mut e.planes);
+                        f.pic.prepare(f.st, &mut self.planes);
                     }
                 }
             }
         }
         lists[FRM] = [l0, l1];
-        let c = e
+        let c = self
             .cur
             .as_mut()
             .ok_or(DecodeError::Internal("no pending picture at slice decode"))?;
@@ -869,7 +879,7 @@ impl Decoder {
             qp: h.qp,
             last_dqp: 0,
             co: Box::new(Coef::NEW),
-            pred: Box::new(Pred::NEW),
+            pred: Pred::boxed(),
             tmp: None,
             nb_of: (NONE, false),
         };
@@ -877,7 +887,13 @@ impl Decoder {
             r.align_to_byte()?;
             let (data, at) = (r.data(), r.bit_pos() / 8);
             let intra = !h.mb.is_p && !h.mb.is_b;
-            let mut cab = Cabac::new(data, at, h.qp as i32, h.cabac_init_idc, intra);
+            let mut cab = Cabac::new(
+                data,
+                at,
+                h.qp as i32 - 6 * (sps.depth[0] as i32 - 8),
+                h.cabac_init_idc,
+                intra,
+            );
             d.run_cabac(&mut cab, data, first)
         } else {
             d.run_cavlc(r, first)
@@ -888,40 +904,42 @@ impl Decoder {
             MbError::Unsupported(s) => DecodeError::Unsupported(s),
         })?;
         if c.next >= c.total {
-            self.end_interlaced(e)?;
+            self.end(host)?;
         }
         Ok(())
     }
 
     /// Starts a frame, or the second field of one.
-    fn begin_interlaced(
+    fn begin(
         &mut self,
-        e: &mut Engine,
+        host: &mut impl Host<S>,
         sps: &ActiveSps,
         h: &mut Head,
         w: usize,
         rows: usize,
         max_fn: u32,
     ) -> Result<(), DecodeError> {
-        let second = e.is_second_field(h);
+        let second = self.is_second_field(h);
         if !second {
-            self.flush_half_frame(e);
-            if e.cur.take().is_some() {
+            self.flush(host);
+            if self.cur.take().is_some() {
                 // The previous picture never got all its macroblocks.
                 return Err(DecodeError::Truncated);
             }
             if h.is_idr {
-                for d in e.dpb.iter_mut() {
+                for d in self.dpb.iter_mut() {
                     (d.short, d.long) = (0, 0);
                 }
-                e.prune();
-                self.period = self.period.wrapping_add(1);
+                self.prune();
+                let p = host.period();
+                *p = p.wrapping_add(1);
             } else if sps.gaps_in_frame_num_allowed {
                 let cap = sps.max_num_ref_frames.max(1) as usize;
-                e.fill_gap(self.prev_ref_frame_num, h.frame_num, max_fn, cap, w, rows);
+                let prev = *host.prev_ref_frame_num();
+                self.fill_gap(prev, h.frame_num, max_fn, cap, w, rows, sps.depth);
             }
         }
-        let pocs = self.poc.compute_fields(
+        let pocs = host.poc().compute_fields(
             sps,
             h.is_idr,
             h.nal_ref_idc,
@@ -931,17 +949,18 @@ impl Decoder {
             h.st,
         );
         let pic_rows = if h.st == FRM { rows } else { rows / 2 };
-        let mut c = match e.cur.take().filter(|_| second) {
+        let mut c = match self.cur.take().filter(|_| second) {
             Some(mut c) => {
-                c.grid = e.fresh_grid(w * pic_rows);
+                c.grid = self.fresh_grid(w * pic_rows);
                 c.slices.clear();
                 c
             }
             None => {
-                let (planes, grid) = e.alloc(w, rows, pic_rows, self.out_pool.take());
-                e.next_id += 1;
+                let planes = Self::alloc(w, rows, host.spare());
+                let grid = self.fresh_grid(w * pic_rows);
+                self.next_id += 1;
                 Box::new(Cur {
-                    pic: Arc::new(Pic::new(e.next_id - 1, w * 16, rows * 16)),
+                    pic: Arc::new(Pic::new(self.next_id - 1, w * 16, rows * 16, sps.depth)),
                     planes,
                     grid,
                     slices: Vec::new(),
@@ -987,14 +1006,14 @@ impl Decoder {
                 c.pocs[st] = pocs[st];
             }
         }
-        e.cur = Some(c);
+        self.cur = Some(c);
         Ok(())
     }
 
     /// Filters, marks and stores the finished picture, and outputs its frame if
     /// that is complete.
-    fn end_interlaced(&mut self, e: &mut Engine) -> Result<(), DecodeError> {
-        let mut c = e
+    fn end(&mut self, host: &mut impl Host<S>) -> Result<(), DecodeError> {
+        let mut c = self
             .cur
             .take()
             .ok_or(DecodeError::Internal("no pending picture at finalize"))?;
@@ -1010,36 +1029,37 @@ impl Decoder {
                 v,
                 field_pic: (!frame).then_some(c.st),
                 mbaff: c.mbaff,
+                depth: c.pic.depth,
             }
             .run(c.filtered..c.total / c.w.max(1));
         }
         let grid = core::mem::take(&mut c.grid);
         if c.is_ref {
             let [y, u, v] = &c.planes;
-            c.pic.store(c.st, [y, u, v], &mut e.planes);
+            c.pic.store(c.st, [y, u, v], &mut self.planes);
             let _ = c.pic.grids[c.st].set(grid);
             let was_reset = c.reset;
-            e.mark(&mut c);
+            self.mark(&mut c);
             if c.reset && !was_reset {
                 // The next picture derives its order count from this one.
-                self.poc.reset(if frame { c.delta_bottom } else { 0 });
+                host.poc().reset(if frame { c.delta_bottom } else { 0 });
             }
-            self.prev_ref_frame_num = c.frame_num;
+            *host.prev_ref_frame_num() = c.frame_num;
         } else {
-            e.grids.push(grid);
+            self.grids.push(grid);
         }
         c.done |= bits(c.st);
         let whole = c.done == 3;
-        e.cur = Some(c);
+        self.cur = Some(c);
         if whole {
-            self.flush_half_frame(e);
+            self.flush(host);
         }
         Ok(())
     }
 
     /// Outputs the current frame if it has a finished field, complete or not.
-    fn flush_half_frame(&mut self, e: &mut Engine) {
-        let Some(c) = e.cur.take_if(|c| c.done != 0 && c.next >= c.total) else {
+    pub(crate) fn flush(&mut self, host: &mut impl Host<S>) {
+        let Some(c) = self.cur.take_if(|c| c.done != 0 && c.next >= c.total) else {
             return;
         };
         let mut c = *c;
@@ -1049,42 +1069,120 @@ impl Decoder {
             for (i, p) in c.planes.iter_mut().enumerate() {
                 let w = if i == 0 { c.w * 16 } else { c.w * 8 };
                 for row in p.chunks_mut(w).skip(missing).step_by(2) {
-                    row.fill(128);
+                    row.fill(grey(c.pic.depth[(i > 0) as usize]));
                 }
             }
         }
-        self.set_display_order(poc_of(c.pocs, FRM), c.idr_frame, c.reset);
-        self.last_reset = c.reset;
         let (w, h) = (c.w * 16, c.pic.ch);
         let k = c.crop;
         // `Sps::parse` refuses a window that does not leave a sample.
         let width = w.saturating_sub(2 * (k.left + k.right));
         let height = h.saturating_sub(2 * (k.top + k.bottom));
         let [y, u, v] = c.planes;
+        let frame = Planar {
+            width,
+            height,
+            depth: c.pic.depth,
+            planes: [
+                crop_plane(y, w, 2 * k.left, 2 * k.top, width, height),
+                crop_plane(u, w / 2, k.left, k.top, width / 2, height / 2),
+                crop_plane(v, w / 2, k.left, k.top, width / 2, height / 2),
+            ],
+        };
+        host.output(poc_of(c.pocs, FRM), c.idr_frame, c.reset, frame);
+    }
+}
+
+impl Host<u8> for Decoder {
+    fn poc(&mut self) -> &mut PocState {
+        &mut self.poc
+    }
+    fn prev_ref_frame_num(&mut self) -> &mut u32 {
+        &mut self.prev_ref_frame_num
+    }
+    fn period(&mut self) -> &mut u32 {
+        &mut self.period
+    }
+    fn spare(&mut self) -> Option<[Vec<u8>; 3]> {
+        self.out_pool.take().map(|f| [f.y, f.u, f.v])
+    }
+    fn output(&mut self, poc: i32, idr: bool, reset: bool, frame: Planar<u8>) {
+        self.set_display_order(poc, idr, reset);
+        self.last_reset = reset;
+        let Planar {
+            width,
+            height,
+            planes: [y, u, v],
+            ..
+        } = frame;
         self.late.push_back(Finished {
             poc: self.last_poc,
             period: self.period,
             frame: YuvFrame {
                 width,
                 height,
-                y: crop_plane(y, w, 2 * k.left, 2 * k.top, width, height),
-                u: crop_plane(u, w / 2, k.left, k.top, width / 2, height / 2),
-                v: crop_plane(v, w / 2, k.left, k.top, width / 2, height / 2),
+                y,
+                u,
+                v,
             },
         });
+    }
+}
+
+impl Decoder {
+    /// Whether a slice needs this module: anything interlaced, and the few
+    /// progressive tools the main path lacks.
+    pub(crate) fn needs_interlaced(
+        sps: &ActiveSps,
+        pps: &Pps,
+        field_pic: bool,
+        is_b: bool,
+    ) -> bool {
+        field_pic
+            || sps.mbaff
+            || (is_b && pps.weighted_bipred_idc == 1)
+            || pps.second_chroma_qp_index_offset != pps.chroma_qp_index_offset
+    }
+
+    /// Decodes one slice here. Finished frames go to `self.late`.
+    pub(crate) fn decode_slice_interlaced(
+        &mut self,
+        rbsp: &[u8],
+        is_idr: bool,
+        nal_ref_idc: u8,
+    ) -> Result<(), DecodeError> {
+        let mut e = match self.interlaced.take() {
+            Some(e) => e,
+            None => {
+                if self.cur.take().is_some() {
+                    return Err(DecodeError::Truncated);
+                }
+                let refs = core::mem::take(&mut self.refs);
+                Box::new(Engine::adopt(&refs, &self.field_pocs))
+            }
+        };
+        // Out of `self`, which the engine gets as its host.
+        let (sps, pps) = (
+            core::mem::take(&mut self.sps),
+            core::mem::take(&mut self.pps),
+        );
+        let res = e.decode_slice(self, (&sps, &pps), rbsp, is_idr, nal_ref_idc);
+        (self.sps, self.pps) = (sps, pps);
+        self.interlaced = Some(e);
+        res
     }
 
     /// Leaves this path: the next picture starts over with an IDR.
     pub(crate) fn leave_interlaced(&mut self) {
         if let Some(mut e) = self.interlaced.take() {
-            self.flush_half_frame(&mut e);
+            e.flush(self);
         }
     }
 
     /// Outputs a field that will not get its other half.
     pub(crate) fn finish_interlaced(&mut self) {
         if let Some(mut e) = self.interlaced.take() {
-            self.flush_half_frame(&mut e);
+            e.flush(self);
             self.interlaced = Some(e);
         }
     }

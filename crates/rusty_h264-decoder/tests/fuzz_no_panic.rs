@@ -19,13 +19,16 @@
 //! coverage-guided fuzzing the same entry point (`decode`) can be wrapped in a
 //! `cargo-fuzz` target later; this catches the broad classes today.
 
-use rusty_h264_decoder::Decoder;
+use rusty_h264_decoder::{Decoder, Decoder16};
 use rusty_h264_encoder::{Encoder, EncoderConfig};
 use rusty_h264_common::YuvFrame;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::cell::RefCell;
 
-static LAST_PANIC: Mutex<String> = Mutex::new(String::new());
+thread_local! {
+    /// Where this thread last panicked. The hook runs on the thread that panics.
+    static LAST_PANIC: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 /// SplitMix64 — a tiny deterministic PRNG (no external crates).
 struct Rng(u64);
@@ -88,6 +91,8 @@ fn seed_streams() -> Vec<Vec<u8>> {
     seeds.push(include_bytes!("../../../tests/conformance_data/mbaff_cavlc.264").to_vec());
     seeds.push(include_bytes!("../../../tests/conformance_data/paff.264").to_vec());
     seeds.push(include_bytes!("../../../tests/conformance_data/weighted_b.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/high10_mbaff.264").to_vec());
+    seeds.push(include_bytes!("../../../tests/conformance_data/high10_fields.264").to_vec());
 
     seeds
 }
@@ -167,8 +172,12 @@ fn decodes_without_panic(bytes: &[u8]) -> Result<(), String> {
         let mut dec = Decoder::new();
         let _ = dec.decode(bytes); // Ok or Err both fine; only a panic is a bug.
         while dec.flush().is_some() {}
+        // The same bytes through the 16-bit decoder: another instance of the code.
+        let mut dec = Decoder16::new();
+        let _ = dec.decode(bytes);
+        while dec.flush().is_some() {}
     }));
-    r.map_err(|_| LAST_PANIC.lock().unwrap().clone())
+    r.map_err(|_| LAST_PANIC.with(|p| p.borrow().clone()))
 }
 
 #[test]
@@ -187,7 +196,7 @@ fn decoder_never_panics_on_mutated_streams() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_default();
-        *LAST_PANIC.lock().unwrap() = format!("{loc}  {msg}");
+        LAST_PANIC.with(|p| *p.borrow_mut() = format!("{loc}  {msg}"));
     }));
 
     let mut rng = Rng(0xC0FF_EE12_3456_789A);
@@ -199,13 +208,30 @@ fn decoder_never_panics_on_mutated_streams() {
         e.0 += 1;
     };
 
-    for seed in seeds.iter() {
-        for _ in 0..iters_per_seed {
-            let m = mutate(&mut rng, seed);
-            if let Err(site) = decodes_without_panic(&m) {
-                record(site, &m);
+    // Four threads share the seeds. Each seed has its own generator, so a run repeats.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<(String, Vec<u8>)> = std::thread::scope(|scope| {
+        let work = || {
+            let mut found = Vec::new();
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(seed) = seeds.get(k) else {
+                    return found;
+                };
+                let mut rng = Rng(0xC0FF_EE12_3456_789A ^ ((k as u64) << 32));
+                for _ in 0..iters_per_seed {
+                    let m = mutate(&mut rng, seed);
+                    if let Err(site) = decodes_without_panic(&m) {
+                        found.push((site, m));
+                    }
+                }
             }
-        }
+        };
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    for (site, m) in found {
+        record(site, &m);
     }
 
     // Pure-random buffers of assorted lengths (shallow NAL-parser coverage).

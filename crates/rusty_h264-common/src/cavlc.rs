@@ -712,6 +712,27 @@ pub fn decode_residual_block_into<const MAX: usize, const N: usize>(
     nc: i32,
     out: &mut [i32; N],
 ) -> Result<u8, OutOfData> {
+    residual_block::<MAX, N, 32768>(r, nc, out)
+}
+
+/// [`decode_residual_block_into`] for samples of more than 8 bits, whose levels can
+/// take up to 22 bits (7.4.5.3.2).
+#[inline(always)]
+pub fn decode_residual_block_deep<const MAX: usize, const N: usize>(
+    r: &mut BitReader,
+    nc: i32,
+    out: &mut [i32; N],
+) -> Result<u8, OutOfData> {
+    residual_block::<MAX, N, 2_097_152>(r, nc, out)
+}
+
+/// `LIMIT` bounds the levels: `-LIMIT..LIMIT`.
+#[inline(always)]
+fn residual_block<const MAX: usize, const N: usize, const LIMIT: i32>(
+    r: &mut BitReader,
+    nc: i32,
+    out: &mut [i32; N],
+) -> Result<u8, OutOfData> {
     // `N` is the OUTPUT length: 16 for the 4x4 categories, 4 for chroma DC, so a
     // DC block decodes straight into its 4-word slot instead of a 16-word scratch
     // that was zeroed and then copied (4 sites). `& (N - 1)` below is the own
@@ -751,7 +772,7 @@ pub fn decode_residual_block_into<const MAX: usize, const N: usize>(
     c.skip(len + trailing_ones as u32)?;
     // Scalars across the call boundary (see `Cursor::from_parts`).
     let (data, pos) = c.into_parts();
-    let (tc, pos) = decode_coded_body::<MAX, N>(data, pos, total_coeff, trailing_ones, signs, out)?;
+    let (tc, pos) = decode_coded_body::<MAX, N, LIMIT>(data, pos, total_coeff, trailing_ones, signs, out)?;
     r.commit(Cursor::from_parts(data, pos));
     Ok(tc)
 }
@@ -761,7 +782,7 @@ pub fn decode_residual_block_into<const MAX: usize, const N: usize>(
 // guard is a ZST, which clippy flags as a no-op drop.
 #[allow(clippy::drop_non_drop)]
 #[inline(never)]
-fn decode_coded_body<const MAX: usize, const N: usize>(
+fn decode_coded_body<const MAX: usize, const N: usize, const LIMIT: i32>(
     data: &[u8],
     pos: usize,
     total_coeff: usize,
@@ -829,7 +850,7 @@ fn decode_coded_body<const MAX: usize, const N: usize>(
         // the extended escape (prefix >= 16) can leave that range: prefix <= 15
         // bounds |level| by ((15<<6) + 4095 + 17) / 2 = 2529. So the check lives
         // in that arm alone -- same accept/reject set, three fewer ops per level.
-        if level_prefix >= 16 && !(-32768..=32767).contains(&level) {
+        if level_prefix >= 16 && !(-LIMIT..LIMIT).contains(&level) {
             return Err(OutOfData);
         }
         levels[k & (N - 1)] = level;

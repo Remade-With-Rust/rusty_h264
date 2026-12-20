@@ -10754,7 +10754,14 @@ pub struct Crop {
 /// A full-width window from the top row is a prefix of the plane, so the plane
 /// is MOVED out and shortened. That is every uncropped picture and every
 /// 1088 -> 1080 one, which used to zero and copy three whole planes per frame.
-fn crop_plane(mut plane: Vec<u8>, stride: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<u8> {
+fn crop_plane<T: Copy>(
+    mut plane: Vec<T>,
+    stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> Vec<T> {
     if x == 0 && y == 0 && w == stride {
         plane.truncate(w * h);
         return plane;

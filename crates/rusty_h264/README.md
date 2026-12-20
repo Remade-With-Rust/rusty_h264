@@ -84,6 +84,7 @@ access unit in **decode** order (pair it with `Decoder::last_poc` to reorder).
 | `Encoder`, `EncoderConfig`, `EncodeError` | [`rusty_h264-encoder`](https://crates.io/crates/rusty_h264-encoder) | the encode pipeline |
 | `Preset`, `LookaheadMode` | [`rusty_h264-encoder`](https://crates.io/crates/rusty_h264-encoder) | speed/quality trade-offs |
 | `Decoder`, `DecodeError` | [`rusty_h264-decoder`](https://crates.io/crates/rusty_h264-decoder) | the decode pipeline |
+| `Decoder16`, `YuvFrame16` | [`rusty_h264-decoder`](https://crates.io/crates/rusty_h264-decoder) | 8 to 14 bits per sample (High 10) |
 | `YuvFrame`, `Profile`, `ChromaFormat` | [`rusty_h264-common`](https://crates.io/crates/rusty_h264-common) | shared types (I420 planes) |
 | `NalUnit`, `NalUnitType` | [`rusty_h264-common`](https://crates.io/crates/rusty_h264-common) | Annex-B / NAL layer |
 | `VERSION` | this crate | the crate version string |

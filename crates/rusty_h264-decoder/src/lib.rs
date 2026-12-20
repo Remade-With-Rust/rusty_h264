@@ -308,6 +308,7 @@ mod frame_mt;
 mod mb16;
 mod params;
 
+pub use mb16::interlaced::deep::{Decoder16, YuvFrame16};
 pub use mb16::MvField;
 #[cfg(feature = "std")]
 pub use mb16::MV_DUMP;
@@ -1202,10 +1203,10 @@ pub struct Decoder {
     pub(crate) frame_mt_row_progress: bool,
     /// The interlaced path, from the first picture that needs it to the next IDR
     /// picture that does not. Holds the references in that time.
-    pub(crate) interlaced: Option<Box<mb16::interlaced::engine::Engine>>,
+    pub(crate) interlaced: Option<Box<mb16::interlaced::engine::Engine<u8>>>,
     /// Finished frames not returned yet. Only the interlaced path queues here: a
     /// field without a partner is known to be one when the next frame starts.
-    pub(crate) late: alloc::collections::VecDeque<mb16::interlaced::engine::Finished>,
+    pub(crate) late: alloc::collections::VecDeque<mb16::interlaced::engine::Finished<YuvFrame>>,
     /// Number of IDR periods started; pictures are in display order within one.
     pub(crate) period: u32,
     /// `period` of the most recently returned picture.
@@ -2294,21 +2295,7 @@ impl Decoder {
 
     /// Records the returned picture's display-order key (see [`Self::last_poc`]).
     fn set_display_order(&mut self, poc: i32, is_idr: bool, reset: bool) {
-        // Room for pictures that follow the restart in decode order and precede
-        // it in display order (negative order counts).
-        const LEAD: i32 = 1024;
-        if is_idr {
-            self.poc_base = 0;
-            self.poc_high = None;
-        }
-        let poc = if reset {
-            self.poc_base = self.poc_high.map_or(0, |h| h.saturating_add(LEAD));
-            0
-        } else {
-            poc
-        };
-        self.last_poc = self.poc_base.saturating_add(poc);
-        self.poc_high = self.poc_high.max(Some(self.last_poc));
+        self.last_poc = display_key(&mut self.poc_base, &mut self.poc_high, poc, is_idr, reset);
     }
 
     /// Inserts the just-decoded picture into the DPB and marks references
@@ -2475,6 +2462,33 @@ impl Decoder {
         }
         out_fn
     }
+}
+
+/// A picture's display-order key: its order count, plus a base that keeps the keys of
+/// an IDR period rising across a restart of the count (operation 5). `high` is the
+/// highest key of the period.
+pub(crate) fn display_key(
+    base: &mut i32,
+    high: &mut Option<i32>,
+    poc: i32,
+    is_idr: bool,
+    reset: bool,
+) -> i32 {
+    // Room for pictures that follow the restart in decode order and precede it in
+    // display order (negative order counts).
+    const LEAD: i32 = 1024;
+    if is_idr {
+        (*base, *high) = (0, None);
+    }
+    let poc = if reset {
+        *base = high.map_or(0, |h| h.saturating_add(LEAD));
+        0
+    } else {
+        poc
+    };
+    let key = base.saturating_add(poc);
+    *high = (*high).max(Some(key));
+    key
 }
 
 /// Emits a GOP's buffered pictures in display order (sorted by `PicOrderCnt`).

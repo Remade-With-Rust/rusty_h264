@@ -52,7 +52,8 @@ for custom kernels and ASM:
   slices incl. I_4x4 + I_16x16 intra, all P/B partition types and spatial/temporal
   direct decode **pixel-exact vs ffmpeg**, verified symbol-by-symbol against an
   instrumented openh264 oracle. **Interlaced video** decodes too: field pictures and MBAFF, as used by
-  broadcast TV, Blu-ray and camcorders. On the official **JVT-AVC_V1** suite, **130
+  broadcast TV, Blu-ray and camcorders. **High 10** (8 to 14 bits, 4:2:0) decodes through
+  `Decoder16`. On the official **JVT-AVC_V1** suite, **130
   of 135 streams match their reference MD5 and none decodes wrongly**; the other 5
   use FMO or SP/SI slices and are refused with a clear error. The decoder is **fuzzed to never panic or hang**
   on malformed input.
@@ -391,7 +392,9 @@ kernels are vendored, so no openh264 checkout is required. Build
   (`python bench/jvt_conformance.py` reruns the suite)
 - [x] **Interlaced decoding**: field pictures, MBAFF, and any mix with frames; explicit
   weighted B prediction
-- [ ] More than one thread for interlaced streams
+- [x] **More than 8 bits per sample**: High 10 and up to 14 bits, 4:2:0, with `Decoder16`
+- [ ] More than one thread for interlaced and 10-bit streams
+- [ ] 4:2:2 chroma
 - Not planned: FMO (3 suite streams) and SP/SI slices (2), which real files do not use
 
 ## `no_std`

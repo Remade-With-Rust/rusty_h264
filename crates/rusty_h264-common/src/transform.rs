@@ -619,6 +619,12 @@ pub const DQ_FLAT: [DequantQp; 52] = {
     t
 };
 
+/// Rows to columns of an 8x8 block of 16-bit samples.
+#[inline]
+pub fn transpose_8x8(m: [[i16; 8]; 8]) -> [[i16; 8]; 8] {
+    wide::i16x8::transpose(m.map(wide::i16x8::new)).map(|r| r.to_array())
+}
+
 #[cfg(test)]
 mod dq_tests {
     use super::*;
