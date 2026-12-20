@@ -32,6 +32,7 @@
 
 /// Scalar reference. The oracle every SIMD path is tested against, and the fallback on
 /// architectures with no specialised path. Kept forever, not temporarily.
+#[cfg(any(test, not(target_arch = "x86_64")))]
 #[inline]
 fn mc_chroma_scalar(
     src: &[u8],
@@ -61,8 +62,12 @@ fn mc_chroma_scalar(
     }
 }
 
+/// # Safety
+/// The CPU has SSSE3, and the bounds `mc_chroma_w8` asserts hold.
 #[cfg(target_arch = "x86_64")]
-unsafe fn mc_chroma_w8_sse2(
+#[inline]
+#[target_feature(enable = "ssse3")]
+unsafe fn mc_chroma_w8_ssse3(
     src: &[u8],
     src_stride: usize,
     dst: &mut [u8],
@@ -97,8 +102,45 @@ unsafe fn mc_chroma_w8_sse2(
     }
 }
 
+/// # Safety
+/// The bounds `mc_chroma_w8` asserts hold. SSE2 is the x86-64 baseline.
 #[cfg(target_arch = "x86_64")]
-unsafe fn mc_chroma_w4_sse2(
+unsafe fn mc_chroma_w8_sse2(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    abcd: &[u8; 4],
+    height: usize,
+) {
+    use std::arch::x86_64::*;
+    // SSE2: zero-extend the four taps and `pmullw` them. Same arithmetic,
+    // same result (every product and sum is exact in i16; see above).
+    let z = _mm_setzero_si128();
+    let (wa, wb) = (_mm_set1_epi16(abcd[0] as i16), _mm_set1_epi16(abcd[1] as i16));
+    let (wc, wd) = (_mm_set1_epi16(abcd[2] as i16), _mm_set1_epi16(abcd[3] as i16));
+    let k32 = _mm_set1_epi16(32);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let ld = |r: *const u8| -> __m128i { _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), z) };
+    for y in 0..height {
+        let r0 = sp.add(y * src_stride);
+        let r1 = sp.add((y + 1) * src_stride);
+        let v = _mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
+            _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
+        );
+        let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
+        _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, _mm_packus_epi16(r, r));
+    }
+}
+
+/// # Safety
+/// The CPU has SSSE3, and the bounds `mc_chroma_w4` asserts hold.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "ssse3")]
+unsafe fn mc_chroma_w4_ssse3(
     src: &[u8],
     src_stride: usize,
     dst: &mut [u8],
@@ -128,6 +170,41 @@ unsafe fn mc_chroma_w4_sse2(
         let packed = _mm_packus_epi16(r, r);
         dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
         ab = cd;
+    }
+}
+
+/// # Safety
+/// The bounds `mc_chroma_w4` asserts hold. SSE2 is the x86-64 baseline.
+#[cfg(target_arch = "x86_64")]
+unsafe fn mc_chroma_w4_sse2(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    abcd: &[u8; 4],
+    height: usize,
+) {
+    use std::arch::x86_64::*;
+    let z = _mm_setzero_si128();
+    let (wa, wb) = (_mm_set1_epi16(abcd[0] as i16), _mm_set1_epi16(abcd[1] as i16));
+    let (wc, wd) = (_mm_set1_epi16(abcd[2] as i16), _mm_set1_epi16(abcd[3] as i16));
+    let k32 = _mm_set1_epi16(32);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    // 4-byte loads: the 4-wide caller guarantees only 5 readable bytes a row.
+    let ld = |r: *const u8| -> __m128i {
+        _mm_unpacklo_epi8(_mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32), z)
+    };
+    for y in 0..height {
+        let r0 = sp.add(y * src_stride);
+        let r1 = sp.add((y + 1) * src_stride);
+        let v = _mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
+            _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
+        );
+        let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
+        let packed = _mm_packus_epi16(r, r);
+        dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
     }
 }
 
@@ -207,13 +284,17 @@ pub fn mc_chroma_w8(
     assert!(dst.len() >= (height - 1) * dst_stride + 8);
     #[cfg(target_arch = "x86_64")]
     {
-        if true /* SSE2 is x86-64 baseline; see deblock_simd for why gating costs */ {
-            // SAFETY: bounds asserted above; the kernel reads 9×(height+1) and writes
-            // 8×height, and sse2 is present.
+        // `pmaddubsw` / `pmulhrsw` are SSSE3: checked here unless the build already
+        // requires it. Before 0.18.1 they ran unchecked, an illegal instruction on a
+        // CPU without them.
+        if cfg!(target_feature = "ssse3") || std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: bounds asserted above, SSSE3 tested on the line above.
+            unsafe { mc_chroma_w8_ssse3(src, src_stride, dst, dst_stride, abcd, height) };
+        } else {
+            // SAFETY: bounds asserted above; SSE2 is the baseline.
             unsafe { mc_chroma_w8_sse2(src, src_stride, dst, dst_stride, abcd, height) };
-            crate::census::MC_CHROMA_W8.base();
-            return;
         }
+        crate::census::MC_CHROMA_W8.base();
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -224,8 +305,11 @@ pub fn mc_chroma_w8(
             return;
         }
     }
-    crate::census::MC_CHROMA_W8.scalar();
-    mc_chroma_scalar(src, src_stride, dst, dst_stride, abcd, 8, height);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::census::MC_CHROMA_W8.scalar();
+        mc_chroma_scalar(src, src_stride, dst, dst_stride, abcd, 8, height);
+    }
 }
 
 /// Eighth-pel chroma bilinear MC, **4 pixels wide**, `height` rows.
@@ -243,12 +327,17 @@ pub fn mc_chroma_w4(
     assert!(dst.len() >= (height - 1) * dst_stride + 4);
     #[cfg(target_arch = "x86_64")]
     {
-        if true /* SSE2 is x86-64 baseline; see deblock_simd for why gating costs */ {
-            // SAFETY: bounds asserted; 4-byte loads stay inside the 5-wide guarantee.
+        // `pmaddubsw` / `pmulhrsw` are SSSE3: checked here unless the build already
+        // requires it. Before 0.18.1 they ran unchecked, an illegal instruction on a
+        // CPU without them.
+        if cfg!(target_feature = "ssse3") || std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: bounds asserted above, SSSE3 tested on the line above.
+            unsafe { mc_chroma_w4_ssse3(src, src_stride, dst, dst_stride, abcd, height) };
+        } else {
+            // SAFETY: bounds asserted above; SSE2 is the baseline.
             unsafe { mc_chroma_w4_sse2(src, src_stride, dst, dst_stride, abcd, height) };
-            crate::census::MC_CHROMA_W4.base();
-            return;
         }
+        crate::census::MC_CHROMA_W4.base();
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -259,8 +348,11 @@ pub fn mc_chroma_w4(
             return;
         }
     }
-    crate::census::MC_CHROMA_W4.scalar();
-    mc_chroma_scalar(src, src_stride, dst, dst_stride, abcd, 4, height);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        crate::census::MC_CHROMA_W4.scalar();
+        mc_chroma_scalar(src, src_stride, dst, dst_stride, abcd, 4, height);
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +388,14 @@ mod tests {
                     mc_chroma_w8(&src, stride, &mut a, 8, &abcd, h);
                     mc_chroma_scalar(&src, stride, &mut b, 8, &abcd, 8, h);
                     assert_eq!(a, b, "w8 mismatch fx={fx} fy={fy} h={h}");
+                    // The form an older CPU takes.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        a.fill(0);
+                        // SAFETY: the same bounds as the call above, which asserted them.
+                        unsafe { mc_chroma_w8_sse2(&src, stride, &mut a, 8, &abcd, h) };
+                        assert_eq!(a, b, "w8 sse2 mismatch fx={fx} fy={fy} h={h}");
+                    }
                 }
             }
         }
@@ -319,6 +419,14 @@ mod tests {
                     mc_chroma_w4(&src, stride, &mut a, 4, &abcd, h);
                     mc_chroma_scalar(&src, stride, &mut b, 4, &abcd, 4, h);
                     assert_eq!(a, b, "w4 mismatch fx={fx} fy={fy} h={h}");
+                    // The form an older CPU takes.
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        a.fill(0);
+                        // SAFETY: the same bounds as the call above, which asserted them.
+                        unsafe { mc_chroma_w4_sse2(&src, stride, &mut a, 4, &abcd, h) };
+                        assert_eq!(a, b, "w4 sse2 mismatch fx={fx} fy={fy} h={h}");
+                    }
                 }
             }
         }
