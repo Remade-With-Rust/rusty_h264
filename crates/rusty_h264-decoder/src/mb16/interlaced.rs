@@ -28,6 +28,8 @@ const TOP: usize = 0;
 const BOT: usize = 1;
 /// A whole frame, where `TOP` / `BOT` would name one field.
 const FRM: usize = 2;
+/// More than twice the widest padded plane `Sps::parse` lets through.
+const MAX_STRIDE: usize = 1 << 24;
 /// "No such macroblock".
 const NONE: usize = usize::MAX;
 
@@ -2142,21 +2144,43 @@ struct Window {
     mv: (i32, i32),
 }
 
+// `luma` and `chroma` name the padding as constants instead of passing `size`'s:
+// the motion kernels are compiled for the one value every caller in the program
+// passes, and a variable here costs progressive streams 0.3% of their instructions.
+// The stride's range is spelled out for the same reason: the kernels skip a check
+// that no stride below the padding can fail.
 impl Window {
     #[inline]
     fn luma(&self, p: &[u8], stride: usize, out: &mut [u8]) {
-        let ((pw, ph, pad), (x, y), (w, h)) = (self.size, self.at, self.block);
+        let stride = stride.clamp(2 * crate::LPAD, MAX_STRIDE);
+        let ((pw, ph, _), (x, y), (w, h)) = (self.size, self.at, self.block);
         with_mc_scratch(|scr| {
             let (mx, my) = self.mv;
-            mc_luma_padded_pre(scr, p, stride, pad, pw, ph, x, y, w, h, mx, my, out)
+            mc_luma_padded_pre(scr, p, stride, crate::LPAD, pw, ph, x, y, w, h, mx, my, out)
         });
     }
 
     #[inline]
     fn chroma(&self, u: &[u8], v: &[u8], stride: usize, cu: &mut [u8], cv: &mut [u8]) {
-        let ((pw, ph, pad), (x, y), (w, h)) = (self.size, self.at, self.block);
+        let stride = stride.clamp(2 * crate::CPAD, MAX_STRIDE);
+        let ((pw, ph, _), (x, y), (w, h)) = (self.size, self.at, self.block);
         let (mx, my) = self.mv;
-        mc_chroma_padded_pair(u, v, stride, pad, pw, ph, x, y, w, h, mx, my, cu, cv);
+        mc_chroma_padded_pair(
+            u,
+            v,
+            stride,
+            crate::CPAD,
+            pw,
+            ph,
+            x,
+            y,
+            w,
+            h,
+            mx,
+            my,
+            cu,
+            cv,
+        );
     }
 
     /// The same block, from every other line of a frame, as an offset into the
@@ -2199,8 +2223,7 @@ impl Window {
     /// one whose padding holds the `before` / `after` samples around the block.
     /// Returns the window that reads it.
     ///
-    /// The padding is the usual one on purpose: the motion kernels are compiled for
-    /// it, as long as every caller in the program passes the same.
+    /// The padding is the usual one because the kernels take no other (see `luma`).
     #[cold]
     fn gather(
         &self,

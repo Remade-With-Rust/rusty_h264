@@ -125,6 +125,12 @@ fn sum(s: &[u8]) -> i32 {
 
 /// Intra_16x16 DC luma prediction: a single value used for all 256 samples.
 pub fn luma16x16_dc(avail_top: bool, avail_left: bool, top: &[u8; 16], left: &[u8; 16]) -> u8 {
+    luma16x16_dc_inline(avail_top, avail_left, top, left)
+}
+
+/// [`luma16x16_dc`], inlined into every caller (see [`luma16x16_pred_inline`]).
+#[inline(always)]
+pub fn luma16x16_dc_inline(avail_top: bool, avail_left: bool, top: &[u8; 16], left: &[u8; 16]) -> u8 {
     let v = if avail_top && avail_left {
         (sum(top) + sum(left) + 16) >> 5
     } else if avail_top {
@@ -223,7 +229,7 @@ pub fn luma16x16_pred_inline(
             }
         }
         I16Mode::Dc => {
-            let v = luma16x16_dc(avail_top, avail_left, top, left);
+            let v = luma16x16_dc_inline(avail_top, avail_left, top, left);
             out.fill(v);
         }
         I16Mode::Plane => {
@@ -446,12 +452,6 @@ pub fn intra4x4_pred_inline(
 /// regions, each predicted from its available neighbor run. Returns the 64
 /// predicted samples in raster order. `top`/`left` are the 8 neighbor samples.
 pub fn chroma8x8_dc(avail_top: bool, avail_left: bool, top: &[u8; 8], left: &[u8; 8]) -> [u8; 64] {
-    chroma8x8_dc_inline(avail_top, avail_left, top, left)
-}
-
-/// [`chroma8x8_dc`], inlined into every caller (see [`chroma8x8_pred_inline`]).
-#[inline(always)]
-pub fn chroma8x8_dc_inline(avail_top: bool, avail_left: bool, top: &[u8; 8], left: &[u8; 8]) -> [u8; 64] {
     let mut out = [128u8; 64];
     for &(bx, by) in &CHROMA_4X4_SCAN_XY {
         let (x0, y0) = (bx * 4, by * 4);
@@ -582,7 +582,7 @@ pub fn chroma8x8_pred_inline(
             }
             out
         }
-        _ => chroma8x8_dc_inline(avail_top, avail_left, top, left),
+        _ => chroma8x8_dc(avail_top, avail_left, top, left),
     }
 }
 
