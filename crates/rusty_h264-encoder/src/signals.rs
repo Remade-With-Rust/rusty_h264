@@ -28,6 +28,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 #[allow(unused_imports)]
 use rusty_h264_common::fmath::{F32Ext as _, F64Ext as _};
+use rusty_h264_common::exact::Ex;
+use rusty_h264_common::geom::Ix;
 #[allow(unused_imports)]
 use rusty_h264_common::once::OnceLock;
 
@@ -153,14 +155,15 @@ pub(crate) fn sad_bi_step8(
 // pixel) were pure width — and they stop LLVM vectorising what is otherwise a
 // textbook pair of reductions over 16 contiguous bytes.
 pub(crate) fn mb_variance(sy: &[u8], cw: usize, mb_x: usize, mb_y: usize) -> i64 {
-    let base = mb_y * 16 * cw + mb_x * 16;
+    let base = (Ix(mb_y) * 16 * cw + Ix(mb_x) * 16).0;
     // V2 brick 3: the same two moments from the SSE2/NEON kernel (exact integers;
     // psadbw for the sum, pmaddwd for the squares) instead of a scalar
     // per-pixel loop — ~921 Ir per macroblock, run for every MB of every frame.
     #[cfg(accel)]
     {
         let (s, ss) = rusty_h264_accel::sum_sq_16x16(&sy[base..], cw);
-        return ss as i64 - (s as i64) * (s as i64) / 256;
+        // `s` is a sum of 256 bytes: its square is below 2^32
+        return (Ex(ss as i64) - ((Ex(s as i64) * s as i64).0 >> 8)).0;
     }
     #[allow(unreachable_code)]
     let (mut s, mut ss) = (0u32, 0u32);
@@ -307,9 +310,9 @@ fn me_wide_headroom(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
         #[cfg(accel)]
         {
             return Some(rusty_h264_accel::sad_16x16(
-                &sy[by * cw + bx..],
+                &sy[(Ix(by) * cw + bx).0..],
                 cw,
-                &ref_y[ry * cw + rx..],
+                &ref_y[(Ix(ry) * cw + rx).0..],
                 cw,
             ) as u32);
         }
@@ -468,10 +471,10 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
     let mut vs: Vec<i64> = Vec::with_capacity(mb_w * mb_h);
     for my in 0..mb_h {
         for mx in 0..mb_w {
-            let (sum, sq) = sum_sq_sub2(&sy[(my * cw + mx) * 16..], cw);
+            let (sum, sq) = sum_sq_sub2(&sy[((Ix(my) * cw + mx) * 16).0..], cw);
             let (sum, sq) = (sum as i64, sq as i64);
             let n = 64i64;
-            vs.push((sq - sum * sum / n) / n);
+            vs.push((Ex(sq) - (Ex(sum) * sum).0 / n).0 / n); // sums of 64 bytes and squares
         }
     }
     if vs.is_empty() {
@@ -527,7 +530,9 @@ fn flat_hist(sy: &[u8], cw: usize, ch: usize) -> (f64, f64) {
         for c in eights {
             let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
             for k in 0..8 {
-                hist[k & 3][(v >> (8 * k)) as usize & 255] += 1;
+                // Counts samples of one frame: below 2^26.
+                let n = &mut hist[k & 3][(v >> (8 * k)) as usize & 255];
+                *n = n.wrapping_add(1);
             }
         }
         for &p in rest {
@@ -538,7 +543,7 @@ fn flat_hist(sy: &[u8], cw: usize, ch: usize) -> (f64, f64) {
     }
     let [mut bins, h1, h2, h3] = hist;
     for i in 0..256 {
-        bins[i] += h1[i] + h2[i] + h3[i];
+        bins[i] = (Ex(bins[i]) + h1[i] + h2[i] + h3[i]).0; // samples of one frame
     }
     // Only the SUM of the sixteen largest is read, so a selection does.
     bins.select_nth_unstable_by(15, |a, b| b.cmp(a));
@@ -718,9 +723,9 @@ impl<'a> FrameSignals<'a> {
                     if v == 0 {
                         0.0
                     } else if poly {
-                        crate::fastmath::log2_poly((v + 1) as f64)
+                        crate::fastmath::log2_poly(v.wrapping_add(1) as f64)
                     } else {
-                        rusty_h264_common::fmath::log2((v + 1) as f64)
+                        rusty_h264_common::fmath::log2(v.wrapping_add(1) as f64)
                     }
                 })
                 .collect();

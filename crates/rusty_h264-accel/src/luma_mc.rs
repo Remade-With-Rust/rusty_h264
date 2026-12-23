@@ -212,7 +212,7 @@ mod x86 {
                     ld8(p.add(1)), ld8(p.add(2)), ld8(p.add(3)),
                 );
                 _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, round_shift_pack(v));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -226,11 +226,11 @@ mod x86 {
             while c < w {
                 let p = row.add(c);
                 let v = tap6_epi16(
-                    ld8(p.sub(2 * ts)), ld8(p.sub(ts)), ld8(p),
+                    ld8(crate::rows::before(p, 2, ts)), ld8(p.sub(ts)), ld8(p),
                     ld8(p.add(ts)), ld8(crate::rows::at(p, 2, ts)), ld8(crate::rows::at(p, 3, ts)),
                 );
                 _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, round_shift_pack(v));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -251,7 +251,7 @@ mod x86 {
                 let half = round_shift_pack(v);
                 let full = _mm_loadl_epi64(p.add(fdc) as *const __m128i);
                 _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, _mm_avg_epu8(half, full));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -266,13 +266,13 @@ mod x86 {
             while c < w {
                 let p = row.add(c);
                 let v = tap6_epi16(
-                    ld8(p.sub(2 * ts)), ld8(p.sub(ts)), ld8(p),
+                    ld8(crate::rows::before(p, 2, ts)), ld8(p.sub(ts)), ld8(p),
                     ld8(p.add(ts)), ld8(crate::rows::at(p, 2, ts)), ld8(crate::rows::at(p, 3, ts)),
                 );
                 let half = round_shift_pack(v);
                 let full = _mm_loadl_epi64(crate::rows::at(p, fdr, ts) as *const __m128i);
                 _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, _mm_avg_epu8(half, full));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -296,7 +296,7 @@ mod x86 {
                     ld8(p.add(3)), ld8(p.add(4)), ld8(p.add(5)),
                 );
                 _mm_storeu_si128(crate::rows::at(hor.as_mut_ptr(), rr, w).add(c) as *mut __m128i, v);
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -327,8 +327,8 @@ mod x86 {
                 let hi = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a1, b1, c1, d1, e1, f1), round));
                 // packs (i32->i16, saturating) then packus (i16->u8, saturating) = clip
                 let packed = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
-                _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, packed);
-                c += 8;
+                _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, packed);
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -363,10 +363,10 @@ mod x86 {
                 let lo = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a0, b0, c0, d0, e0, f0), round));
                 let hi = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a1, b1, c1, d1, e1, f1), round));
                 let j = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
-                let braw = _mm_loadu_si128(hp.add((r + 2 + fdr) * w + c) as *const __m128i);
+                let braw = _mm_loadu_si128(crate::rows::at(hp, r + 2 + fdr, w).add(c) as *const __m128i);
                 let b8 = packus128(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
-                _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, _mm_avg_epu8(j, b8));
-                c += 8;
+                _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, _mm_avg_epu8(j, b8));
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -393,7 +393,7 @@ mod x86 {
                 if cc + 8 >= wide {
                     break;
                 }
-                cc += 8;
+                cc = cc.wrapping_add(8); // below `w`
             }
         }
     }
@@ -429,8 +429,8 @@ mod x86 {
                 let j = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
                 let vraw = _mm_loadu_si128(base.add(2 + fdc) as *const __m128i);
                 let v8 = packus128(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
-                _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, _mm_avg_epu8(j, v8));
-                c += 8;
+                _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, _mm_avg_epu8(j, v8));
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -444,20 +444,20 @@ mod x86 {
         for r in 0..h {
             let mut c = 0;
             while c < w {
-                let ph = sp.add(hoff + r * ts + c);
+                let ph = crate::rows::at(sp.add(hoff), r, ts).add(c);
                 let hv = tap6_epi16(
                     ld8(ph.sub(2)), ld8(ph.sub(1)), ld8(ph),
                     ld8(ph.add(1)), ld8(ph.add(2)), ld8(ph.add(3)),
                 );
                 let hhalf = round_shift_pack(hv);
-                let pv = sp.add(voff + r * ts + c);
+                let pv = crate::rows::at(sp.add(voff), r, ts).add(c);
                 let vv = tap6_epi16(
-                    ld8(pv.sub(2 * ts)), ld8(pv.sub(ts)), ld8(pv),
+                    ld8(crate::rows::before(pv, 2, ts)), ld8(pv.sub(ts)), ld8(pv),
                     ld8(pv.add(ts)), ld8(crate::rows::at(pv, 2, ts)), ld8(crate::rows::at(pv, 3, ts)),
                 );
                 let vhalf = round_shift_pack(vv);
                 _mm_storel_epi64(crate::rows::at(dp, r, w).add(c) as *mut __m128i, _mm_avg_epu8(hhalf, vhalf));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -546,7 +546,7 @@ mod x86_avx2 {
         for r in 0..h {
             let p = crate::rows::at(sp, r, ts);
             let v = tap6(
-                ld16(p.sub(2 * ts)), ld16(p.sub(ts)), ld16(p),
+                ld16(crate::rows::before(p, 2, ts)), ld16(p.sub(ts)), ld16(p),
                 ld16(p.add(ts)), ld16(crate::rows::at(p, 2, ts)), ld16(crate::rows::at(p, 3, ts)),
             );
             _mm_storeu_si128(crate::rows::at(dp, r, 16) as *mut __m128i, round_shift_pack16(v));
@@ -573,7 +573,7 @@ mod x86_avx2 {
         for r in 0..h {
             let p = crate::rows::at(sp, r, ts);
             let v = tap6(
-                ld16(p.sub(2 * ts)), ld16(p.sub(ts)), ld16(p),
+                ld16(crate::rows::before(p, 2, ts)), ld16(p.sub(ts)), ld16(p),
                 ld16(p.add(ts)), ld16(crate::rows::at(p, 2, ts)), ld16(crate::rows::at(p, 3, ts)),
             );
             let half = round_shift_pack16(v);
@@ -591,15 +591,15 @@ mod x86_avx2 {
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
         for r in 0..h {
-            let ph = sp.add(hoff + r * ts);
+            let ph = crate::rows::at(sp.add(hoff), r, ts);
             let hv = tap6(
                 ld16(ph.sub(2)), ld16(ph.sub(1)), ld16(ph),
                 ld16(ph.add(1)), ld16(ph.add(2)), ld16(ph.add(3)),
             );
             let hhalf = round_shift_pack16(hv);
-            let pv = sp.add(voff + r * ts);
+            let pv = crate::rows::at(sp.add(voff), r, ts);
             let vv = tap6(
-                ld16(pv.sub(2 * ts)), ld16(pv.sub(ts)), ld16(pv),
+                ld16(crate::rows::before(pv, 2, ts)), ld16(pv.sub(ts)), ld16(pv),
                 ld16(pv.add(ts)), ld16(crate::rows::at(pv, 2, ts)), ld16(crate::rows::at(pv, 3, ts)),
             );
             let vhalf = round_shift_pack16(vv);
@@ -635,9 +635,9 @@ mod x86_avx2 {
         let hp = hor.as_ptr();
         let dp = dst.as_mut_ptr();
         for r in 0..h {
-            let c0 = pass2_chunk(hp.add(r * 16), 16);
-            let c1 = pass2_chunk(hp.add(r * 16 + 8), 16);
-            _mm_storeu_si128(dp.add(r * 16) as *mut __m128i, packus128_vex(c0, c1));
+            let c0 = pass2_chunk(crate::rows::at(hp, r, 16), 16);
+            let c1 = pass2_chunk(crate::rows::at(hp, r, 16).add(8), 16);
+            _mm_storeu_si128(crate::rows::at(dp, r, 16) as *mut __m128i, packus128_vex(c0, c1));
         }
     }
 
@@ -649,10 +649,10 @@ mod x86_avx2 {
         let hp = hor.as_ptr();
         let dp = dst.as_mut_ptr();
         for r in 0..h {
-            let c0 = pass2_chunk(hp.add(r * 16), 16);
-            let c1 = pass2_chunk(hp.add(r * 16 + 8), 16);
+            let c0 = pass2_chunk(crate::rows::at(hp, r, 16), 16);
+            let c1 = pass2_chunk(crate::rows::at(hp, r, 16).add(8), 16);
             let j = packus128_vex(c0, c1);
-            let braw = _mm256_loadu_si256(hp.add((r + 2 + fdr) * 16) as *const __m256i);
+            let braw = _mm256_loadu_si256(crate::rows::at(crate::rows::at(hp, r, 16).add(2 * 16), fdr, 16) as *const __m256i);
             let b8 = round_shift_pack16(braw);
             _mm_storeu_si128(crate::rows::at(dp, r, 16) as *mut __m128i, _mm_avg_epu8(j, b8));
         }
@@ -687,8 +687,8 @@ mod x86_avx2 {
         let hp = hor.as_ptr();
         let dp = dst.as_mut_ptr();
         for r in 0..h {
-            let c = pass2_chunk(hp.add(r * 8), 8);
-            _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, packus128_vex(c, _mm_setzero_si128()));
+            let c = pass2_chunk(crate::rows::at(hp, r, 8), 8);
+            _mm_storel_epi64(crate::rows::at(dp, r, 8) as *mut __m128i, packus128_vex(c, _mm_setzero_si128()));
         }
     }
 
@@ -699,10 +699,10 @@ mod x86_avx2 {
         let dp = dst.as_mut_ptr();
         let r16 = _mm_set1_epi16(16);
         for r in 0..h {
-            let j = packus128_vex(pass2_chunk(hp.add(r * 8), 8), _mm_setzero_si128());
-            let braw = _mm_loadu_si128(hp.add((r + 2 + fdr) * 8) as *const __m128i);
+            let j = packus128_vex(pass2_chunk(crate::rows::at(hp, r, 8), 8), _mm_setzero_si128());
+            let braw = _mm_loadu_si128(crate::rows::at(crate::rows::at(hp, r, 8).add(2 * 8), fdr, 8) as *const __m128i);
             let b8 = packus128_vex(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
-            _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, _mm_avg_epu8(j, b8));
+            _mm_storel_epi64(crate::rows::at(dp, r, 8) as *mut __m128i, _mm_avg_epu8(j, b8));
         }
     }
 
@@ -723,7 +723,7 @@ mod x86_avx2 {
             let j = packus128_vex(j16, _mm_setzero_si128());
             let vraw = _mm_loadu_si128(base.add(2 + fdc) as *const __m128i);
             let v8 = packus128_vex(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
-            _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, _mm_avg_epu8(j, v8));
+            _mm_storel_epi64(crate::rows::at(dp, r, 8) as *mut __m128i, _mm_avg_epu8(j, v8));
         }
     }
 
@@ -780,7 +780,7 @@ mod arm {
                 let v = tap6_s16(ld8(p.sub(2)), ld8(p.sub(1)), ld8(p), ld8(p.add(1)), ld8(p.add(2)), ld8(p.add(3)));
                 // round-add 16, shift 5, saturate to u8, narrow — one instruction.
                 vst1_u8(crate::rows::at(dp, r, w).add(c), vqrshrun_n_s16::<5>(v));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -795,11 +795,11 @@ mod arm {
             while c < w {
                 let p = row.add(c);
                 let v = tap6_s16(
-                    ld8(p.sub(2 * ts)), ld8(p.sub(ts)), ld8(p),
+                    ld8(crate::rows::before(p, 2, ts)), ld8(p.sub(ts)), ld8(p),
                     ld8(p.add(ts)), ld8(crate::rows::at(p, 2, ts)), ld8(crate::rows::at(p, 3, ts)),
                 );
                 vst1_u8(crate::rows::at(dp, r, w).add(c), vqrshrun_n_s16::<5>(v));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -817,7 +817,7 @@ mod arm {
                 let half = vqrshrun_n_s16::<5>(v);
                 let full = vld1_u8(p.add(fdc));
                 vst1_u8(crate::rows::at(dp, r, w).add(c), vrhadd_u8(half, full));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -832,13 +832,13 @@ mod arm {
             while c < w {
                 let p = row.add(c);
                 let v = tap6_s16(
-                    ld8(p.sub(2 * ts)), ld8(p.sub(ts)), ld8(p),
+                    ld8(crate::rows::before(p, 2, ts)), ld8(p.sub(ts)), ld8(p),
                     ld8(p.add(ts)), ld8(crate::rows::at(p, 2, ts)), ld8(crate::rows::at(p, 3, ts)),
                 );
                 let half = vqrshrun_n_s16::<5>(v);
                 let full = vld1_u8(crate::rows::at(p, fdr, ts));
                 vst1_u8(crate::rows::at(dp, r, w).add(c), vrhadd_u8(half, full));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -854,7 +854,7 @@ mod arm {
                 let p = row.add(c);
                 let v = tap6_s16(ld8(p), ld8(p.add(1)), ld8(p.add(2)), ld8(p.add(3)), ld8(p.add(4)), ld8(p.add(5)));
                 vst1q_s16(crate::rows::at(hor.as_mut_ptr(), rr, w).add(c), v);
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
         let hp = hor.as_ptr();
@@ -876,7 +876,7 @@ mod arm {
                 let lo = vqrshrn_n_s32::<10>(tap6_s32(a0, b0, c0, d0, e0, f0));
                 let hi = vqrshrn_n_s32::<10>(tap6_s32(a1, b1, c1, d1, e1, f1));
                 vst1_u8(crate::rows::at(dp, r, w).add(c), vqmovun_s16(vcombine_s16(lo, hi)));
-                c += 8;
+                c = c.wrapping_add(8); // below `w`
             }
         }
     }
@@ -1270,8 +1270,9 @@ pub fn pixel_avg(
     dst: &mut [u8], a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, w: usize, h: usize,
 ) {
     debug_assert!(w == 4 || w == 8 || w == 16);
-    assert!(dst.len() >= w * h);
-    assert!(a.len() >= (h - 1) * a_stride + w && b.len() >= (h - 1) * b_stride + w);
+    // The first test bounds `w` and `h`, so the second product cannot wrap.
+    assert!(crate::rows::fit2((a.len(), a_stride), (b.len(), b_stride), h.wrapping_sub(1), w));
+    assert!(dst.len() as u64 >= (w as u64).wrapping_mul(h as u64));
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: lengths asserted for both sources at their strides and the dst.

@@ -23,6 +23,8 @@ use crate::cabac::CabacEncoder;
 use crate::config::EncoderConfig;
 use crate::signals::{self, FrameSignals};
 use rusty_h264_common::aligned::AlignedBytes;
+use rusty_h264_common::exact::Ex;
+use rusty_h264_common::geom::Ix;
 use rusty_h264_common::cavlc::{
     encode_residual_block, scan_4x4_ac, scan_4x4_dcac, write_cbp_inter, write_cbp_intra,
 };
@@ -40,7 +42,7 @@ use rusty_h264_common::predict::{
 use rusty_h264_common::transform::inverse_dct_blocks;
 use rusty_h264_common::transform::{
     dequantize, dequantize_8x8_dq, forward_core, forward_dct_blocks, forward_quant_chroma_dc,
-    forward_quant_luma_dc, fwd_quant_8x8_flat, inverse_quant_chroma_dc, inverse_quant_luma_dc,
+    forward_quant_luma_dc, fwd_quant_8x8_flat, inverse_quant_chroma_dc8, inverse_quant_luma_dc8,
     quantize, satd_4x4_sum, DQ8_FLAT,
 };
 use rusty_h264_common::{BitWriter, YuvPlanes};
@@ -654,12 +656,11 @@ static MV_COST_TAB: rusty_h264_common::once::OnceLock<Vec<u16>> =
 /// `mvbits`: `1 + 2·floor(log2(codenum + 1))`.
 #[inline]
 fn mv_step_bits(d: i32) -> u32 {
-    let codenum = if d > 0 {
-        (2 * d - 1) as u32
-    } else {
-        (-2 * d) as u32
-    };
-    1 + 2 * (31 - (codenum + 1).leading_zeros())
+    // codenum + 1 = 2|d| + (d <= 0). Vectors are quarter samples inside a frame of
+    // fewer than 2^22, so |d| is far below 2^30.
+    debug_assert!(d.unsigned_abs() < 1 << 30);
+    let code1 = (d.unsigned_abs() << 1) | (d <= 0) as u32;
+    (code1.ilog2() << 1) | 1
 }
 
 /// [`mv_step_bits`] for |d| < 4096, tabulated at compile time (V3 brick 2). The
@@ -1579,7 +1580,7 @@ fn aq_qp_map(sig: &FrameSignals, base_qp: u8, strength: f64) -> Vec<u8> {
     // than fining a flat one adds), so shift the whole frame's QP by `c` to restore
     // the un-AQ rate — keeping `qp` meaningful. Bit model `bits_i ∝ var_i·2^(−qp_i/6)`
     // (variance as the per-MB cost proxy): `c = 6·log2(Σ var·2^(−dqp/6) / Σ var)`.
-    let sum_v: f64 = sig.mb_vars().iter().map(|&v| (v + 1) as f64).sum();
+    let sum_v: f64 = sig.mb_vars().iter().map(|&v| v.wrapping_add(1) as f64).sum();
     // `dqp` is clamped to [-AQ_DQP_MAX, AQ_DQP_MAX], so 2^(-d/6) has only nine
     // possible values — but it was being recomputed with a `powf` for every
     // macroblock of every frame, and after the per-call table fix it was still
@@ -1596,14 +1597,15 @@ fn aq_qp_map(sig: &FrameSignals, base_qp: u8, strength: f64) -> Vec<u8> {
     let sum_vs: f64 = sig
         .mb_vars()
         .iter()
-        .map(|&v| (v + 1) as f64)
+        .map(|&v| v.wrapping_add(1) as f64)
         .zip(&dqp)
         .map(|(v, &d)| v * qstep[(d + AQ_DQP_MAX) as usize])
         .sum();
     let c = rusty_h264_common::fmath::round(6.0 * rusty_h264_common::fmath::log2(sum_vs / sum_v))
         as i32;
     dqp.iter()
-        .map(|&d| (base_qp as i32 + c + d).clamp(0, 51) as u8)
+        // `c` and `d` are offsets of a few QP; `as i32` caps what a float could make of `c`
+        .map(|&d| (base_qp as i32).saturating_add(c).wrapping_add(d).clamp(0, 51) as u8)
         .collect()
 }
 
@@ -2094,9 +2096,9 @@ impl ShiftHint {
         let rows = |p: &[u8]| {
             let mut prof = vec![0u32; ns * h];
             for y in 0..h {
-                let row = &p[y * stride..y * stride + w];
+                let row = &p[(Ix(y) * stride).0..(Ix(y) * stride + w).0];
                 for (s, chunk) in row.chunks(sw).enumerate() {
-                    prof[s * h + y] = chunk.iter().fold(0u32, |a, &v| a.wrapping_add(u32::from(v)));
+                    prof[(Ix(s) * h + y).0] = chunk.iter().fold(0u32, |a, &v| a.wrapping_add(u32::from(v)));
                 }
             }
             prof
@@ -2116,7 +2118,8 @@ impl ShiftHint {
         let (rc, rr) = (rows(cur), rows(refp));
         let total = |prof: &[u32]| -> Vec<u32> {
             (0..h)
-                .map(|y| (0..ns).map(|s| prof[s * h + y]).sum())
+                // one row of samples
+                .map(|y| (0..ns).fold(0, |a: u32, s| a.wrapping_add(prof[(Ix(s) * h + y).0])))
                 .collect()
         };
         let gdy = profile_shift(&total(&rc), &total(&rr), SHIFT_HINT_MAX);
@@ -2536,6 +2539,17 @@ mod source_tests {
 
     #[test]
     fn mv_step_tab_matches_closed_form() {
+        // The closed form itself, against the length of `se(d)` from its definition.
+        for d in (-5000..=5000).chain([-(1 << 29), 1 << 29]) {
+            let codenum = if d > 0 { 2 * d as i64 - 1 } else { -2 * d as i64 };
+            let mut len = 1;
+            let mut n = codenum + 1;
+            while n > 1 {
+                n >>= 1;
+                len += 2;
+            }
+            assert_eq!((super::mv_step_bits(d), super::mvd_bits(d)), (len, len), "d {d}");
+        }
         for d in -4095i32..=4095 {
             assert_eq!(MV_STEP_TAB[d.unsigned_abs() as usize] as u32, mv_step_bits(d), "d={d}");
         }
@@ -2948,10 +2962,10 @@ impl FrameEncoder {
     /// MV-predictor neighbors (left, above, above-right) for the 16×16 partition
     /// of macroblock `(mb_x, mb_y)`, read from the per-4×4-block grids.
     fn mv_neighbors(&self, mb_x: usize, mb_y: usize) -> [MvNeighbor; 3] {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let get = |avail: bool, bx: isize, by: isize| {
             if avail {
-                let idx = by as usize * w4 + bx as usize;
+                let idx = (Ix(by as usize) * w4 + bx as usize).0;
                 MvNeighbor {
                     available: true,
                     mv: wmv(self.mv_y[idx]),
@@ -2961,14 +2975,15 @@ impl FrameEncoder {
                 MvNeighbor::NONE
             }
         };
-        let (bx, by) = (mb_x as isize * 4, mb_y as isize * 4);
-        let a = get(mb_x > 0, bx - 1, by);
-        let b = get(mb_y > 0, bx, by - 1);
+        let (bx, by) = ((Ix(mb_x) * 4).0 as isize, (Ix(mb_y) * 4).0 as isize);
+        let (left, above) = (bx.wrapping_sub(1), by.wrapping_sub(1));
+        let a = get(mb_x > 0, left, by);
+        let b = get(mb_y > 0, bx, above);
         // C = above-right; if unavailable, fall back to D = above-left.
-        let c = if mb_y > 0 && mb_x + 1 < self.mb_w {
-            get(true, bx + 4, by - 1)
+        let c = if mb_y > 0 && (Ix(mb_x) + 1).0 < self.mb_w {
+            get(true, bx.wrapping_add(4), above)
         } else {
-            get(mb_x > 0 && mb_y > 0, bx - 1, by - 1)
+            get(mb_x > 0 && mb_y > 0, left, above)
         };
         [a, b, c]
     }
@@ -2994,7 +3009,7 @@ impl FrameEncoder {
         let w4 = self.mb_w * 4;
         for dy in 0..4 {
             for dx in 0..4 {
-                let idx = (mb_y * 4 + dy) * w4 + (mb_x * 4 + dx);
+                let idx = ((Ix(mb_y) * 4 + dy) * w4 + (Ix(mb_x) * 4 + dx)).0;
                 self.mv_y[idx] = nmv(mv);
                 self.inter_y[idx] = inter;
                 self.ref_idx_y[idx] = if inter { refi as i8 } else { -1 };
@@ -3006,15 +3021,10 @@ impl FrameEncoder {
     /// block is `(pbx, pby)` and which is `pwb` blocks wide. Availability uses
     /// the decoded-block grid, so in-macroblock partitions see earlier ones.
     fn mv_neighbors_block(&self, pbx: isize, pby: isize, pwb: isize) -> [MvNeighbor; 3] {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
+        let (w4, h4) = ((Ix(self.mb_w) * 4).0 as isize, (Ix(self.mb_h) * 4).0 as isize);
         let get = |bx: isize, by: isize| -> MvNeighbor {
-            // Index from `geom`-bounded parts (H-05): out of line, this closure
-            // cannot see the bounds of the captured `w4`.
-            use crate::{geom, MAX_MB_DIM};
-            let gidx = || {
-                geom(by as usize, MAX_MB_DIM * 4) * geom(w4 as usize, MAX_MB_DIM * 4)
-                    + geom(bx as usize, MAX_MB_DIM * 4)
-            };
+            // Only evaluated once both coordinates are known to lie in the grid.
+            let gidx = || (Ix(by as usize) * w4 as usize + bx as usize).0;
             if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[gidx()] {
                 MvNeighbor::NONE
             } else {
@@ -3026,11 +3036,13 @@ impl FrameEncoder {
                 }
             }
         };
-        let a = get(pbx - 1, pby);
-        let b = get(pbx, pby - 1);
-        let mut c = get(pbx + pwb, pby - 1);
+        // Block coordinates: far inside `isize`.
+        let (left, above) = (pbx.wrapping_sub(1), pby.wrapping_sub(1));
+        let a = get(left, pby);
+        let b = get(pbx, above);
+        let mut c = get(pbx.wrapping_add(pwb), above);
         if !c.available {
-            c = get(pbx - 1, pby - 1); // D fallback
+            c = get(left, above); // D fallback
         }
         [a, b, c]
     }
@@ -3047,20 +3059,15 @@ impl FrameEncoder {
         pwb: isize,
         list: usize,
     ) -> [MvNeighbor; 3] {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
+        let (w4, h4) = ((Ix(self.mb_w) * 4).0 as isize, (Ix(self.mb_h) * 4).0 as isize);
         let (mvg, refg): (&[(i16, i16)], &[i8]) = if list == 0 {
             (&self.mv_y, &self.ref_idx_y)
         } else {
             (&self.mv1_y, &self.ref_idx1_y)
         };
         let get = |bx: isize, by: isize| -> MvNeighbor {
-            // Index from `geom`-bounded parts (H-05): out of line, this closure
-            // cannot see the bounds of the captured `w4`.
-            use crate::{geom, MAX_MB_DIM};
-            let gidx = || {
-                geom(by as usize, MAX_MB_DIM * 4) * geom(w4 as usize, MAX_MB_DIM * 4)
-                    + geom(bx as usize, MAX_MB_DIM * 4)
-            };
+            // Only evaluated once both coordinates are known to lie in the grid.
+            let gidx = || (Ix(by as usize) * w4 as usize + bx as usize).0;
             if bx < 0 || by < 0 || bx >= w4 || by >= h4 || !self.coded_y[gidx()] {
                 MvNeighbor::NONE
             } else {
@@ -3072,11 +3079,13 @@ impl FrameEncoder {
                 }
             }
         };
-        let a = get(pbx - 1, pby);
-        let b = get(pbx, pby - 1);
-        let mut c = get(pbx + pwb, pby - 1);
+        // Block coordinates: far inside `isize`.
+        let (left, above) = (pbx.wrapping_sub(1), pby.wrapping_sub(1));
+        let a = get(left, pby);
+        let b = get(pbx, above);
+        let mut c = get(pbx.wrapping_add(pwb), above);
         if !c.available {
-            c = get(pbx - 1, pby - 1); // D fallback
+            c = get(left, above); // D fallback
         }
         [a, b, c]
     }
@@ -3118,18 +3127,19 @@ impl FrameEncoder {
         let _ = sa_on;
         #[cfg(feature = "profile")]
         let _site = rusty_h264_common::inter::mcstats::SiteTag::new(2);
-        let ch = self.mb_h * 16;
+        let ch = (Ix(self.mb_h) * 16).0;
         let cw = self.cw;
+        // (Frame positions and vectors, both below 2^30: see `mv_add`.)
         let (ix0, iy0) = (
-            lx as isize + (mv.0 >> 2) as isize,
-            ly as isize + (mv.1 >> 2) as isize,
+            (Ex(lx as isize) + (mv.0 >> 2) as isize).0,
+            (Ex(ly as isize) + (mv.1 >> 2) as isize).0,
         );
         let interior_fullpel = mv.0 & 3 == 0
             && mv.1 & 3 == 0
             && ix0 >= 0
             && iy0 >= 0
-            && ix0 + rw as isize <= cw as isize
-            && iy0 + rh as isize <= ch as isize;
+            && (Ex(ix0) + rw as isize).0 <= cw as isize
+            && (Ex(iy0) + rh as isize).0 <= ch as isize;
         #[cfg(feature = "profile")]
         {
             let fullpel = mv.0 & 3 == 0 && mv.1 & 3 == 0;
@@ -3214,21 +3224,22 @@ impl FrameEncoder {
     ) -> i64 {
         #[cfg(feature = "profile")]
         let _site = rusty_h264_common::inter::mcstats::SiteTag::new(2);
-        let ch = self.mb_h * 16;
+        let ch = (Ix(self.mb_h) * 16).0;
         let cw = self.cw;
+        // (Frame positions and vectors, both below 2^30: see `mv_add`.)
         let (ix0, iy0) = (
-            lx as isize + (mv.0 >> 2) as isize,
-            ly as isize + (mv.1 >> 2) as isize,
+            (Ex(lx as isize) + (mv.0 >> 2) as isize).0,
+            (Ex(ly as isize) + (mv.1 >> 2) as isize).0,
         );
         let interior_fullpel = mv.0 & 3 == 0
             && mv.1 & 3 == 0
             && ix0 >= 0
             && iy0 >= 0
-            && ix0 + rw as isize <= cw as isize
-            && iy0 + rh as isize <= ch as isize;
+            && (Ex(ix0) + rw as isize).0 <= cw as isize
+            && (Ex(iy0) + rh as isize).0 <= ch as isize;
         if interior_fullpel {
             let (rx0, ry0) = (ix0 as usize, iy0 as usize);
-            return sad_strided(src_row, cw, &reference.y[ry0 * cw + rx0..], cw, rw, rh);
+            return sad_strided(src_row, cw, &reference.y[(Ix(ry0) * cw + rx0).0..], cw, rw, rh);
         }
         if let Some(hp) = hp {
             if hr_on {
@@ -3288,16 +3299,17 @@ impl FrameEncoder {
         let _site = rusty_h264_common::inter::mcstats::SiteTag::new(2);
         let ch = self.mb_h * 16;
         let cw = self.cw;
+        // (Frame positions and vectors, both below 2^30: see `mv_add`.)
         let (ix0, iy0) = (
-            lx as isize + (mv.0 >> 2) as isize,
-            ly as isize + (mv.1 >> 2) as isize,
+            (Ex(lx as isize) + (mv.0 >> 2) as isize).0,
+            (Ex(ly as isize) + (mv.1 >> 2) as isize).0,
         );
         let interior_fullpel = mv.0 & 3 == 0
             && mv.1 & 3 == 0
             && ix0 >= 0
             && iy0 >= 0
-            && ix0 + rw as isize <= cw as isize
-            && iy0 + rh as isize <= ch as isize;
+            && (Ex(ix0) + rw as isize).0 <= cw as isize
+            && (Ex(iy0) + rh as isize).0 <= ch as isize;
         // Full-pel interior 16×16: openh264's `psadbw` SAD of the aligned source vs
         // the (movdqu) reference block. SAD is exact, so this is byte-identical to the
         // scalar path — a pure ME speedup (~2.4× the kernel).
@@ -3377,26 +3389,16 @@ impl FrameEncoder {
         mv0: (i32, i32),
         mv1: (i32, i32),
     ) -> i64 {
-        let ch = self.mb_h * 16;
+        let ch = (Ix(self.mb_h) * 16).0;
         let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
         mc_luma(&l0.y, self.cw, ch, lx, ly, rw, rh, mv0.0, mv0.1, &mut a);
         mc_luma(&l1.y, self.cw, ch, lx, ly, rw, rh, mv1.0, mv1.1, &mut b);
         let mut avg = [0u8; 256];
         bi_blend_into(&mut avg, &a, &b, rw, rh, self.bi_w);
         if self.fast && !self.mb_use_satd {
-            let mut sad = 0u32;
-            for dy in 0..rh {
-                let s = &sy[(ly + dy) * self.cw + lx..][..rw];
-                let p = &avg[dy * rw..][..rw];
-                sad += s
-                    .iter()
-                    .zip(p)
-                    .map(|(&x, &y)| x.abs_diff(y) as u32)
-                    .sum::<u32>();
-            }
-            sad as i64
+            sad_strided(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, &avg[..], rw, rw, rh)
         } else {
-            satd_px(&sy[ly * self.cw + lx..], self.cw, &avg, rw, rw, rh)
+            satd_px(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, &avg, rw, rw, rh)
         }
     }
 
@@ -3425,19 +3427,9 @@ impl FrameEncoder {
         let mut avg = [0u8; 256];
         bi_blend_into(&mut avg, &a, &b, 16, 16, self.bi_w);
         if self.fast && !self.mb_use_satd {
-            let mut sad = 0u32;
-            for dy in 0..16 {
-                let s = &sy[(ly + dy) * self.cw + lx..][..16];
-                let p = &avg[dy * 16..][..16];
-                sad += s
-                    .iter()
-                    .zip(p)
-                    .map(|(&x, &y)| x.abs_diff(y) as u32)
-                    .sum::<u32>();
-            }
-            sad as i64
+            sad_strided(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, &avg[..], 16, 16, 16)
         } else {
-            satd_px(&sy[ly * self.cw + lx..], self.cw, &avg, 16, 16, 16)
+            satd_px(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, &avg, 16, 16, 16)
         }
     }
 
@@ -3446,19 +3438,9 @@ impl FrameEncoder {
     /// on the same scale as the per-list search J so they compare directly.
     fn pred_dist(&self, sy: &[u8], lx: usize, ly: usize, pred: &[u8; 256]) -> i64 {
         if self.fast && !self.mb_use_satd {
-            let mut sad = 0u32;
-            for dy in 0..16 {
-                let s = &sy[(ly + dy) * self.cw + lx..][..16];
-                let p = &pred[dy * 16..][..16];
-                sad += s
-                    .iter()
-                    .zip(p)
-                    .map(|(&a, &b)| a.abs_diff(b) as u32)
-                    .sum::<u32>();
-            }
-            sad as i64
+            sad_strided(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, &pred[..], 16, 16, 16)
         } else {
-            satd_px(&sy[ly * self.cw + lx..], self.cw, pred, 16, 16, 16)
+            satd_px(&sy[(Ix(ly) * self.cw + lx).0..], self.cw, pred, 16, 16, 16)
         }
     }
 
@@ -3470,7 +3452,7 @@ impl FrameEncoder {
         if l1.w4 == 0 {
             return false;
         }
-        let idx = by * l1.w4 + bx;
+        let idx = (Ix(by) * l1.w4 + bx).0;
         if idx >= l1.ref_idx.len() {
             return false;
         }
@@ -3610,8 +3592,8 @@ impl FrameEncoder {
     ) {
         #[cfg(feature = "profile")]
         let _site = rusty_h264_common::inter::mcstats::SiteTag::new(4);
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
-        let (px, py) = (mb_x * 16, mb_y * 16);
+        let (ch, cch) = ((Ix(self.mb_h) * 16).0, (Ix(self.mb_h) * 8).0);
+        let (px, py) = ((Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0);
         let mc16 = |r: &crate::RefFrame, mv: (i32, i32), out: &mut [u8; 256]| {
             if !self.fast
                 && bdirect_planes_enabled()
@@ -3640,7 +3622,7 @@ impl FrameEncoder {
             (true, false) => mc16(l0, m0, pred_y),
             _ => mc16(l1, m1, pred_y),
         }
-        let (cpx, cpy) = (mb_x * 8, mb_y * 8);
+        let (cpx, cpy) = ((Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0);
         for c in 0..2 {
             let (r0, r1) = if c == 0 {
                 (&l0.u, &l1.u)
@@ -3726,17 +3708,16 @@ impl FrameEncoder {
         // `col_block` mapping, spec 8.4.1.2.1. So colZero and the motion are per
         // QUADRANT (V1 brick 1: evaluated once, not 4x).
         let mut qm = [((0i32, 0i32), (0i32, 0i32)); 4];
-        for (q, slot) in qm.iter_mut().enumerate() {
+        for q in 0..4usize {
             let (qx, qy) = (q & 1, q >> 1);
-            let (czx, czy) = (qx * 3, qy * 3);
-            let cz = !direct_zero && self.col_zero(l1, mb_x * 4 + czx, mb_y * 4 + czy);
+            let (czx, czy) = (qx | qx << 1, qy | qy << 1); // 0 or 3
+            let cz = !direct_zero && self.col_zero(l1, (Ix(mb_x) * 4 + czx).0, (Ix(mb_y) * 4 + czy).0);
             let m0 = if refi0 == 0 && cz { (0, 0) } else { mv0 };
             let m1 = if refi1 == 0 && cz { (0, 0) } else { mv1 };
-            *slot = (m0, m1);
-            for sby in qy * 2..qy * 2 + 2 {
-                for sbx in qx * 2..qx * 2 + 2 {
-                    motion[sby * 4 + sbx] = (refi0, m0, refi1, m1);
-                }
+            qm[q] = (m0, m1);
+            let first = qy << 3 | qx << 1; // the quadrant's top-left block of the 4x4 grid
+            for k in [0, 1, 4, 5] {
+                motion[first | k] = (refi0, m0, refi1, m1);
             }
         }
         // V1 brick 2: all four quadrants with the SAME motion (the common case:
@@ -3774,11 +3755,11 @@ impl FrameEncoder {
         mb_y: usize,
         motion: &[(i32, (i32, i32), i32, (i32, i32)); 16],
     ) {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         for sby in 0..4 {
             for sbx in 0..4 {
                 let (refi0, m0, refi1, m1) = motion[sby * 4 + sbx];
-                let idx = (mb_y * 4 + sby) * w4 + (mb_x * 4 + sbx);
+                let idx = ((Ix(mb_y) * 4 + sby) * w4 + (Ix(mb_x) * 4 + sbx)).0;
                 self.inter_y[idx] = true;
                 self.coded_y[idx] = true;
                 self.mv_y[idx] = nmv(m0);
@@ -3807,6 +3788,30 @@ impl FrameEncoder {
         self.mc_satd_hp(reference, None, false, false, src_row, lx, ly, rw, rh, mv)
     }
 
+    /// The distortion [`motion_search_fast`](Self::motion_search_fast) gives a vector its
+    /// full-pel plane cannot serve. Out of line, so that the search's own pricing stays
+    /// small enough to inline.
+    #[cfg(all(accel_x86, not(feature = "profile")))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dist_frac<const SAD: bool>(
+        &self,
+        reference: &crate::RefFrame,
+        sy: &[u8],
+        lx: usize,
+        ly: usize,
+        rw: usize,
+        rh: usize,
+        mv: (i32, i32),
+    ) -> i64 {
+        if SAD {
+            self.mc_sad(reference, sy, lx, ly, rw, rh, mv)
+        } else {
+            let src_row = &sy[(Ix(ly) * self.cw + lx).0..];
+            self.mc_satd_frac(reference, src_row, lx, ly, rw, rh, mv)
+        }
+    }
+
     /// The fast preset's whole [`motion_search`](Self::motion_search): seeds, snap
     /// and the two-rung full-pel diamond, with the same candidates in the same order
     /// under the same strict comparisons. `SAD` is `use_sad` there. Everything the
@@ -3826,8 +3831,8 @@ impl FrameEncoder {
         predictors: &[(i32, i32)],
         lambda_me: f64,
     ) -> Option<((i32, i32), i64)> {
-        let (cw, ch) = (self.cw, self.mb_h * 16);
-        let src_row = &sy[ly * cw + lx..];
+        let (cw, ch) = (self.cw, (Ix(self.mb_h) * 16).0);
+        let src_row = &sy[(Ix(ly) * cw + lx).0..];
         let mut tr = rusty_h264_accel::SatdSource::new(rw, rh);
         if !SAD {
             tr.load(src_row, cw);
@@ -3861,19 +3866,18 @@ impl FrameEncoder {
             }
         };
         let rate = |mv: (i32, i32)| -> i64 {
-            (lam_r * (bits(mv.0 - center.0) + bits(mv.1 - center.1)) as f64) as i64
+            (lam_r * axis_bits(bits, mv, center) as f64) as i64
         };
         // As `cost_lt` in the shared search: exact below `lim`, else some value >= it.
         let cost_lt = |mv: (i32, i32), lim: i64| -> i64 {
             let dist = match fp.eval(mv) {
                 Some(d) => d as i64,
-                None if SAD => self.mc_sad(reference, sy, lx, ly, rw, rh, mv),
-                None => self.mc_satd_frac(reference, src_row, lx, ly, rw, rh, mv),
+                None => self.dist_frac::<SAD>(reference, sy, lx, ly, rw, rh, mv),
             };
             if dist >= lim {
                 return dist;
             }
-            dist + rate(mv)
+            (Ex(dist) + rate(mv)).0 // as `priced`
         };
         let mut best = (0, 0);
         let mut best_c = cost_lt(best, i64::MAX);
@@ -3891,13 +3895,13 @@ impl FrameEncoder {
         let (seed_mv, seed_c) = (best, best_c);
         if self.me_snap && (best.0 | best.1) & 3 != 0 {
             best = (
-                (best.0 + 2).div_euclid(4) * 4,
-                (best.1 + 2).div_euclid(4) * 4,
+                best.0.wrapping_add(2) & !3, // the nearest multiple of 4
+                best.1.wrapping_add(2) & !3,
             );
             best_c = cost_lt(best, i64::MAX);
         }
         for step in [16, 4] {
-            let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+            let ring = cross(step);
             loop {
                 let mut improved = false;
                 // The four points around the centre share one pass over the source
@@ -3908,25 +3912,26 @@ impl FrameEncoder {
                 let mut rest = 0;
                 if let Some(d) = fp.ring(best, step, best_c.min(u32::MAX as i64) as u32) {
                     rest = 4;
-                    for (i, (&(dx, dy), &d)) in ring.iter().zip(&d).enumerate() {
+                    for i in 0..4 {
+                        let ((dx, dy), d) = (ring[i], d[i]);
                         if d as i64 >= best_c {
                             continue;
                         }
-                        let c = (best.0 + dx, best.1 + dy);
-                        let cc = d as i64 + rate(c);
+                        let c = mv_add(best, (dx, dy));
+                        let cc = (Ex(d as i64) + rate(c)).0; // as `priced`
                         if cc < best_c {
                             best_c = cc;
                             best = c;
                             improved = true;
                             // The point opposite the step just taken is the old
                             // centre, which has already lost.
-                            rest = (i + 2) & !1;
+                            rest = (i & 2) + 2; // 2 or 4
                             break;
                         }
                     }
                 }
                 for &(dx, dy) in &ring[rest..] {
-                    let c = (best.0 + dx, best.1 + dy);
+                    let c = mv_add(best, (dx, dy));
                     let cc = cost_lt(c, best_c);
                     if cc < best_c {
                         best_c = cc;
@@ -3974,6 +3979,7 @@ impl FrameEncoder {
         // refinement must beat is priced by the same closure as every candidate.
         start: Option<(i32, i32)>,
     ) -> ((i32, i32), i64) {
+        let lambda_me = if lambda_me > LAMBDA_MAX { LAMBDA_MAX } else { lambda_me };
         // The fast preset has its own body; the census build keeps this one, whose
         // instruments count its candidates.
         #[cfg(all(accel_x86, not(feature = "profile")))]
@@ -4073,7 +4079,7 @@ impl FrameEncoder {
         // for any reference a search touches — hoisting the get_or_init here does not
         // build planes a lazy path would have avoided.
         let hp: Option<&rusty_h264_common::inter::HpelPlanes> = if !self.fast {
-            Some(reference.hpel(cw, self.mb_h * 16))
+            Some(reference.hpel(cw, (Ix(self.mb_h) * 16).0))
         } else {
             None
         };
@@ -4081,7 +4087,7 @@ impl FrameEncoder {
         // A3 gate, hoisted with the rest (`RFF_HPEL_REF=0` restores the FULL pre-C/A3
         // copy path, so the fused kernel rides the same master anchor).
         let sa_on = cfg!(accel_x86) && hr_on && satd_avg_enabled();
-        let src_row = &sy[ly * cw + lx..];
+        let src_row = &sy[(Ix(ly) * cw + lx).0..];
         // H-14 R3: the MeCtx fast evaluator — ONE geometry validation per search,
         // then per-eval integer bounds + direct kernel (collects the measured
         // ~23 ns/eval dispatch chain). Values are exactly the safe path's, so a
@@ -4142,8 +4148,8 @@ impl FrameEncoder {
             if dist >= lim {
                 return dist;
             }
-            let rate = mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-            dist + (lam_r * rate as f64) as i64
+            let rate = axis_bits(mvbits, mv, center);
+            priced(dist, lam_r, rate)
         };
         let cost = |mv: (i32, i32)| cost_lt(mv, i64::MAX);
         // B2's full-pel-phase cost: SAD distortion, λ scaled to the SAD domain
@@ -4158,8 +4164,8 @@ impl FrameEncoder {
             if dist >= lim {
                 return dist;
             }
-            let rate = mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-            dist + (lam_fp * rate as f64) as i64
+            let rate = axis_bits(mvbits, mv, center);
+            priced(dist, lam_fp, rate)
         };
         let cost_fp = |mv: (i32, i32)| cost_fp_lt(mv, i64::MAX);
         // Seed from (0,0) and each predictor; keep the cheapest.
@@ -4189,8 +4195,8 @@ impl FrameEncoder {
         let (seed_mv, mut seed_c) = (best, best_c);
         if !refine_only && self.me_snap && (best.0 & 3 != 0 || best.1 & 3 != 0) {
             let snapped = (
-                (best.0 + 2).div_euclid(4) * 4,
-                (best.1 + 2).div_euclid(4) * 4,
+                best.0.wrapping_add(2) & !3, // the nearest multiple of 4
+                best.1.wrapping_add(2) & !3,
             );
             best_c = cost_fp(snapped);
             best = snapped;
@@ -4241,7 +4247,7 @@ impl FrameEncoder {
             && me_fc_enabled()
             && matches!((rw, rh), (16, 16) | (16, 8) | (8, 16) | (8, 8));
         #[cfg_attr(not(accel_x86), allow(unused_variables))] // consumed by accel_x86-only blocks
-        let ch_px = self.mb_h as isize * 16;
+        let ch_px = (Ix(self.mb_h) * 16).0 as isize;
         // The four points around a full-pel centre in one pass over the source block, in
         // the distortion this phase prices in. It reads the PADDED full-pel plane, whose
         // border repeats the picture's edge samples as a clamped read does, so rings that
@@ -4291,15 +4297,16 @@ impl FrameEncoder {
                 #[cfg(accel_x86)]
                 if fc && best.0 & 3 == 0 && best.1 & 3 == 0 {
                     // All four candidates full-pel; interior iff the ±step box is.
+                    // (Frame positions and vectors, both below 2^30: see `mv_add`.)
                     let s = (step >> 2) as isize;
                     let (bx, by) = (
-                        lx as isize + (best.0 >> 2) as isize,
-                        ly as isize + (best.1 >> 2) as isize,
+                        Ex(lx as isize) + (best.0 >> 2) as isize,
+                        Ex(ly as isize) + (best.1 >> 2) as isize,
                     );
-                    if bx - s >= 0
-                        && by - s >= 0
-                        && bx + s + rw as isize <= cw as isize
-                        && by + s + rh as isize <= ch_px
+                    if (bx - s).0 >= 0
+                        && (by - s).0 >= 0
+                        && (bx + s + rw as isize).0 <= cw as isize
+                        && (by + s + rh as isize).0 <= ch_px
                     {
                         // Every shape is batched. (8-wide ones once measured slower
                         // batched than one by one, with a kernel that left half of each
@@ -4309,16 +4316,17 @@ impl FrameEncoder {
                         let batch = ring_dist(best, step, best_c);
                         let lam = if rw == 16 { lam_fp } else { lam_ring };
                         {
-                            let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+                            let ring = cross(step);
                             let (mut bi, mut bc) = (usize::MAX, best_c);
-                            for (i, &(dx, dy)) in ring.iter().enumerate() {
-                                let mv = (best.0 + dx, best.1 + dy);
+                            for i in 0..4 {
+                                let (dx, dy) = ring[i];
+                                let mv = mv_add(best, (dx, dy));
                                 let cc = match batch {
                                     Some(sads) if sads[i] as i64 >= bc => sads[i] as i64,
                                     Some(sads) => {
                                         let rate =
-                                            mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        sads[i] as i64 + (lam * rate as f64) as i64
+                                            axis_bits(mvbits, mv, center);
+                                        priced(sads[i] as i64, lam, rate)
                                     }
                                     None => cost_fp_lt(mv, bc),
                                 };
@@ -4333,7 +4341,7 @@ impl FrameEncoder {
                                 break;
                             }
                             best_c = bc;
-                            best = (best.0 + ring[bi].0, best.1 + ring[bi].1);
+                            best = mv_add(best, (ring[bi].0, ring[bi].1));
                             #[cfg(feature = "profile")]
                             diastats::imp(_si);
                             continue;
@@ -4341,7 +4349,7 @@ impl FrameEncoder {
                     }
                 }
                 let mut improved = false;
-                let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+                let ring = cross(step);
                 #[cfg_attr(not(accel_x86), allow(unused_mut))]
                 let mut from = 0;
                 // This walk moves its centre at the first improvement. A batch around the
@@ -4350,20 +4358,21 @@ impl FrameEncoder {
                 #[cfg(accel_x86)]
                 if let Some(d) = ring_dist(best, step, best_c) {
                     from = 4;
-                    for (i, &(dx, dy)) in ring.iter().enumerate() {
+                    for i in 0..4 {
+                        let (dx, dy) = ring[i];
                         #[cfg(feature = "profile")]
                         diastats::ev(_si);
                         if d[i] as i64 >= best_c {
                             continue;
                         }
-                        let c = (best.0 + dx, best.1 + dy);
-                        let rate = mvbits(c.0 - center.0) + mvbits(c.1 - center.1);
-                        let cc = d[i] as i64 + (lam_ring * rate as f64) as i64;
+                        let c = mv_add(best, (dx, dy));
+                        let rate = axis_bits(mvbits, c, center);
+                        let cc = priced(d[i] as i64, lam_ring, rate);
                         if cc < best_c {
                             best_c = cc;
                             best = c;
                             improved = true;
-                            from = i + 1;
+                            from = i.wrapping_add(1);
                             #[cfg(feature = "profile")]
                             diastats::imp(_si);
                             break;
@@ -4371,7 +4380,7 @@ impl FrameEncoder {
                     }
                 }
                 for &(dx, dy) in &ring[from..] {
-                    let c = (best.0 + dx, best.1 + dy);
+                    let c = mv_add(best, (dx, dy));
                     let cc = cost_fp_lt(c, best_c);
                     #[cfg(feature = "profile")]
                     diastats::ev(_si);
@@ -4453,7 +4462,7 @@ impl FrameEncoder {
             // its distortion is recoverable EXACTLY by subtraction — the extra
             // full SATD kernel call per search was pure recompute (the
             // codec-eliminate-redundancy "return the already-computed value").
-            let rate_b = mvbits(best.0 - center.0) + mvbits(best.1 - center.1);
+            let rate_b = axis_bits(mvbits, best, center);
             let dist = best_c - (lambda_me * rate_b as f64) as i64;
             if dist / (rw * rh).max(1) as i64 > self.me_rescue {
                 // FINE ±16 step-2 grid + ±1 refine — recover the true minimum the
@@ -4538,9 +4547,9 @@ impl FrameEncoder {
                     let n = (r + 1) as usize; // r in 0..=32 (the `batched` guard)
                     let (mut rx, mut ry) = ([0u32; 33], [0u32; 33]);
                     for i in 0..n {
-                        let d = -r + 2 * i as i32;
-                        rx[i] = mvbits(cx + d * 4 - center.0);
-                        ry[i] = mvbits(cy + d * 4 - center.1);
+                        let d = (Ex((i as i32) << 1) - r).0;
+                        rx[i] = mvbits((Ex(d) * 4 + cx - center.0).0);
+                        ry[i] = mvbits((Ex(d) * 4 + cy - center.1).0);
                     }
                     let (mut nx, mut xx, mut ny, mut xy) = (u32::MAX, 0u32, u32::MAX, 0u32);
                     for i in 0..n {
@@ -4571,7 +4580,7 @@ impl FrameEncoder {
                         let mut lb = rusty_h264_accel::GridBounds::new(g);
                         if g.bounds(&mut lb) {
                             pruned = true;
-                            let rate = |i: usize, j: usize| (lam * (rx[i] + ry[j]) as f64) as i64;
+                            let rate = |i: usize, j: usize| (lam * (Ex(rx[i]) + ry[j]).0 as f64) as i64;
                             let price = |i: usize, j: usize| 2 * g.at(i, j) as i64 + rate(i, j);
                             let mv = |i: usize, j: usize| {
                                 (cx + (2 * i as i32 - r) * 4, cy + (2 * j as i32 - r) * 4)
@@ -4582,9 +4591,9 @@ impl FrameEncoder {
                             let cap = price(i0, j0);
                             for (j, &ryj) in ry[..n].iter().enumerate() {
                                 // The cheapest rate of the row.
-                                let rmin = (lam * (nx + ryj) as f64) as i64;
+                                let rmin = (lam * (Ex(nx) + ryj).0 as f64) as i64;
                                 let live = |best_c: i64| -> u32 {
-                                    let room = cap.min(best_c - 1) - rmin;
+                                    let room = (Ex(cap.min(best_c.wrapping_sub(1))) - rmin).0;
                                     if room < 0 {
                                         return 0;
                                     }
@@ -4604,7 +4613,7 @@ impl FrameEncoder {
                                     for (k, &(i, j)) in queue.iter().enumerate() {
                                         let cc = match &d {
                                             Some(d) if d[k] as i64 >= best_c => continue,
-                                            Some(d) => d[k] as i64 + rate(i, j),
+                                            Some(d) => (Ex(d[k] as i64) + rate(i, j)).0,
                                             None => price(i, j),
                                         };
                                         if cc < best_c {
@@ -4688,7 +4697,7 @@ impl FrameEncoder {
                         if (dx, dy) == (0, 0) && mvk == 0 {
                             continue;
                         }
-                        let c = (best.0 + dx * 4, best.1 + dy * 4);
+                        let c = mv_add(best, (dx * 4, dy * 4));
                         let cc = cost_lt(c, best_c);
                         if cc < best_c {
                             best_c = cc;
@@ -4732,7 +4741,7 @@ impl FrameEncoder {
             let mut oc = i64::MAX;
             for gy in -24i32..=24 {
                 for gx in -24i32..=24 {
-                    let c = (center.0 + gx * 4, center.1 + gy * 4);
+                    let c = mv_add(center, (gx * 4, gy * 4));
                     let cc = cost(c);
                     if cc < oc {
                         oc = cc;
@@ -4757,7 +4766,7 @@ impl FrameEncoder {
             let mut oc_sp = oc;
             for dy in -3i32..=3 {
                 for dx in -3i32..=3 {
-                    let c = (fullpel_best.0 + dx, fullpel_best.1 + dy);
+                    let c = mv_add(fullpel_best, (dx, dy));
                     let cc = cost(c);
                     if cc < oc_sp {
                         oc_sp = cc;
@@ -4891,17 +4900,18 @@ impl FrameEncoder {
             // seed's own fractional lattice, so a single 8-point pass can leave
             // precision behind. Walk it until it stops improving to compensate —
             // the snap is what pays for the extra probes.
+            let back = step.wrapping_neg(); // `step` is 1 or 2
             let ring8 = [
                 (step, 0),
-                (-step, 0),
+                (back, 0),
                 (0, step),
-                (0, -step),
+                (0, back),
                 (step, step),
-                (-step, -step),
-                (step, -step),
-                (-step, step),
+                (back, back),
+                (step, back),
+                (back, step),
             ];
-            let ring4 = [(step, 0), (-step, 0), (0, step), (0, -step)];
+            let ring4 = cross(step);
             let ring: &[(i32, i32)] = if pat & 1 != 0 { &ring4 } else { &ring8 };
             let mut _iter = 0u32;
             loop {
@@ -4915,7 +4925,7 @@ impl FrameEncoder {
                 // centre's phase; two `satd_avg_x4` calls cover the ring.
                 #[cfg(accel_x86)]
                 if sp_fc && step == 1 && pat & 1 == 0 {
-                    _iter += 1;
+                    _iter = _iter.wrapping_add(1);
                     let hp8 = hp.expect("sp_fc implies non-fast, which resolves hp");
                     let ring8 = [
                         (1, 0),
@@ -4968,7 +4978,7 @@ impl FrameEncoder {
                             let (mut bi, mut bc) = (usize::MAX, best_c);
                             for i in 0..8 {
                                 let (dx, dy) = ring8[i];
-                                let mv = (best.0 + dx, best.1 + dy);
+                                let mv = mv_add(best, (dx, dy));
                                 let batched = match (&ax, &di) {
                                     (Some(ax), _) if i < 4 => Some(ax[i] as i64),
                                     (_, Some(di)) if i >= 4 => Some(di[i - 4] as i64),
@@ -4978,12 +4988,12 @@ impl FrameEncoder {
                                     Some(d) if d >= bc => d,
                                     Some(d) => {
                                         let rate =
-                                            mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        d + (lambda_me * rate as f64) as i64
+                                            axis_bits(mvbits, mv, center);
+                                        priced(d, lambda_me, rate)
                                     }
                                     None => cost_lt(mv, bc),
                                 };
-                                hv_evals += 1;
+                                hv_evals = hv_evals.wrapping_add(1);
                                 if cc < bc {
                                     bc = cc;
                                     bi = i;
@@ -4999,13 +5009,13 @@ impl FrameEncoder {
                             {
                                 if bi != usize::MAX {
                                     best_c = bc;
-                                    best = (best.0 + ring8[bi].0, best.1 + ring8[bi].1);
+                                    best = mv_add(best, (ring8[bi].0, ring8[bi].1));
                                     hv_to_best = hv_evals;
                                 }
                                 break;
                             }
                             best_c = bc;
-                            best = (best.0 + ring8[bi].0, best.1 + ring8[bi].1);
+                            best = mv_add(best, (ring8[bi].0, ring8[bi].1));
                             hv_to_best = hv_evals;
                             continue;
                         }
@@ -5014,7 +5024,7 @@ impl FrameEncoder {
                 }
                 #[cfg(accel_x86)]
                 if sp_fc && step == 2 && best.0 & 3 == 0 && best.1 & 3 == 0 && pat & 1 == 0 {
-                    _iter += 1;
+                    _iter = _iter.wrapping_add(1);
                     let hp8 = hp.expect("sp_fc implies non-fast, which resolves hp");
                     let ring8 = [
                         (step, 0),
@@ -5066,7 +5076,7 @@ impl FrameEncoder {
                             let (mut bi, mut bc) = (usize::MAX, best_c);
                             for i in 0..8 {
                                 let (dx, dy) = ring8[i];
-                                let mv = (best.0 + dx, best.1 + dy);
+                                let mv = mv_add(best, (dx, dy));
                                 let batched = match (&ax, &di) {
                                     (Some(ax), _) if i < 4 => Some(ax[i] as i64),
                                     (_, Some(di)) if i >= 4 => Some(di[i - 4] as i64),
@@ -5076,12 +5086,12 @@ impl FrameEncoder {
                                     Some(d) if d >= bc => d,
                                     Some(d) => {
                                         let rate =
-                                            mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        d + (lambda_me * rate as f64) as i64
+                                            axis_bits(mvbits, mv, center);
+                                        priced(d, lambda_me, rate)
                                     }
                                     None => cost_lt(mv, bc),
                                 };
-                                hv_evals += 1;
+                                hv_evals = hv_evals.wrapping_add(1);
                                 if cc < bc {
                                     bc = cc;
                                     bi = i;
@@ -5097,13 +5107,13 @@ impl FrameEncoder {
                             {
                                 if bi != usize::MAX {
                                     best_c = bc;
-                                    best = (best.0 + ring8[bi].0, best.1 + ring8[bi].1);
+                                    best = mv_add(best, (ring8[bi].0, ring8[bi].1));
                                     hv_to_best = hv_evals;
                                 }
                                 break;
                             }
                             best_c = bc;
-                            best = (best.0 + ring8[bi].0, best.1 + ring8[bi].1);
+                            best = mv_add(best, (ring8[bi].0, ring8[bi].1));
                             hv_to_best = hv_evals;
                             continue;
                         }
@@ -5111,11 +5121,11 @@ impl FrameEncoder {
                     _iter -= 1; // declined — the cascade pass below re-counts it
                 }
                 let mut improved = false;
-                _iter += 1;
+                _iter = _iter.wrapping_add(1);
                 // `_pi` is the ring position for the `profile` census (spstats::ev/imp).
                 #[allow(clippy::unused_enumerate_index)] // index read only under `profile`
                 for (_pi, &(dx, dy)) in ring.iter().enumerate() {
-                    let c = (best.0 + dx, best.1 + dy);
+                    let c = mv_add(best, (dx, dy));
                     let slot = sp_slot(c);
                     let cc = if memo_mv[slot] == c {
                         memo_c[slot]
@@ -5125,7 +5135,7 @@ impl FrameEncoder {
                         memo_c[slot] = v;
                         v
                     };
-                    hv_evals += 1;
+                    hv_evals = hv_evals.wrapping_add(1);
                     // Descent D: which ring POSITION and which ITERATION actually pay?
                     // Same census that showed the diamond's coarse rungs were noise,
                     // aimed at the stage that is now 41% of encode.
@@ -5269,10 +5279,13 @@ impl FrameEncoder {
             for (part, &(rx, ry, rw, rh)) in inter_partitions(mode).iter().enumerate() {
                 let (refi, mv) = parts[part];
                 let reference = &refs[refi as usize];
-                let (pbx, pby) = ((mb_x * 4 + rx / 4) as isize, (mb_y * 4 + ry / 4) as isize);
+                let (pbx, pby) = (
+                    (Ix(mb_x) * 4 + rx / 4).0 as isize,
+                    (Ix(mb_y) * 4 + ry / 4).0 as isize,
+                );
                 let [a, b, c] = self.mv_neighbors_block(pbx, pby, (rw / 4) as isize);
                 let pmv = predict_partition_mv(mode, part, a, b, c, refi);
-                mvds[n_mvd] = (mv.0 - pmv.0, mv.1 - pmv.1);
+                mvds[n_mvd] = mv_sub(mv, pmv);
                 n_mvd += 1;
                 for by in ry / 4..ry / 4 + rh / 4 {
                     let d = (mb_y * 4 + by) * w4 + mb_x * 4 + rx / 4;
@@ -5329,8 +5342,8 @@ impl FrameEncoder {
                             rc,
                             self.ccw,
                             cch,
-                            mb_x * 8,
-                            mb_y * 8,
+                            (Ix(mb_x) * 8).0,
+                            (Ix(mb_y) * 8).0,
                             8,
                             8,
                             mv.0,
@@ -5343,8 +5356,8 @@ impl FrameEncoder {
                             rc,
                             self.ccw,
                             cch,
-                            mb_x * 8 + crx,
-                            mb_y * 8 + cry,
+                            (Ix(mb_x) * 8 + crx).0,
+                            (Ix(mb_y) * 8 + cry).0,
                             crw,
                             crh,
                             mv.0,
@@ -5442,7 +5455,7 @@ impl FrameEncoder {
                 if dl.iter().any(|&v| v != 0) {
                     any_dc = true;
                 }
-                c_recon_dc[c] = inverse_quant_chroma_dc(&dl, qpc);
+                c_recon_dc[c] = inverse_quant_chroma_dc8(&dl, qpc);
                 c_dc_levels[c] = dl;
             }
             let cbp_chroma: u32 = if any_ac {
@@ -5643,8 +5656,8 @@ impl FrameEncoder {
         let _site = rusty_h264_common::inter::mcstats::SiteTag::new(1);
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EncInterCode);
         let (qp, qpc) = (self.qp, self.qpc);
-        let w4 = self.mb_w * 4;
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let (ch, cch) = ((Ix(self.mb_h) * 16).0, (Ix(self.mb_h) * 8).0);
 
         // ---- per-partition motion compensation + MV prediction ----
         let mut pred_y = [0u8; 256];
@@ -5674,7 +5687,10 @@ impl FrameEncoder {
             for (part, &(rx, ry, rw, rh)) in rects.iter().enumerate() {
                 let (pred, mv0, mv1) = b.parts2[part];
                 let (u0, u1) = (pred == 1 || pred == 3, pred == 2 || pred == 3);
-                let (pbx, pby) = ((mb_x * 4 + rx / 4) as isize, (mb_y * 4 + ry / 4) as isize);
+                let (pbx, pby) = (
+                    (Ix(mb_x) * 4 + rx / 4).0 as isize,
+                    (Ix(mb_y) * 4 + ry / 4).0 as isize,
+                );
                 if u0 {
                     let [a, c0, c1] = self.mv_neighbors_block_list(pbx, pby, (rw / 4) as isize, 0);
                     let p = predict_partition_mv(b.mvmode, part, a, c0, c1, 0);
@@ -5686,7 +5702,7 @@ impl FrameEncoder {
                     pm[part][1] = (mv1.0 - p.0, mv1.1 - p.1);
                 }
                 // Motion compensation for this rect.
-                let (lx, ly) = (mb_x * 16 + rx, mb_y * 16 + ry);
+                let (lx, ly) = ((Ix(mb_x) * 16 + rx).0, (Ix(mb_y) * 16 + ry).0);
                 let (cx, cy) = (mb_x * 8 + rx / 2, mb_y * 8 + ry / 2);
                 let (cw2, ch2) = (rw / 2, rh / 2);
                 let mut ay = [0u8; 256];
@@ -5715,8 +5731,8 @@ impl FrameEncoder {
                 }
                 for r in 0..rh {
                     for c in 0..rw {
-                        let d = (ry + r) * 16 + rx + c;
-                        let sidx = r * rw + c;
+                        let d = ((Ix(ry) + r) * 16 + rx + c).0;
+                        let sidx = (Ix(r) * rw + c).0;
                         pred_y[d] = match (u0, u1) {
                             (true, true) => bi_blend(ay[sidx] as i32, by_[sidx] as i32, self.bi_w),
                             (true, false) => ay[sidx],
@@ -5727,8 +5743,8 @@ impl FrameEncoder {
                 for cc in 0..2 {
                     for r in 0..ch2 {
                         for c in 0..cw2 {
-                            let d = (ry / 2 + r) * 8 + rx / 2 + c;
-                            let sidx = r * cw2 + c;
+                            let d = ((Ix(ry / 2) + r) * 8 + rx / 2 + c).0;
+                            let sidx = (Ix(r) * cw2 + c).0;
                             c_pred[cc][d] = match (u0, u1) {
                                 (true, true) => {
                                     bi_blend(ac[cc][sidx] as i32, bc[cc][sidx] as i32, self.bi_w)
@@ -5743,7 +5759,7 @@ impl FrameEncoder {
                 let (cmv0, cr0) = (if u0 { mv0 } else { (0, 0) }, if u0 { 0 } else { -1 });
                 let (cmv1, cr1) = (if u1 { mv1 } else { (0, 0) }, if u1 { 0 } else { -1 });
                 for by2 in ry / 4..(ry + rh) / 4 {
-                    let d = (mb_y * 4 + by2) * w4 + mb_x * 4 + rx / 4;
+                    let d = ((Ix(mb_y) * 4 + by2) * w4 + Ix(mb_x) * 4 + rx / 4).0;
                     let n4 = rw / 4;
                     self.inter_y[d..d + n4].fill(true);
                     self.coded_y[d..d + n4].fill(true);
@@ -5897,7 +5913,7 @@ impl FrameEncoder {
             let (cmv0, cr0) = (if use0 { b.mv0 } else { (0, 0) }, if use0 { 0 } else { -1 });
             let (cmv1, cr1) = (if use1 { b.mv1 } else { (0, 0) }, if use1 { 0 } else { -1 });
             for by in 0..4 {
-                let d = (mb_y * 4 + by) * w4 + mb_x * 4;
+                let d = ((Ix(mb_y) * 4 + by) * w4 + Ix(mb_x) * 4).0;
                 self.inter_y[d..d + 4].fill(true);
                 self.coded_y[d..d + 4].fill(true);
                 self.mv_y[d..d + 4].fill(nmv(cmv0));
@@ -5925,7 +5941,7 @@ impl FrameEncoder {
                     let (pbx, pby) = ((mb_x * 4 + px / 4) as isize, (mb_y * 4 + py / 4) as isize);
                     let [a, b, c] = self.mv_neighbors_block(pbx, pby, (srw / 4) as isize);
                     let pmv = predict_mv(a, b, c, refi);
-                    mvds[n_mvd] = (mv.0 - pmv.0, mv.1 - pmv.1);
+                    mvds[n_mvd] = mv_sub(mv, pmv);
                     n_mvd += 1;
                     // Commit BEFORE the next sub-partition predicts (chaining --
                     // exactly the decoder's order).
@@ -5968,8 +5984,8 @@ impl FrameEncoder {
                             rc,
                             self.ccw,
                             cch,
-                            mb_x * 8 + crx,
-                            mb_y * 8 + cry,
+                            (Ix(mb_x) * 8 + crx).0,
+                            (Ix(mb_y) * 8 + cry).0,
                             crw,
                             crh,
                             mv.0,
@@ -5988,15 +6004,18 @@ impl FrameEncoder {
                 let (refi, mv) = parts[part];
                 plan_refs[part] = refi; // per-partition ref_idx_l0 → carried to the CABAC emit
                 let reference = &refs[refi as usize];
-                let (pbx, pby) = ((mb_x * 4 + rx / 4) as isize, (mb_y * 4 + ry / 4) as isize);
+                let (pbx, pby) = (
+                    (Ix(mb_x) * 4 + rx / 4).0 as isize,
+                    (Ix(mb_y) * 4 + ry / 4).0 as isize,
+                );
                 let [a, b, c] = self.mv_neighbors_block(pbx, pby, (rw / 4) as isize);
                 let pmv = predict_partition_mv(mode, part, a, b, c, refi);
-                mvds[n_mvd] = (mv.0 - pmv.0, mv.1 - pmv.1);
+                mvds[n_mvd] = mv_sub(mv, pmv);
                 n_mvd += 1;
                 // Commit this partition's motion so later partitions can predict from it.
                 for by in ry / 4..ry / 4 + rh / 4 {
                     for bx in rx / 4..rx / 4 + rw / 4 {
-                        let idx = (mb_y * 4 + by) * w4 + (mb_x * 4 + bx);
+                        let idx = ((Ix(mb_y) * 4 + by) * w4 + (Ix(mb_x) * 4 + bx)).0;
                         self.mv_y[idx] = nmv(mv);
                         self.inter_y[idx] = true;
                         self.ref_idx_y[idx] = refi as i8;
@@ -6008,8 +6027,8 @@ impl FrameEncoder {
                 if rw == 16 && rh == 16 {
                     self.mc_luma_cached(
                         reference,
-                        mb_x * 16,
-                        mb_y * 16,
+                        (Ix(mb_x) * 16).0,
+                        (Ix(mb_y) * 16).0,
                         16,
                         16,
                         mv.0,
@@ -6020,8 +6039,8 @@ impl FrameEncoder {
                     let mut tmp = [0u8; 256];
                     self.mc_luma_cached(
                         reference,
-                        mb_x * 16 + rx,
-                        mb_y * 16 + ry,
+                        (Ix(mb_x) * 16 + rx).0,
+                        (Ix(mb_y) * 16 + ry).0,
                         rw,
                         rh,
                         mv.0,
@@ -6031,11 +6050,11 @@ impl FrameEncoder {
                     // H-17: const-width row copies (see the v2 twin).
                     if rw == 8 {
                         for dy in 0..rh {
-                            pred_y[(ry + dy) * 16 + rx..][..8].copy_from_slice(&tmp[dy * 8..][..8]);
+                            pred_y[((Ix(ry) + dy) * 16 + rx).0..][..8].copy_from_slice(&tmp[dy * 8..][..8]);
                         }
                     } else {
                         for dy in 0..rh {
-                            pred_y[(ry + dy) * 16 + rx..][..16]
+                            pred_y[((Ix(ry) + dy) * 16 + rx).0..][..16]
                                 .copy_from_slice(&tmp[dy * 16..][..16]);
                         }
                     }
@@ -6050,8 +6069,8 @@ impl FrameEncoder {
                             rc,
                             self.ccw,
                             cch,
-                            mb_x * 8,
-                            mb_y * 8,
+                            (Ix(mb_x) * 8).0,
+                            (Ix(mb_y) * 8).0,
                             8,
                             8,
                             mv.0,
@@ -6064,8 +6083,8 @@ impl FrameEncoder {
                             rc,
                             self.ccw,
                             cch,
-                            mb_x * 8 + crx,
-                            mb_y * 8 + cry,
+                            (Ix(mb_x) * 8 + crx).0,
+                            (Ix(mb_y) * 8 + cry).0,
                             crw,
                             crh,
                             mv.0,
@@ -6075,12 +6094,12 @@ impl FrameEncoder {
                         // H-17: const-width row copies (see the v2 twin).
                         if crw == 4 {
                             for dy in 0..crh {
-                                c_pred[cc][(cry + dy) * 8 + crx..][..4]
+                                c_pred[cc][((Ix(cry) + dy) * 8 + crx).0..][..4]
                                     .copy_from_slice(&tc[dy * 4..][..4]);
                             }
                         } else {
                             for dy in 0..crh {
-                                c_pred[cc][(cry + dy) * 8 + crx..][..8]
+                                c_pred[cc][((Ix(cry) + dy) * 8 + crx).0..][..8]
                                     .copy_from_slice(&tc[dy * 8..][..8]);
                             }
                         }
@@ -6108,14 +6127,14 @@ impl FrameEncoder {
             // (`quant_dz_ff` + `QUANT_MF_OH`), so levels are bit-identical to `quantize`.
             let mut dctw = AlignedDct([0i16; 256]);
             let dct = &mut dctw.0;
-            let base = mb_y * 16 * self.cw + mb_x * 16;
+            let base = (Ix(mb_y) * 16 * self.cw + Ix(mb_x) * 16).0;
             for (qi, &(qx, qy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
                 .iter()
                 .enumerate()
             {
                 rusty_h264_accel::dct_four_t4(
                     &mut dct[qi * 64..qi * 64 + 64],
-                    &sy[base + qy * self.cw + qx..],
+                    &sy[(Ix(base) + Ix(qy) * self.cw + qx).0..],
                     self.cw,
                     &pred_y[qy * 16 + qx..],
                     16,
@@ -6132,7 +6151,7 @@ impl FrameEncoder {
                     if q.iter().any(|&v| v != 0) {
                         cbp_luma |= 1 << (blk / 4);
                     }
-                    q_blocks[lby * 4 + lbx] = q;
+                    q_blocks[(Ix(lby) * 4 + lbx).0] = q;
                 }
             } else {
                 let ff = rusty_h264_common::transform::quant_dz_ff(qp, 6);
@@ -6214,7 +6233,7 @@ impl FrameEncoder {
                                 pred_y[(lby * 4 + dy) * 16 + (lbx * 4 + dx)] as i32;
                         }
                     }
-                    let deq = dequantize(&q_blocks[lby * 4 + lbx], qp);
+                    let deq = dequantize(&q_blocks[(Ix(lby) * 4 + lbx).0], qp);
                     let s = reconstruct_4x4(&deq, &predb);
                     for dy in 0..4 {
                         for dx in 0..4 {
@@ -6273,7 +6292,7 @@ impl FrameEncoder {
                 let mut dct = A([0i16; 64]);
                 rusty_h264_accel::dct_four_t4(
                     &mut dct.0,
-                    &src[(mb_y * 8) * self.ccw + mb_x * 8..],
+                    &src[((Ix(mb_y) * 8) * self.ccw + Ix(mb_x) * 8).0..],
                     self.ccw,
                     &c_pred[c],
                     8,
@@ -6310,7 +6329,7 @@ impl FrameEncoder {
                         let b = &mut res_blocks[by * 2 + bx];
                         for dy in 0..4 {
                             let row = &src
-                                [(mb_y * 8 + by * 4 + dy) * self.ccw + mb_x * 8 + bx * 4..][..4];
+                                [((Ix(mb_y) * 8 + Ix(by) * 4 + dy) * self.ccw + Ix(mb_x) * 8 + Ix(bx) * 4).0..][..4];
                             for dx in 0..4 {
                                 b[dy * 4 + dx] = row[dx] as i32
                                     - c_pred[c][(by * 4 + dy) * 8 + (bx * 4 + dx)] as i32;
@@ -6334,7 +6353,7 @@ impl FrameEncoder {
             if dl.iter().any(|&v| v != 0) {
                 any_dc = true;
             }
-            c_recon_dc[c] = inverse_quant_chroma_dc(&dl, qpc);
+            c_recon_dc[c] = inverse_quant_chroma_dc8(&dl, qpc);
             c_dc_levels[c] = dl;
         }
         let cbp_chroma: u32 = if any_ac {
@@ -6377,23 +6396,23 @@ impl FrameEncoder {
             #[repr(align(16))]
             struct Align16([i16; 64]);
             let mut dct_in = Align16([0i16; 64]);
-            let base = mb_y * 16 * self.cw + mb_x * 16;
+            let base = (Ix(mb_y) * 16 * self.cw + Ix(mb_x) * 16).0;
             for (qi, &(qx, qy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
                 .iter()
                 .enumerate()
             {
-                let rec_off = base + qy * self.cw + qx;
+                let rec_off = (Ix(base) + Ix(qy) * self.cw + qx).0;
                 if cbp_luma & (1 << qi) == 0 {
                     for r in 0..8 {
-                        let (dsti, srci) = (rec_off + r * self.cw, (qy + r) * 16 + qx);
-                        self.rec_y[dsti..dsti + 8].copy_from_slice(&pred_y[srci..srci + 8]);
+                        let (dsti, srci) = ((Ix(rec_off) + Ix(r) * self.cw).0, ((Ix(qy) + r) * 16 + qx).0);
+                        self.rec_y[dsti..(Ix(dsti) + 8).0].copy_from_slice(&pred_y[srci..(Ix(srci) + 8).0]);
                     }
                     continue;
                 }
                 for k in 0..4 {
                     let blk = qi * 4 + k;
                     let (lbx, lby) = LUMA_4X4_SCAN_XY[blk];
-                    let deq = dequantize(&q_blocks[lby * 4 + lbx], qp);
+                    let deq = dequantize(&q_blocks[(Ix(lby) * 4 + lbx).0], qp);
                     for i in 0..16 {
                         dct_in.0[k * 16 + i] = deq[i] as i16;
                     }
@@ -6401,7 +6420,7 @@ impl FrameEncoder {
                 rusty_h264_accel::idct_four_t4_rec(
                     &mut self.rec_y[rec_off..],
                     self.cw,
-                    &pred_y[qy * 16 + qx..],
+                    &pred_y[(Ix(qy) * 16 + qx).0..],
                     16,
                     &dct_in.0,
                 );
@@ -6446,7 +6465,7 @@ impl FrameEncoder {
             // bit-identical to the scalar tail below (verified kernel pairing).
             #[cfg(accel)]
             {
-                let base = (mb_y * 8) * self.ccw + mb_x * 8;
+                let base = ((Ix(mb_y) * 8) * self.ccw + Ix(mb_x) * 8).0;
                 let plane = if c == 0 {
                     &mut self.rec_u
                 } else {
@@ -6455,8 +6474,8 @@ impl FrameEncoder {
                 if cbp_chroma == 0 {
                     // No chroma residual at all: recon = prediction (row copies).
                     for r in 0..8 {
-                        let dsti = base + r * self.ccw;
-                        plane[dsti..dsti + 8].copy_from_slice(&c_pred[c][r * 8..r * 8 + 8]);
+                        let dsti = (Ix(base) + Ix(r) * self.ccw).0;
+                        plane[dsti..(Ix(dsti) + 8).0].copy_from_slice(&c_pred[c][r * 8..r * 8 + 8]);
                     }
                 } else {
                     #[repr(align(16))]
@@ -6511,7 +6530,7 @@ impl FrameEncoder {
         }
         // MV grid + coded flags were set per partition; mark modes as DC.
         for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-            self.modes_y[(mb_y * 4 + lby) * w4 + (mb_x * 4 + lbx)] = 2;
+            self.modes_y[((Ix(mb_y) * 4 + lby) * w4 + (Ix(mb_x) * 4 + lbx)).0] = 2;
         }
         // V14 brick 2 REFUTED (encoder Ir campaign, 2026-11-08): building this
         // plan up front and writing q_blocks / q8 / c_q in place removes the three
@@ -6683,7 +6702,7 @@ impl FrameEncoder {
         mvy: i32,
         out: &mut [u8],
     ) {
-        let ch = self.mb_h * 16;
+        let ch = (Ix(self.mb_h) * 16).0;
         let cw = self.cw;
         if !self.fast {
             let p = reference.hpel(cw, ch);
@@ -6694,7 +6713,7 @@ impl FrameEncoder {
                 rusty_h264_common::inter::hpel_ref(p, x0, y0, bw, bh, mvx, mvy)
             {
                 for r in 0..bh {
-                    out[r * bw..r * bw + bw].copy_from_slice(&plane[base + r * stride..][..bw]);
+                    out[(Ix(r) * bw).0..(Ix(r) * bw + bw).0].copy_from_slice(&plane[(Ix(base) + Ix(r) * stride).0..][..bw]);
                 }
                 return;
             }
@@ -6720,8 +6739,9 @@ impl FrameEncoder {
             return;
         }
         for dy in 0..rh {
-            for p in buf[(y0 + dy) * 16 + x0..][..rw].iter_mut() {
-                *p = (((*p as i32 * lw + 32) >> 6) + lo).clamp(0, 255) as u8;
+            for p in buf[((Ix(y0) + dy) * 16 + x0).0..][..rw].iter_mut() {
+                // Range: the slice header codes both as 8-bit values (7.4.3.2).
+                *p = (((Ex(*p as i32) * lw + 32) >> 6) + lo).0.clamp(0, 255) as u8;
             }
         }
     }
@@ -6740,8 +6760,8 @@ impl FrameEncoder {
         let mut pred_y = [0u8; 256];
         self.mc_luma_cached(
             reference,
-            mb_x * 16,
-            mb_y * 16,
+            (Ix(mb_x) * 16).0,
+            (Ix(mb_y) * 16).0,
             16,
             16,
             mv.0,
@@ -6763,7 +6783,7 @@ impl FrameEncoder {
         mv: (i32, i32),
     ) -> [[u8; 64]; 2] {
         let reference = &refs[0];
-        let cch = self.mb_h * 8;
+        let cch = (Ix(self.mb_h) * 8).0;
         let mut pred_c = [[0u8; 64]; 2];
         for c in 0..2 {
             let rc = if c == 0 { &reference.u } else { &reference.v };
@@ -6771,8 +6791,8 @@ impl FrameEncoder {
                 rc,
                 self.ccw,
                 cch,
-                mb_x * 8,
-                mb_y * 8,
+                (Ix(mb_x) * 8).0,
+                (Ix(mb_y) * 8).0,
                 8,
                 8,
                 mv.0,
@@ -6803,34 +6823,12 @@ impl FrameEncoder {
             let mut dct = Align16([0i16; 64]);
             let ff = rusty_h264_common::transform::quant_dz_ff(qp, 6);
             let mf = &rusty_h264_common::transform::QUANT_MF_OH[qp as usize];
-            // Whole-MB gate (the scalar arm's bound, applied up front): every
-            // 4x4 coefficient satisfies |C| <= 4 * SAD(block) <= 4 * SAD(MB), and
-            // a level is zero iff |C| < ceil(65536 / mf) - ff, so
-            // 4 * SAD(MB) < min_p(ceil8[p] - ff[p]) proves all 64 levels zero
-            // from one psadbw SAD instead of four DCT + quant passes. A
-            // sufficient condition of the exact test: same answer, always.
-            {
-                let ceil8 = &rusty_h264_common::transform::CEIL_65536_MF[qp as usize];
-                let mut t_min = i32::MAX;
-                for p in 0..8 {
-                    t_min = t_min.min(ceil8[p] - ff[p] as i32);
-                }
-                let sad = rusty_h264_accel::sad_16x16(
-                    &sy[mb_y * 16 * self.cw + mb_x * 16..],
-                    self.cw,
-                    pred_y,
-                    16,
-                );
-                if 4 * sad < t_min {
-                    return true;
-                }
-            }
             for &(qx, qy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
                 rusty_h264_accel::dct_four_t4(
                     &mut dct.0,
-                    &sy[(mb_y * 16 + qy) * self.cw + mb_x * 16 + qx..],
+                    &sy[((Ix(mb_y) * 16 + qy) * self.cw + Ix(mb_x) * 16 + qx).0..],
                     self.cw,
-                    &pred_y[qy * 16 + qx..],
+                    &pred_y[(Ix(qy) * 16 + qx).0..],
                     16,
                 );
                 rusty_h264_accel::quant_four_4x4(&mut dct.0, &ff, mf);
@@ -6914,7 +6912,7 @@ impl FrameEncoder {
                 let src = if c == 0 { su } else { sv };
                 rusty_h264_accel::dct_four_t4(
                     &mut dct.0,
-                    &src[(mb_y * 8) * self.ccw + mb_x * 8..],
+                    &src[((Ix(mb_y) * 8) * self.ccw + Ix(mb_x) * 8).0..],
                     self.ccw,
                     &pred_c[c],
                     8,
@@ -7014,7 +7012,7 @@ impl FrameEncoder {
         // per RD trial on the quality preset). The loops stay for no-accel.
         #[cfg(accel)]
         let mut ssd = {
-            let i = (mb_y * 16) * self.cw + mb_x * 16;
+            let i = ((Ix(mb_y) * 16) * self.cw + Ix(mb_x) * 16).0;
             rusty_h264_accel::ssd_16x16(&sy[i..], self.cw, &self.rec_y[i..], self.cw) as i64
         };
         #[cfg(not(accel))]
@@ -7045,7 +7043,7 @@ impl FrameEncoder {
                 };
                 #[cfg(accel)]
                 {
-                    let i = (mb_y * 8) * self.ccw + mb_x * 8;
+                    let i = ((Ix(mb_y) * 8) * self.ccw + Ix(mb_x) * 8).0;
                     cssd += rusty_h264_accel::ssd_8x8(&src[i..], self.ccw, &rec[i..], self.ccw) as i64;
                 }
                 #[cfg(not(accel))]
@@ -7139,7 +7137,7 @@ impl FrameEncoder {
         self.set_mb_mv(mb_x, mb_y, mv, true, 0);
         let w4 = self.mb_w * 4;
         for row in 0..4 {
-            let st = (mb_y * 4 + row) * w4 + mb_x * 4;
+            let st = ((Ix(mb_y) * 4 + row) * w4 + Ix(mb_x) * 4).0;
             self.modes_y[st..st + 4].fill(2);
             self.coded_y[st..st + 4].fill(true);
         }
@@ -7325,7 +7323,7 @@ impl FrameEncoder {
             }
         }
         if let Some(r0) = refs.first() {
-            let i = mb_y * 4 * r0.w4 + mb_x * 4;
+            let i = (Ix(mb_y) * 4 * r0.w4 + Ix(mb_x) * 4).0;
             if r0.ref_idx.get(i) == Some(&0) {
                 push(wmv(r0.mv[i]));
             }
@@ -7393,21 +7391,21 @@ impl FrameEncoder {
         let mut top = [0u8; 16];
         let mut left = [0u8; 16];
         if avail_top {
-            let r = (ly - 1) * self.cw + lx;
-            top.copy_from_slice(&self.rec_y[r..r + 16]);
+            let r = ((Ix(ly) - 1) * self.cw + lx).0;
+            top.copy_from_slice(&self.rec_y[r..(Ix(r) + 16).0]);
         }
         if avail_left {
             // E2 r2 EXPERIMENT: a bounded column slice — `i * cw` is provably
             // inside `15*cw + 1` for i < 16, so LLVM can retire the per-element
             // checks the strided gather carried. (Kept only if the bc count
             // dropped; see 11.12a.)
-            let col = &self.rec_y[ly * self.cw + lx - 1..(ly + 15) * self.cw + lx];
+            let col = &self.rec_y[(Ix(ly) * self.cw + lx - 1).0..((Ix(ly) + 15) * self.cw + lx).0];
             for i in 0..16 {
-                left[i] = col[i * self.cw];
+                left[i] = col[(Ix(i) * self.cw).0];
             }
         }
         let corner = if avail_top && avail_left {
-            self.rec_y[(ly - 1) * self.cw + lx - 1]
+            self.rec_y[((Ix(ly) - 1) * self.cw + lx - 1).0]
         } else {
             0
         };
@@ -7433,26 +7431,26 @@ impl FrameEncoder {
     /// quality preset's SATD mode decision (openh264's `WelsMdI16x16`).
     fn best_i16_satd(&self, sy: &[u8], mb_x: usize, mb_y: usize) -> i64 {
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EncIntraCost);
-        let (lx, ly) = (mb_x * 16, mb_y * 16);
+        let (lx, ly) = ((Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0);
         let (avail_top, avail_left) = (mb_y > 0, mb_x > 0);
         let mut top = [0u8; 16];
         let mut left = [0u8; 16];
         if avail_top {
-            let r = (ly - 1) * self.cw + lx;
-            top.copy_from_slice(&self.rec_y[r..r + 16]);
+            let r = ((Ix(ly) - 1) * self.cw + lx).0;
+            top.copy_from_slice(&self.rec_y[r..(Ix(r) + 16).0]);
         }
         if avail_left {
             // E2 r2 EXPERIMENT: a bounded column slice — `i * cw` is provably
             // inside `15*cw + 1` for i < 16, so LLVM can retire the per-element
             // checks the strided gather carried. (Kept only if the bc count
             // dropped; see 11.12a.)
-            let col = &self.rec_y[ly * self.cw + lx - 1..(ly + 15) * self.cw + lx];
+            let col = &self.rec_y[(Ix(ly) * self.cw + lx - 1).0..((Ix(ly) + 15) * self.cw + lx).0];
             for i in 0..16 {
-                left[i] = col[i * self.cw];
+                left[i] = col[(Ix(i) * self.cw).0];
             }
         }
         let corner = if avail_top && avail_left {
-            self.rec_y[(ly - 1) * self.cw + lx - 1]
+            self.rec_y[((Ix(ly) - 1) * self.cw + lx - 1).0]
         } else {
             0
         };
@@ -7486,8 +7484,8 @@ impl FrameEncoder {
     /// The per-macroblock region is a fixed size, so after the first call every
     /// `Vec` already has the capacity it needs and refilling is a pure copy.
     fn save_mb_into(&self, mb_x: usize, mb_y: usize, d: &mut MbState) {
-        let w4 = self.mb_w * 4;
-        let w2 = self.mb_w * 2;
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let w2 = (Ix(self.mb_w) * 2).0;
         // V14 brick 1: the destinations are FIXED arrays now, so this is
         // `load_mb`'s shape mirrored — one constant-width row copy per row, both
         // extents known at compile time. (The recorded refutation was the
@@ -7496,29 +7494,29 @@ impl FrameEncoder {
         macro_rules! getn {
             ($v:expr, $dst:expr, $n:expr, $ox:expr, $oy:expr, $stride:expr) => {
                 for dy in 0..$n {
-                    let src = ($oy + dy) * $stride + $ox;
+                    let src = ((Ix($oy) + dy) * $stride + $ox).0;
                     $dst[dy * $n..dy * $n + $n].copy_from_slice(&$v[src..src + $n]);
                 }
             };
         }
-        getn!(self.rec_y, d.rec_y, 16, mb_x * 16, mb_y * 16, self.cw);
-        getn!(self.rec_u, d.rec_u, 8, mb_x * 8, mb_y * 8, self.ccw);
-        getn!(self.rec_v, d.rec_v, 8, mb_x * 8, mb_y * 8, self.ccw);
-        getn!(self.nnz_y, d.nnz_y, 4, mb_x * 4, mb_y * 4, w4);
-        getn!(self.nnz_c[0], d.nnz_c[0], 2, mb_x * 2, mb_y * 2, w2);
-        getn!(self.nnz_c[1], d.nnz_c[1], 2, mb_x * 2, mb_y * 2, w2);
-        getn!(self.mv_y, d.mv_y, 4, mb_x * 4, mb_y * 4, w4);
-        getn!(self.inter_y, d.inter_y, 4, mb_x * 4, mb_y * 4, w4);
-        getn!(self.ref_idx_y, d.ref_idx_y, 4, mb_x * 4, mb_y * 4, w4);
-        getn!(self.coded_y, d.coded_y, 4, mb_x * 4, mb_y * 4, w4);
-        getn!(self.modes_y, d.modes_y, 4, mb_x * 4, mb_y * 4, w4);
+        getn!(self.rec_y, d.rec_y, 16, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, self.cw);
+        getn!(self.rec_u, d.rec_u, 8, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, self.ccw);
+        getn!(self.rec_v, d.rec_v, 8, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, self.ccw);
+        getn!(self.nnz_y, d.nnz_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
+        getn!(self.nnz_c[0], d.nnz_c[0], 2, (Ix(mb_x) * 2).0, (Ix(mb_y) * 2).0, w2);
+        getn!(self.nnz_c[1], d.nnz_c[1], 2, (Ix(mb_x) * 2).0, (Ix(mb_y) * 2).0, w2);
+        getn!(self.mv_y, d.mv_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
+        getn!(self.inter_y, d.inter_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
+        getn!(self.ref_idx_y, d.ref_idx_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
+        getn!(self.coded_y, d.coded_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
+        getn!(self.modes_y, d.modes_y, 4, (Ix(mb_x) * 4).0, (Ix(mb_y) * 4).0, w4);
         d.cur_qp = self.cur_qp;
     }
 
     /// Restores a macroblock's grids + reconstruction from a [`save_mb`] snapshot.
     fn load_mb(&mut self, mb_x: usize, mb_y: usize, s: &MbState) {
-        let w4 = self.mb_w * 4;
-        let w2 = self.mb_w * 2;
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let w2 = (Ix(self.mb_w) * 2).0;
         // REFUTED alternative (V14, 2026-11-08): walking the rows with
         // `plane[o..].chunks_mut(stride).zip(src.chunks_exact(N))` (no per-row
         // multiply or range check) measured 1,098 Ir per call against this
@@ -7532,7 +7530,7 @@ impl FrameEncoder {
         macro_rules! put4 {
             ($v:expr, $src:expr) => {
                 for dy in 0..4 {
-                    let d = (mb_y * 4 + dy) * w4 + mb_x * 4;
+                    let d = ((Ix(mb_y) * 4 + dy) * w4 + Ix(mb_x) * 4).0;
                     $v[d..d + 4].copy_from_slice(&$src[dy * 4..dy * 4 + 4]);
                 }
             };
@@ -7540,17 +7538,17 @@ impl FrameEncoder {
         macro_rules! putn {
             ($v:expr, $src:expr, $n:expr, $ox:expr, $oy:expr, $stride:expr) => {
                 for dy in 0..$n {
-                    let d = ($oy + dy) * $stride + $ox;
+                    let d = ((Ix($oy) + dy) * $stride + $ox).0;
                     $v[d..d + $n].copy_from_slice(&$src[dy * $n..dy * $n + $n]);
                 }
             };
         }
-        putn!(self.rec_y, s.rec_y, 16, mb_x * 16, mb_y * 16, self.cw);
-        putn!(self.rec_u, s.rec_u, 8, mb_x * 8, mb_y * 8, self.ccw);
-        putn!(self.rec_v, s.rec_v, 8, mb_x * 8, mb_y * 8, self.ccw);
+        putn!(self.rec_y, s.rec_y, 16, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, self.cw);
+        putn!(self.rec_u, s.rec_u, 8, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, self.ccw);
+        putn!(self.rec_v, s.rec_v, 8, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, self.ccw);
         put4!(self.nnz_y, s.nnz_y);
-        putn!(self.nnz_c[0], s.nnz_c[0], 2, mb_x * 2, mb_y * 2, w2);
-        putn!(self.nnz_c[1], s.nnz_c[1], 2, mb_x * 2, mb_y * 2, w2);
+        putn!(self.nnz_c[0], s.nnz_c[0], 2, (Ix(mb_x) * 2).0, (Ix(mb_y) * 2).0, w2);
+        putn!(self.nnz_c[1], s.nnz_c[1], 2, (Ix(mb_x) * 2).0, (Ix(mb_y) * 2).0, w2);
         put4!(self.mv_y, s.mv_y);
         put4!(self.inter_y, s.inter_y);
         put4!(self.ref_idx_y, s.ref_idx_y);
@@ -7576,7 +7574,7 @@ impl FrameEncoder {
             self.nnz_l_cache[(lby + 1) * 5] = if mb_x == 0 {
                 0x80
             } else {
-                self.nnz_y[(mb_y * 4 + lby) * w4 + (mb_x * 4 - 1)]
+                self.nnz_y[((Ix(mb_y) * 4 + lby) * w4 + (Ix(mb_x) * 4 - 1)).0]
             };
         }
     }
@@ -7586,8 +7584,8 @@ impl FrameEncoder {
     /// (matches the scalar nnz predict). Call after the block's left/top are cached.
     #[inline]
     fn nc_pred(&self, lbx: usize, lby: usize) -> i32 {
-        let left = self.nnz_l_cache[(lby + 1) * 5 + lbx] as i32; // (lbx-1)+1
-        let top = self.nnz_l_cache[lby * 5 + (lbx + 1)] as i32; // (lby-1)+1
+        let left = self.nnz_l_cache[((Ix(lby) + 1) * 5 + lbx).0] as i32; // (lbx-1)+1
+        let top = self.nnz_l_cache[(Ix(lby) * 5 + (Ix(lbx) + 1)).0] as i32; // (lby-1)+1
         let r = left + top;
         if r < 0x80 {
             (r + 1) >> 1
@@ -7599,7 +7597,7 @@ impl FrameEncoder {
     /// Records a luma block's nnz into the per-MB cache (for later neighbour reads).
     #[inline]
     fn nnz_cache_set(&mut self, lbx: usize, lby: usize, total: u8) {
-        self.nnz_l_cache[(lby + 1) * 5 + (lbx + 1)] = total;
+        self.nnz_l_cache[((Ix(lby) + 1) * 5 + (Ix(lbx) + 1)).0] = total;
     }
 
     /// Loads the per-MB chroma nnz prediction cache (both planes) from the chroma
@@ -7628,8 +7626,8 @@ impl FrameEncoder {
     /// Branchless chroma nnz prediction (`nC`) for plane `c`, block `(bx,by)`.
     #[inline]
     fn chroma_nc_pred(&self, c: usize, bx: usize, by: usize) -> i32 {
-        let left = self.nnz_c_cache[c][(by + 1) * 3 + bx] as i32;
-        let top = self.nnz_c_cache[c][by * 3 + (bx + 1)] as i32;
+        let left = self.nnz_c_cache[c][((Ix(by) + 1) * 3 + bx).0] as i32;
+        let top = self.nnz_c_cache[c][(Ix(by) * 3 + (Ix(bx) + 1)).0] as i32;
         let r = left + top;
         if r < 0x80 {
             (r + 1) >> 1
@@ -7641,7 +7639,7 @@ impl FrameEncoder {
     /// Records a chroma block's nnz into the per-MB cache.
     #[inline]
     fn chroma_nnz_cache_set(&mut self, c: usize, bx: usize, by: usize, total: u8) {
-        self.nnz_c_cache[c][(by + 1) * 3 + (bx + 1)] = total;
+        self.nnz_c_cache[c][((Ix(by) + 1) * 3 + (Ix(bx) + 1)).0] = total;
     }
 }
 
@@ -7877,17 +7875,7 @@ pub(crate) fn encode_slice_data(
                         0
                     } else {
                         let (lx, ly) = (mb_x * 16, mb_y * 16);
-                        let mut s = 0u32;
-                        for dy in 0..16 {
-                            let src = &sy[(ly + dy) * fe.cw + lx..][..16];
-                            let p = &skip_y[dy * 16..][..16];
-                            s += src
-                                .iter()
-                                .zip(p)
-                                .map(|(&a, &b)| a.abs_diff(b) as u32)
-                                .sum::<u32>();
-                        }
-                        s
+                        sad_16x16(&sy, fe.cw, lx, ly, &skip_y) as u32
                     };
                     if is_free {
                         fe.commit_skip(mb_x, mb_y, mv_skip, &skip_y, &skip_c);
@@ -8526,12 +8514,11 @@ pub(crate) fn take_hpel_spare() -> Option<rusty_h264_common::inter::HpelPlanes> 
 /// so the P search's heuristic — and thus P output — is untouched).
 #[inline(always)]
 fn mvd_bits(d: i32) -> u32 {
-    let codenum = if d > 0 {
-        (2 * d - 1) as u32
-    } else {
-        (-2 * d) as u32
-    };
-    1 + 2 * (31 - (codenum + 1).leading_zeros())
+    // codenum + 1 = 2|d| + (d <= 0). Vectors are quarter samples inside a frame of
+    // fewer than 2^22, so |d| is far below 2^30.
+    debug_assert!(d.unsigned_abs() < 1 << 30);
+    let code1 = (d.unsigned_abs() << 1) | (d <= 0) as u32;
+    (code1.ilog2() << 1) | 1
 }
 
 /// Reads a 4×4 residual block (source minus a raster prediction block).
@@ -8566,7 +8553,7 @@ fn ref_bits(r: usize, num_refs: usize) -> u32 {
 fn residual(src: &[u8], stride: usize, x0: usize, y0: usize, pred: &[i32; 16]) -> [i32; 16] {
     let mut r = [0i32; 16];
     for dy in 0..4 {
-        let row = &src[(y0 + dy) * stride + x0..][..4];
+        let row = &src[((Ix(y0) + dy) * stride + x0).0..][..4];
         for dx in 0..4 {
             r[dy * 4 + dx] = row[dx] as i32 - pred[dy * 4 + dx];
         }
@@ -8659,6 +8646,70 @@ pub(crate) fn satd_px(src: &[u8], ss: usize, pred: &[u8], ps: usize, w: usize, h
     satd_4x4_sum(&blocks[..nbx * nby])
 }
 
+/// `a + b` for motion vectors in quarter samples.
+///
+/// Range of [`mv_add`], [`mv_sub`] and [`axis_bits`] (H-05): a search starts at
+/// predictors that are `i16` pairs and takes a step (at most 128) only to a strictly
+/// lower cost. Beyond the frame the distortion no longer depends on the distance and
+/// the rate does not fall with it, so no step leads further out: a component stays
+/// below the frame's size in quarter samples (2^24), plus one step.
+#[inline(always)]
+fn mv_add(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+    ((Ex(a.0) + b.0).0, (Ex(a.1) + b.1).0)
+}
+
+/// `a - b`; see [`mv_add`].
+#[inline(always)]
+fn mv_sub(a: (i32, i32), b: (i32, i32)) -> (i32, i32) {
+    ((Ex(a.0) - b.0).0, (Ex(a.1) - b.1).0)
+}
+
+/// The rate of `mv` coded against `center`, `bits` pricing one axis (below 2^16 for
+/// every table and closed form in use).
+#[inline(always)]
+fn axis_bits(bits: impl Fn(i32) -> u32, mv: (i32, i32), center: (i32, i32)) -> u32 {
+    let d = mv_sub(mv, center);
+    (Ex(bits(d.0)) + bits(d.1)).0
+}
+
+/// Ceiling of the multiplier the searches price bits with. The largest one the QP range
+/// gives is about 2^13; only a scale of the hidden tuning knobs that makes every bit
+/// outweigh every picture could reach this.
+const LAMBDA_MAX: f64 = (1u64 << 40) as f64;
+
+/// `dist + λ·rate`: a distortion (below 2^31) plus a rate priced at no more than
+/// [`LAMBDA_MAX`], so below 2^58 for the 17-bit rates of [`axis_bits`].
+#[inline(always)]
+fn priced(dist: i64, lambda: f64, rate: u32) -> i64 {
+    (Ex(dist) + (lambda * rate as f64) as i64).0
+}
+
+/// The four points at distance `step` (a small constant) around the origin.
+#[inline(always)]
+fn cross(step: i32) -> [(i32, i32); 4] {
+    let back = step.wrapping_neg();
+    [(step, 0), (back, 0), (0, step), (0, back)]
+}
+
+/// `Σ (a - b)²` over a 16x16 block (at most 256 * 255²).
+fn ssd_16x16(a: &[u8], sa: usize, b: &[u8], sb: usize) -> i64 {
+    #[cfg(accel)]
+    {
+        rusty_h264_accel::ssd_16x16(a, sa, b, sb) as i64
+    }
+    #[cfg(not(accel))]
+    {
+        let mut ssd = 0i64;
+        for (ra, rb) in a.chunks(sa).zip(b.chunks(sb)).take(16) {
+            for (&x, &y) in ra[..16].iter().zip(&rb[..16]) {
+                let d = x as i64 - y as i64;
+                ssd += d * d;
+            }
+        }
+        ssd
+    }
+}
+
 /// SAD of a `w`×`h` block: `src` (stride `ss`) vs a strided region `r` (stride `rs`)
 /// — the openh264 `psadbw` kernels for the shapes that ship them (they take strides,
 /// so in-place plane reads need NO materialize), scalar `Σ abs_diff` rows otherwise
@@ -8677,13 +8728,12 @@ fn sad_strided(src: &[u8], ss: usize, r: &[u8], rs: usize, w: usize, h: usize) -
     }
     let mut sad = 0u32;
     for dy in 0..h {
-        let a = &src[dy * ss..][..w];
-        let b = &r[dy * rs..][..w];
-        sad += a
-            .iter()
-            .zip(b)
-            .map(|(&x, &y)| x.abs_diff(y) as u32)
-            .sum::<u32>();
+        let a = &src[(Ix(dy) * ss).0..][..w];
+        let b = &r[(Ix(dy) * rs).0..][..w];
+        // at most 256 differences of a byte
+        for (&x, &y) in a.iter().zip(b) {
+            sad = sad.wrapping_add(x.abs_diff(y) as u32);
+        }
     }
     sad as i64
 }
@@ -8722,24 +8772,14 @@ fn sad_avg_strided(
 }
 
 fn satd_16x16(src: &[u8], stride: usize, lx: usize, ly: usize, pred: &[u8; 256]) -> i64 {
-    satd_px(&src[ly * stride + lx..], stride, pred, 16, 16, 16)
+    satd_px(&src[(Ix(ly) * stride + lx).0..], stride, pred, 16, 16, 16)
 }
 
 /// SAD over a 16×16 luma macroblock against a prediction — the fast preset's
 /// intra cost, kept in the same (SAD) domain as its inter cost. `Σ a.abs_diff(b)`
 /// over `u8` slices auto-vectorizes to `psadbw`.
 fn sad_16x16(src: &[u8], stride: usize, lx: usize, ly: usize, pred: &[u8; 256]) -> i64 {
-    let mut sad = 0u32;
-    for dy in 0..16 {
-        let s = &src[(ly + dy) * stride + lx..][..16];
-        let p = &pred[dy * 16..][..16];
-        sad += s
-            .iter()
-            .zip(p)
-            .map(|(&a, &b)| a.abs_diff(b) as u32)
-            .sum::<u32>();
-    }
-    sad as i64
+    sad_strided(&src[(Ix(ly) * stride + lx).0..], stride, pred, 16, 16, 16)
 }
 
 /// SATD over an 8×8 chroma block (four 4×4 sub-blocks) against a prediction.
@@ -8873,9 +8913,9 @@ fn gather_i4(
     let mut left = [0u8; 4];
     let mut corner = 0;
     if avail_top {
-        let r = (py - 1) * cw + px;
-        top[..4].copy_from_slice(&fe.rec_y[r..r + 4]);
-        let tr_avail = bx + 1 < w4 && fe.coded_y[(by - 1) * w4 + (bx + 1)];
+        let r = ((Ix(py) - 1) * cw + px).0;
+        top[..4].copy_from_slice(&fe.rec_y[r..(Ix(r) + 4).0]);
+        let tr_avail = (Ix(bx) + 1).0 < w4 && fe.coded_y[((Ix(by) - 1) * w4 + (Ix(bx) + 1)).0];
         if tr_avail {
             top[4..8].copy_from_slice(&fe.rec_y[r + 4..r + 8]);
         } else {
@@ -8884,13 +8924,13 @@ fn gather_i4(
         }
     }
     if avail_left {
-        let col = &fe.rec_y[py * cw + px - 1..(py + 3) * cw + px];
+        let col = &fe.rec_y[(Ix(py) * cw + px - 1).0..((Ix(py) + 3) * cw + px).0];
         for i in 0..4 {
             left[i] = col[i * cw];
         }
     }
     if avail_top && avail_left {
-        corner = fe.rec_y[(py - 1) * cw + px - 1];
+        corner = fe.rec_y[((Ix(py) - 1) * cw + px - 1).0];
     }
     (top, left, corner)
 }
@@ -8912,27 +8952,27 @@ fn modes_at(
     bx: usize,
     by: usize,
 ) -> u8 {
-    let (nx, ny) = (lbx as isize + dx, lby as isize + dy);
+    let (nx, ny) = ((Ex(lbx as isize) + dx).0, (Ex(lby as isize) + dy).0);
     if (0..4).contains(&nx) && (0..4).contains(&ny) {
         modes[ny as usize * 4 + nx as usize]
     } else {
         let w4 = fe.mb_w * 4;
         let gx = (bx as isize + dx) as usize;
         let gy = (by as isize + dy) as usize;
-        fe.modes_y[gy * w4 + gx]
+        fe.modes_y[(Ix(gy) * w4 + gx).0]
     }
 }
 
 fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8) -> I4Plan {
-    let w4 = fe.mb_w * 4;
+    let w4 = (Ix(fe.mb_w) * 4).0;
     let mut modes = [2u8; 16];
     let mut q = [[0i32; 16]; 16];
     let mut cbp_luma = 0u32;
     let mut nonzero = 0i64;
 
     for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-        let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
-        let (px, py) = (bx * 4, by * 4);
+        let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
+        let (px, py) = ((Ix(bx) * 4).0, (Ix(by) * 4).0);
         let avail_top = by > 0;
         let avail_left = bx > 0;
         let (top, left, corner) = gather_i4(fe, px, py, avail_top, avail_left, bx, by);
@@ -8947,7 +8987,7 @@ fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
         // against ONE widened source block; both searches below only compare. The
         // winner's prediction is read in place.
         let preds = intra4x4_pred_all(avail_top, avail_left, &top, &left, corner);
-        let costs = satd_4x4_modes(&sy[py * fe.cw + px..], fe.cw, &preds);
+        let costs = satd_4x4_modes(&sy[(Ix(py) * fe.cw + px).0..], fe.cw, &preds);
         if fe.fast && fast_intra_enabled() {
             let lm = if bx > 0 {
                 modes_at(fe, &modes, lbx, lby, -1, 0, bx, by)
@@ -9003,18 +9043,18 @@ fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
             0,
             4,
             &mut fe.rec_y,
-            py * fe.cw + px,
+            (Ix(py) * fe.cw + px).0,
             fe.cw,
         );
-        fe.coded_y[by * w4 + bx] = true;
+        fe.coded_y[(Ix(by) * w4 + bx).0] = true;
 
         let nz = qb.iter().filter(|&&v| v != 0).count();
         if nz > 0 {
-            cbp_luma |= 1 << ((lby / 2) * 2 + (lbx / 2));
+            cbp_luma |= 1 << ((lby & 2 | lbx >> 1) & 3);
         }
-        nonzero += nz as i64;
-        modes[lby * 4 + lbx] = best_m;
-        q[lby * 4 + lbx] = qb;
+        nonzero = nonzero.wrapping_add(nz as i64); // at most 256 in all
+        modes[(Ix(lby) * 4 + lbx).0] = best_m;
+        q[(Ix(lby) * 4 + lbx).0] = qb;
     }
     I4Plan {
         modes,
@@ -9063,9 +9103,9 @@ fn gather_i8_enc(
     let mut left = [0u8; 8];
     let mut corner = 0;
     if avail_top {
-        let r = (py - 1) * cw + px;
-        top[..8].copy_from_slice(&fe.rec_y[r..r + 8]);
-        let tr_avail = bx + 2 < w4 && fe.coded_y[(by - 1) * w4 + (bx + 2)];
+        let r = ((Ix(py) - 1) * cw + px).0;
+        top[..8].copy_from_slice(&fe.rec_y[r..(Ix(r) + 8).0]);
+        let tr_avail = bx + 2 < w4 && fe.coded_y[((Ix(by) - 1) * w4 + (Ix(bx) + 2)).0];
         if tr_avail {
             top[8..16].copy_from_slice(&fe.rec_y[r + 8..r + 16]);
         } else {
@@ -9074,14 +9114,14 @@ fn gather_i8_enc(
         }
     }
     if avail_left {
-        let col = &fe.rec_y[py * cw + px - 1..(py + 7) * cw + px];
+        let col = &fe.rec_y[(Ix(py) * cw + px - 1).0..((Ix(py) + 7) * cw + px).0];
         for i in 0..8 {
             left[i] = col[i * cw];
         }
     }
     let avail_corner = avail_top && avail_left;
     if avail_corner {
-        corner = fe.rec_y[(py - 1) * cw + px - 1];
+        corner = fe.rec_y[((Ix(py) - 1) * cw + px - 1).0];
     }
     (top, left, corner, avail_corner)
 }
@@ -9123,7 +9163,7 @@ fn plan_i8x8(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
             corner,
             &mut preds,
         );
-        let costs = satd_8x8_modes(&sy[py * fe.cw + px..], fe.cw, &preds);
+        let costs = satd_8x8_modes(&sy[(Ix(py) * fe.cw + px).0..], fe.cw, &preds);
         for m in 0..9u8 {
             if !i4_mode_available(m, avail_top, avail_left) {
                 continue;
@@ -9141,19 +9181,19 @@ fn plan_i8x8(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
 
         // Forward 8x8 transform + quantize + reconstruct (shared decoder primitives).
         let pred = &preds[(best_m as usize).min(8)];
-        let at = py * fe.cw + px;
+        let at = (Ix(py) * fe.cw + px).0;
         let nz = fwd_quant_8x8_flat(&sy[at..], fe.cw, pred, 8, qp, fe.idz, &mut q[b8]);
         if nz > 0 {
             cbp_luma |= 1 << b8;
         }
-        nonzero += nz as i64;
+        nonzero = nonzero.wrapping_add(nz as i64); // at most 256 in all
         let levels = (nz > 0).then_some(&q[b8]);
         recon_8x8_flat(levels, qp, pred, 0, 8, &mut fe.rec_y, at, fe.cw);
         // Publish the mode into all four 4x4 cells + mark coded — so the next 8x8
         // block's MPM (and later MBs' neighbours) see it, exactly as the decoder does.
         for sry in 0..2 {
-            let d = (by + sry) * w4 + bx;
-            fe.modes_y[d..d + 2].fill(best_m);
+            let d = ((Ix(by) + sry) * w4 + bx).0;
+            fe.modes_y[d..(Ix(d) + 2).0].fill(best_m);
             fe.coded_y[d..d + 2].fill(true);
         }
     }
@@ -9204,8 +9244,9 @@ fn plan_inter8_luma(
         for dy in 0..8 {
             let (s, r) = (&src[dy * cw..][..8], &rec[off + dy * 16..][..8]);
             for dx in 0..8 {
-                let d = r[dx] as i64 - s[dx] as i64;
-                ssd += d * d;
+                // At most 256 squares of 255.
+                let d = Ex(r[dx] as i64) - s[dx] as i64;
+                ssd = (d * d + ssd).0;
             }
         }
     }
@@ -9237,7 +9278,7 @@ fn i16_pred(
             I16Mode::Plane => 3,
         };
         let mut p = AlignedMb([0; 256]);
-        rusty_h264_accel::i16x16_luma_pred(mode_n, &mut p.0, &fe.rec_y[..], ly * fe.cw + lx, fe.cw);
+        rusty_h264_accel::i16x16_luma_pred(mode_n, &mut p.0, &fe.rec_y[..], (Ix(ly) * fe.cw + lx).0, fe.cw);
         return p.0;
     }
     let _ = (fe, lx, ly);
@@ -9268,7 +9309,7 @@ fn chroma_pred(
         #[repr(align(16))]
         struct A64([u8; 64]);
         let mut p = A64([0; 64]);
-        rusty_h264_accel::chroma8x8_pred(mode, &mut p.0, &plane[..], cy * fe.ccw + cx, fe.ccw);
+        rusty_h264_accel::chroma8x8_pred(mode, &mut p.0, &plane[..], (Ix(cy) * fe.ccw + cx).0, fe.ccw);
         return p.0;
     }
     let _ = (fe, c, cx, cy);
@@ -9281,8 +9322,8 @@ fn predict_i4_mode(fe: &FrameEncoder, bx: usize, by: usize) -> u8 {
     if bx == 0 || by == 0 {
         return 2;
     }
-    let w4 = fe.mb_w * 4;
-    fe.modes_y[by * w4 + (bx - 1)].min(fe.modes_y[(by - 1) * w4 + bx])
+    let w4 = (Ix(fe.mb_w) * 4).0;
+    fe.modes_y[(Ix(by) * w4 + (Ix(bx) - 1)).0].min(fe.modes_y[((Ix(by) - 1) * w4 + bx).0])
 }
 
 /// Zig-zag scan: block (raster 4×4) index at scan position i.
@@ -9396,23 +9437,23 @@ fn plan_mb(
     let lambda = 0.85 * fe.tune_lambda_scale * crate::fastmath::lambda_qp(qp);
 
     // ---------------- luma ----------------
-    let (lx, ly) = (mb_x * 16, mb_y * 16);
+    let (lx, ly) = ((Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0);
     let avail_top = mb_y > 0;
     let avail_left = mb_x > 0;
     let mut top = [0u8; 16];
     let mut left = [0u8; 16];
     if avail_top {
-        let r = (ly - 1) * fe.cw + lx;
+        let r = ((Ix(ly) - 1) * fe.cw + lx).0;
         top.copy_from_slice(&fe.rec_y[r..r + 16]);
     }
     if avail_left {
-        let col = &fe.rec_y[ly * fe.cw + lx - 1..(ly + 15) * fe.cw + lx];
+        let col = &fe.rec_y[(Ix(ly) * fe.cw + lx - 1).0..((Ix(ly) + 15) * fe.cw + lx).0];
         for i in 0..16 {
-            left[i] = col[i * fe.cw];
+            left[i] = col[(Ix(i) * fe.cw).0];
         }
     }
     let corner = if avail_top && avail_left {
-        fe.rec_y[(ly - 1) * fe.cw + lx - 1]
+        fe.rec_y[((Ix(ly) - 1) * fe.cw + lx - 1).0]
     } else {
         0
     };
@@ -9458,7 +9499,7 @@ fn plan_mb(
         #[repr(align(16))]
         struct A([i16; 256]);
         let mut dct = A([0i16; 256]);
-        let base = ly * fe.cw + lx;
+        let base = (Ix(ly) * fe.cw + lx).0;
         for (qi, &(qx, qy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)]
             .iter()
             .enumerate()
@@ -9491,7 +9532,7 @@ fn plan_mb(
                 rusty_h264_accel::quant_four_4x4(&mut dct.0[qi * 64..qi * 64 + 64], &ff, mf);
             }
             for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-                let q = &mut i16_q[lby * 4 + lbx];
+                let q = &mut i16_q[(Ix(lby) * 4 + lbx).0];
                 q[0] = 0;
                 for i in 1..16 {
                     q[i] = dct.0[blk * 16 + i] as i32;
@@ -9499,13 +9540,13 @@ fn plan_mb(
             }
         }
         let i16_dc_levels = forward_quant_luma_dc(&dc4x4, qp, true);
-        let i16_recon_dc = inverse_quant_luma_dc(&i16_dc_levels, qp);
+        let i16_recon_dc = inverse_quant_luma_dc8(&i16_dc_levels, qp);
         // Recon: dequantize (DC injected from the Hadamard) back into quad layout,
         // then idct+add-pred+clip into the trial buffer.
         let mut recon16 = [0u8; 256];
         for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-            let mut deq = dequantize(&i16_q[lby * 4 + lbx], qp);
-            deq[0] = i16_recon_dc[lby * 4 + lbx];
+            let mut deq = dequantize(&i16_q[(Ix(lby) * 4 + lbx).0], qp);
+            deq[0] = i16_recon_dc[(Ix(lby) * 4 + lbx).0];
             for i in 0..16 {
                 dct.0[blk * 16 + i] = deq[i] as i16;
             }
@@ -9515,7 +9556,7 @@ fn plan_mb(
             .enumerate()
         {
             rusty_h264_accel::idct_four_t4_rec(
-                &mut recon16[qy * 16 + qx..],
+                &mut recon16[(Ix(qy) * 16 + qx).0..],
                 16,
                 &best_pred[qy * 16 + qx..],
                 16,
@@ -9542,7 +9583,7 @@ fn plan_mb(
             i16_q[i] = q;
         }
         let i16_dc_levels = forward_quant_luma_dc(&dc4x4, qp, true);
-        let i16_recon_dc = inverse_quant_luma_dc(&i16_dc_levels, qp);
+        let i16_recon_dc = inverse_quant_luma_dc8(&i16_dc_levels, qp);
         let mut recon16 = [0u8; 256];
         let mut deq_blocks = [[0i32; 16]; 16];
         for i in 0..16 {
@@ -9568,18 +9609,11 @@ fn plan_mb(
     let i16_ac_nz: i64 = i16_q
         .iter()
         .map(|b| b[1..].iter().filter(|&&v| v != 0).count() as i64)
-        .sum();
+        .fold(0, i64::wrapping_add); // 16 blocks of 15
     // I_16x16 AC is all-or-nothing: any AC ⇒ all 16 blocks pay a coeff_token.
     let i16_rate = i16_dc_nz + i16_ac_nz + if i16_cbp15 { 16 } else { 0 };
     // Reconstruction distortion (SSD) for the rate-distortion decision.
-    let mut ssd16 = 0i64;
-    for dy in 0..16 {
-        let sr = (ly + dy) * fe.cw + lx;
-        for (r, sv2) in recon16[dy * 16..dy * 16 + 16].iter().zip(&sy[sr..sr + 16]) {
-            let d = *r as i64 - *sv2 as i64;
-            ssd16 += d * d;
-        }
-    }
+    let ssd16 = ssd_16x16(&recon16, 16, &sy[(Ix(ly) * fe.cw + lx).0..], fe.cw);
 
     // ============ chroma (shared by both luma types; commit immediately) ============
     let (cx, cy) = (mb_x * 8, mb_y * 8);
@@ -9590,17 +9624,17 @@ fn plan_mb(
     for c in 0..2 {
         let rec_c = if c == 0 { &fe.rec_u } else { &fe.rec_v };
         if avail_top {
-            let r = (cy - 1) * fe.ccw + cx;
+            let r = ((Ix(cy) - 1) * fe.ccw + cx).0;
             ntop[c].copy_from_slice(&rec_c[r..r + 8]);
         }
         if avail_left {
-            let col = &rec_c[cy * fe.ccw + cx - 1..(cy + 7) * fe.ccw + cx];
+            let col = &rec_c[(Ix(cy) * fe.ccw + cx - 1).0..((Ix(cy) + 7) * fe.ccw + cx).0];
             for i in 0..8 {
-                nleft[c][i] = col[i * fe.ccw];
+                nleft[c][i] = col[(Ix(i) * fe.ccw).0];
             }
         }
         if avail_top && avail_left {
-            ncorner[c] = rec_c[(cy - 1) * fe.ccw + cx - 1];
+            ncorner[c] = rec_c[((Ix(cy) - 1) * fe.ccw + cx - 1).0];
         }
     }
     let mut chroma_mode = 0u8;
@@ -9655,7 +9689,7 @@ fn plan_mb(
             #[repr(align(16))]
             struct A([i16; 64]);
             let mut d = A([0i16; 64]);
-            rusty_h264_accel::dct_four_t4(&mut d.0, &src[cy * fe.ccw + cx..], fe.ccw, &pred8, 8);
+            rusty_h264_accel::dct_four_t4(&mut d.0, &src[(Ix(cy) * fe.ccw + cx).0..], fe.ccw, &pred8, 8);
             for i in 0..4 {
                 dc2x2[i] = d.0[i * 16] as i32;
             }
@@ -9690,7 +9724,7 @@ fn plan_mb(
             if dl.iter().any(|&v| v != 0) {
                 any_chroma_dc = true;
             }
-            let recon_dc = inverse_quant_chroma_dc(&dl, qpc);
+            let recon_dc = inverse_quant_chroma_dc8(&dl, qpc);
             for i in 0..4 {
                 let deq = dequantize(&qbs[i], qpc);
                 for j in 0..16 {
@@ -9733,7 +9767,7 @@ fn plan_mb(
             if dl.iter().any(|&v| v != 0) {
                 any_chroma_dc = true;
             }
-            let recon_dc = inverse_quant_chroma_dc(&dl, qpc);
+            let recon_dc = inverse_quant_chroma_dc8(&dl, qpc);
             let mut deq_blocks = [[0i32; 16]; 4];
             for i in 0..4 {
                 deq_blocks[i] = dequantize(&qbs[i], qpc);
@@ -9775,16 +9809,11 @@ fn plan_mb(
     };
     let (j4, i4_recon) = match &i4 {
         Some(p) => {
-            let mut ssd = 0i64;
+            let ssd = ssd_16x16(&fe.rec_y[base..], fe.cw, &sy[base..], fe.cw);
             let mut rec = [0u8; 256];
             for dy in 0..16 {
-                let sr = base + dy * fe.cw;
-                let row = &fe.rec_y[sr..sr + 16];
-                rec[dy * 16..dy * 16 + 16].copy_from_slice(row);
-                for (a, b) in row.iter().zip(&sy[sr..sr + 16]) {
-                    let d = *a as i64 - *b as i64;
-                    ssd += d * d;
-                }
+                let sr = (Ix(base) + Ix(dy) * fe.cw).0;
+                rec[dy * 16..dy * 16 + 16].copy_from_slice(&fe.rec_y[sr..(Ix(sr) + 16).0]);
             }
             (ssd as f64 + lambda * (p.nonzero + 16) as f64, Some(rec))
         }
@@ -9799,14 +9828,7 @@ fn plan_mb(
     };
     let j8 = match &i8 {
         Some(p) => {
-            let mut ssd = 0i64;
-            for dy in 0..16 {
-                let sr = base + dy * fe.cw;
-                for (a, b) in fe.rec_y[sr..sr + 16].iter().zip(&sy[sr..sr + 16]) {
-                    let d = *a as i64 - *b as i64;
-                    ssd += d * d;
-                }
-            }
+            let ssd = ssd_16x16(&fe.rec_y[base..], fe.cw, &sy[base..], fe.cw);
             ssd as f64 + lambda * (p.nonzero + 16) as f64
         }
         None => f64::INFINITY,
@@ -9824,20 +9846,20 @@ fn plan_mb(
         // I_4x4: restore its reconstruction (I_8x8 may have overwritten rec_y), publish modes.
         let rec = i4_recon.unwrap();
         for dy in 0..16 {
-            let d = base + dy * fe.cw;
-            fe.rec_y[d..d + 16].copy_from_slice(&rec[dy * 16..dy * 16 + 16]);
+            let d = (Ix(base) + Ix(dy) * fe.cw).0;
+            fe.rec_y[d..(Ix(d) + 16).0].copy_from_slice(&rec[dy * 16..dy * 16 + 16]);
         }
         let modes = i4.as_ref().unwrap().modes;
         for lby in 0..4 {
-            let d = (mb_y * 4 + lby) * w4 + mb_x * 4;
-            fe.modes_y[d..d + 4].copy_from_slice(&modes[lby * 4..lby * 4 + 4]);
+            let d = ((Ix(mb_y) * 4 + lby) * w4 + Ix(mb_x) * 4).0;
+            fe.modes_y[d..d + 4].copy_from_slice(&modes[(Ix(lby) * 4).0..(Ix(lby) * 4 + 4).0]);
         }
         (true, i4, None)
     } else {
         // I_16x16: commit its reconstruction, mark modes DC.
         for dy in 0..16 {
-            let d = (ly + dy) * fe.cw + lx;
-            fe.rec_y[d..d + 16].copy_from_slice(&recon16[dy * 16..dy * 16 + 16]);
+            let d = ((Ix(ly) + dy) * fe.cw + lx).0;
+            fe.rec_y[d..(Ix(d) + 16).0].copy_from_slice(&recon16[(Ix(dy) * 16).0..(Ix(dy) * 16 + 16).0]);
         }
         for lby in 0..4 {
             let d = (mb_y * 4 + lby) * w4 + mb_x * 4;
@@ -9847,7 +9869,7 @@ fn plan_mb(
     };
     // Mark all luma blocks coded for the next macroblock's top-right availability.
     for lby in 0..4 {
-        let d = (mb_y * 4 + lby) * w4 + mb_x * 4;
+        let d = ((Ix(mb_y) * 4 + lby) * w4 + Ix(mb_x) * 4).0;
         fe.coded_y[d..d + 4].fill(true);
     }
 
@@ -9940,9 +9962,9 @@ fn encode_mb(
             w.write_bit(false); // transform_size_8x8_flag = 0 (this I_NxN is 4x4)
         }
         for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-            let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+            let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
             let predicted = predict_i4_mode(fe, bx, by);
-            let actual = i4.modes[lby * 4 + lbx];
+            let actual = i4.modes[(Ix(lby) * 4 + lbx).0];
             if actual == predicted {
                 w.write_bit(true);
             } else {
@@ -9962,16 +9984,16 @@ fn encode_mb(
         }
         fe.nnz_cache_load(mb_x, mb_y);
         for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-            let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+            let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
             let total = if i4.cbp_luma & (1 << (blk / 4)) != 0 {
                 let nc = fe.nc_pred(lbx, lby);
-                let scan16 = scan_4x4_dcac(&i4.q[lby * 4 + lbx]);
+                let scan16 = scan_4x4_dcac(&i4.q[(Ix(lby) * 4 + lbx).0]);
                 encode_residual_block(w, &scan16, 16, nc) as u8
             } else {
                 0
             };
             fe.nnz_cache_set(lbx, lby, total);
-            fe.nnz_y[by * w4 + bx] = total;
+            fe.nnz_y[(Ix(by) * w4 + bx).0] = total;
         }
     } else {
         let mb_type =
@@ -9994,7 +10016,7 @@ fn encode_mb(
                 let ac = scan_4x4_ac(&plan.i16_q[lby * 4 + lbx]);
                 let total = encode_residual_block(w, &ac, 15, nc) as u8;
                 fe.nnz_cache_set(lbx, lby, total);
-                fe.nnz_y[by * w4 + bx] = total;
+                fe.nnz_y[(Ix(by) * w4 + bx).0] = total;
             }
         }
     }
@@ -10011,10 +10033,10 @@ fn encode_mb(
         for c in 0..2 {
             for &(bx, by) in &CHROMA_4X4_SCAN_XY {
                 let nc = fe.chroma_nc_pred(c, bx, by);
-                let ac = scan_4x4_ac(&plan.c_q_blocks[c][by * 2 + bx]);
+                let ac = scan_4x4_ac(&plan.c_q_blocks[c][(Ix(by) * 2 + bx).0]);
                 let total = encode_residual_block(w, &ac, 15, nc) as u8;
                 fe.chroma_nnz_cache_set(c, bx, by, total);
-                fe.nnz_c[c][(mb_y * 2 + by) * w2 + (mb_x * 2 + bx)] = total;
+                fe.nnz_c[c][((Ix(mb_y) * 2 + by) * w2 + (Ix(mb_x) * 2 + bx)).0] = total;
             }
         }
     }
@@ -10377,7 +10399,7 @@ fn cb_residual<const N: usize>(
         } else {
             run.decision(first_bin, 1);
             run.ueg_level(suffix, c.unsigned_abs() - 2);
-            suffix = (suffix + 1).min(abs + at.maxc2 as usize);
+            suffix = (Ix(suffix) + 1).0.min((Ix(abs) + at.maxc2 as usize).0);
             first_bin = one;
         }
         run.bypass((c < 0) as u32, 1);
@@ -10571,8 +10593,8 @@ fn emit_mb_cabac_i(
 fn nnz_commit_rows(fe: &mut FrameEncoder, mb_x: usize, mb_y: usize, loc: &[u8; 16]) {
     let w4 = fe.mb_w * 4;
     for lby in 0..4 {
-        let d = (mb_y * 4 + lby) * w4 + mb_x * 4;
-        fe.nnz_y[d..d + 4].copy_from_slice(&loc[lby * 4..lby * 4 + 4]);
+        let d = ((Ix(mb_y) * 4 + lby) * w4 + Ix(mb_x) * 4).0;
+        fe.nnz_y[d..d + 4].copy_from_slice(&loc[(Ix(lby) * 4).0..(Ix(lby) * 4 + 4).0]);
     }
 }
 
@@ -10623,7 +10645,7 @@ fn emit_intra_body_cabac(
         let mut nnz_loc = [0u8; 16];
         for (iz, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
             let total = if plan.i16_cbp15 {
-                let ac = scan_4x4_ac(&plan.i16_q[lby * 4 + lbx]);
+                let ac = scan_4x4_ac(&plan.i16_q[(Ix(lby) * 4 + lbx).0]);
                 cb_residual(cab, &mut nzc, &mut cbfdc, iz, CB_RP_I16_AC, true, ndc, &ac)
             } else {
                 nzc[CB_NZC_CACHE[iz]] = 0;
@@ -10733,9 +10755,9 @@ fn emit_intra_body_cabac(
             cab.encode_decision(399 + ta + tb, 0);
         }
         for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-            let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+            let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
             let predicted = predict_i4_mode(fe, bx, by);
-            cb_intra4x4_pred_mode(cab, predicted, i4.modes[lby * 4 + lbx]);
+            cb_intra4x4_pred_mode(cab, predicted, i4.modes[(Ix(lby) * 4 + lbx).0]);
         }
         cb_chroma_pred_mode(cab, cci, plan.chroma_mode);
         cs.cmode[addr] = plan.chroma_mode as i8;
@@ -10762,7 +10784,7 @@ fn emit_intra_body_cabac(
                     let iz = id8 * 4 + id4;
                     let (lbx, lby) = LUMA_4X4_SCAN_XY[iz];
                     let total = if i4.cbp_luma & (1 << id8) != 0 {
-                        let sc = scan_4x4_dcac(&i4.q[lby * 4 + lbx]);
+                        let sc = scan_4x4_dcac(&i4.q[(Ix(lby) * 4 + lbx).0]);
                         cb_residual(
                             cab,
                             &mut nzc,
@@ -10777,7 +10799,7 @@ fn emit_intra_body_cabac(
                         nzc[CB_NZC_CACHE[iz]] = 0;
                         0
                     };
-                    nnz_loc[lby * 4 + lbx] = total as u8;
+                    nnz_loc[(Ix(lby) * 4 + lbx).0] = total as u8;
                 }
             }
             nnz_commit_rows(fe, mb_x, mb_y, &nnz_loc);
@@ -10817,7 +10839,7 @@ fn cb_emit_chroma_residual(
     mb_x: usize,
     mb_y: usize,
 ) {
-    let w2 = fe.mb_w * 2;
+    let w2 = (Ix(fe.mb_w) * 2).0;
     if cbp_chroma >= 1 {
         for i in 0..2usize {
             cb_residual(
@@ -10846,7 +10868,7 @@ fn cb_emit_chroma_residual(
                     ndc,
                     &ac,
                 );
-                fe.nnz_c[i][(mb_y * 2 + by) * w2 + (mb_x * 2 + bx)] = total as u8;
+                fe.nnz_c[i][((Ix(mb_y) * 2 + by) * w2 + (Ix(mb_x) * 2 + bx)).0] = total as u8;
             }
         }
     }
@@ -11271,9 +11293,9 @@ fn emit_mb_cabac_p_inter(
     num_refs: usize,
 ) {
     let mb_w = fe.mb_w;
-    let addr = mb_y * mb_w + mb_x;
+    let addr = (Ix(mb_y) * mb_w + mb_x).0;
     let top = if mb_y > 0 { Some(addr - mb_w) } else { None };
-    let left = if mb_x > 0 { Some(addr - 1) } else { None };
+    let left = if mb_x > 0 { Some((Ix(addr) - 1).0) } else { None };
 
     // Bit accountant (instrument #6): each tap is a `pos()` delta — exact coded
     // bits for that element — behind an atomic-bool check when disabled.
@@ -11378,7 +11400,7 @@ fn cb_emit_inter_residual(
     left: Option<usize>,
     allow8: bool,
 ) {
-    let w4 = fe.mb_w * 4;
+    let w4 = (Ix(fe.mb_w) * 4).0;
     let cbp = plan.cbp;
     let (cbp_luma, cbp_chroma) = (cbp & 15, cbp >> 4);
     let acct = crate::bitacct::enabled();
@@ -11421,7 +11443,7 @@ fn cb_emit_inter_residual(
     if cbp == 0 {
         cs.last_delta_qp = 0;
         for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-            fe.nnz_y[(mb_y * 4 + lby) * w4 + (mb_x * 4 + lbx)] = 0;
+            fe.nnz_y[((Ix(mb_y) * 4 + lby) * w4 + (Ix(mb_x) * 4 + lbx)).0] = 0;
         }
     } else {
         let delta = fe.qp_delta();
@@ -11457,7 +11479,7 @@ fn cb_emit_inter_residual(
                 };
                 for sy in 0..2 {
                     for sx in 0..2 {
-                        fe.nnz_y[(mb_y * 4 + b8y * 2 + sy) * w4 + (mb_x * 4 + b8x * 2 + sx)] =
+                        fe.nnz_y[((Ix(mb_y) * 4 + Ix(b8y) * 2 + sy) * w4 + (Ix(mb_x) * 4 + Ix(b8x) * 2 + sx)).0] =
                             total as u8;
                     }
                 }
@@ -11467,9 +11489,9 @@ fn cb_emit_inter_residual(
                 for id4 in 0..4usize {
                     let iz = id8 * 4 + id4;
                     let (lbx, lby) = LUMA_4X4_SCAN_XY[iz];
-                    let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+                    let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
                     let total = if cbp_luma & (1 << id8) != 0 {
-                        let sc = scan_4x4_dcac(&plan.q_blocks[lby * 4 + lbx]);
+                        let sc = scan_4x4_dcac(&plan.q_blocks[(Ix(lby) * 4 + lbx).0]);
                         cb_residual(
                             cab,
                             &mut nzc,
@@ -11484,7 +11506,7 @@ fn cb_emit_inter_residual(
                         nzc[CB_NZC_CACHE[iz]] = 0;
                         0
                     };
-                    fe.nnz_y[by * w4 + bx] = total as u8;
+                    fe.nnz_y[(Ix(by) * w4 + bx).0] = total as u8;
                 }
             }
         }
@@ -11842,10 +11864,10 @@ pub(crate) fn encode_slice_data_cabac_p(
     let mut hint = LazyShiftHint::default();
     for mb_y in 0..fe.mb_h {
         for mb_x in 0..fe.mb_w {
-            let mb_idx = mb_y * fe.mb_w + mb_x;
+            let mb_idx = (Ix(mb_y) * fe.mb_w + mb_x).0;
             let addr = mb_idx;
             let top = if mb_y > 0 { Some(addr - fe.mb_w) } else { None };
-            let left = if mb_x > 0 { Some(addr - 1) } else { None };
+            let left = if mb_x > 0 { Some((Ix(addr) - 1).0) } else { None };
             let mb_qp = aq_qp[mb_idx];
             fe.qp = mb_qp;
             fe.qpc = chroma_qp(mb_qp);
@@ -11891,19 +11913,9 @@ pub(crate) fn encode_slice_data_cabac_p(
                     0
                 } else {
                     let (lx, ly) = (mb_x * 16, mb_y * 16);
-                    let mut s = 0u32;
-                    for dy in 0..16 {
-                        let src = &sy[(ly + dy) * fe.cw + lx..][..16];
-                        let p = &skip_y[dy * 16..][..16];
-                        s += src
-                            .iter()
-                            .zip(p)
-                            .map(|(&a, &b)| a.abs_diff(b) as u32)
-                            .sum::<u32>();
-                    }
-                    s
+                    sad_16x16(&sy, fe.cw, lx, ly, &skip_y) as u32
                 };
-                greedy_seen += 1;
+                greedy_seen = greedy_seen.wrapping_add(1); // macroblocks of one frame
                 if greedy_seen >= greedy_learn {
                     greedy_on = greedy_zero
                         || greedy_free * 100 >= greedy_seen * fe.greedy_min_free as usize;
@@ -11919,7 +11931,7 @@ pub(crate) fn encode_slice_data_cabac_p(
                     did_skip = true;
                 } else {
                     signals::census::work(signals::census::W_MB_CODED);
-                    let (lx, ly) = (mb_x * 16, mb_y * 16);
+                    let (lx, ly) = ((Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0);
                     let nb = {
                         let _g = rusty_h264_common::prof::scope(
                             rusty_h264_common::prof::Stage::EncMvPred,
@@ -12624,7 +12636,7 @@ pub(crate) fn encode_slice_data_cabac_p(
 
 /// Per-MB slice terminate + bit-accountant tap — the block was a byte-for-byte
 /// twin at SIX sites across the P and B CABAC drivers (E15 rounds 1-2).
-#[inline]
+#[inline(always)]
 fn cb_term_acct(cab: &mut CabacEncoder, last: bool, acct: bool) {
     let tt = if acct { cab.pos() } else { 0 };
     cab.encode_terminate(last);
@@ -12663,7 +12675,7 @@ fn cb_fill_inter_cache(
     let mb_x = addr % mb_w;
     let mb_y = addr / mb_w;
     if mb_x > 0 && mb_y > 0 {
-        let a = addr - mb_w - 1;
+        let a = (Ix(addr) - mb_w - 1).0;
         (refc[0], mvdc[0]) =
             (mb_ref[a][15], [mb_mvd[a][15][0] as i16, mb_mvd[a][15][1] as i16]);
     }
@@ -12814,7 +12826,7 @@ fn emit_mb_cabac_b(
     mb_y: usize,
 ) {
     let mb_w = fe.mb_w;
-    let addr = mb_y * mb_w + mb_x;
+    let addr = (Ix(mb_y) * mb_w + mb_x).0;
     let top = if mb_y > 0 { Some(addr - mb_w) } else { None };
     let left = if mb_x > 0 { Some(addr - 1) } else { None };
 
@@ -13212,18 +13224,18 @@ pub(crate) fn encode_slice_data_cabac_b(
 
     for mb_y in 0..fe.mb_h {
         for mb_x in 0..fe.mb_w {
-            let mb_idx = mb_y * fe.mb_w + mb_x;
+            let mb_idx = (Ix(mb_y) * fe.mb_w + mb_x).0;
             let addr = mb_idx;
-            let top = if mb_y > 0 { Some(addr - fe.mb_w) } else { None };
-            let left = if mb_x > 0 { Some(addr - 1) } else { None };
+            let top = if mb_y > 0 { Some((Ix(addr) - fe.mb_w).0) } else { None };
+            let left = if mb_x > 0 { Some((Ix(addr) - 1).0) } else { None };
             let mb_qp = aq_qp[mb_idx];
             fe.qp = mb_qp;
             fe.qpc = chroma_qp(mb_qp);
-            let (lx, ly) = (mb_x * 16, mb_y * 16);
+            let (lx, ly) = ((Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0);
             let (pbx, pby) = (mb_x as isize * 4, mb_y as isize * 4);
             // Dedup (E15 W9): memoized twin, already built when satd_q > 0.
             fe.mb_use_satd =
-                fe.satd_q > 0.0 && sig.mb_vars()[mb_y * fe.mb_w + mb_x] >= fe.satd_var_thresh;
+                fe.satd_q > 0.0 && sig.mb_vars()[(Ix(mb_y) * fe.mb_w + mb_x).0] >= fe.satd_var_thresh;
             let n0 = fe.mv_neighbors_block_list(pbx, pby, 4, 0);
             let n1 = fe.mv_neighbors_block_list(pbx, pby, 4, 1);
             let pmv0 = predict_partition_mv(0, 0, n0[0], n0[1], n0[2], 0);
@@ -13235,9 +13247,9 @@ pub(crate) fn encode_slice_data_cabac_b(
             // B_Skip: free direct prediction → mb_skip_flag = 1.
             let free_skip = fe.skip_luma_is_free(&sy, mb_x, mb_y, dp)
                 && fe.skip_chroma_is_free(&su, &sv, mb_x, mb_y, dc);
-            b_seen += 1;
+            b_seen = b_seen.wrapping_add(1); // macroblocks of one frame
             if free_skip {
-                b_free += 1;
+                b_free = b_free.wrapping_add(1);
             }
             if free_skip {
                 bstats::bump(&bstats::SKIP);
@@ -13374,17 +13386,14 @@ pub(crate) fn encode_slice_data_cabac_b(
                     let mut cand = [(0u8, (0i32, 0i32), (0i32, 0i32)); 2];
                     let mut jsum = 0i64;
                     for (part, &(rx, ry, rw, rh)) in rects.iter().enumerate() {
-                        let (px, py) = (lx + rx, ly + ry);
+                        let (px, py) = ((Ix(lx) + rx).0, (Ix(ly) + ry).0);
                         let (m0, c0) =
                             fe.motion_search(l0, &sy, px, py, rw, rh, &[pmv0], lme, None);
                         let (m1, c1) =
                             fe.motion_search(l1, &sy, px, py, rw, rh, &[pmv1], lme, None);
                         // Bi for this rect: blend distortion + both mvd rates.
                         let dbi = fe.bi_dist_rect(l0, l1, &sy, px, py, rw, rh, m0, m1);
-                        let rbi = mvd_bits(m0.0 - pmv0.0)
-                            + mvd_bits(m0.1 - pmv0.1)
-                            + mvd_bits(m1.0 - pmv1.0)
-                            + mvd_bits(m1.1 - pmv1.1);
+                        let rbi = (Ex(axis_bits(mvd_bits, m0, pmv0)) + axis_bits(mvd_bits, m1, pmv1)).0;
                         let jbi = dbi + (lme * rbi as f64) as i64;
                         let (mut bp, mut bj) = (1u8, c0);
                         if c1 < bj {

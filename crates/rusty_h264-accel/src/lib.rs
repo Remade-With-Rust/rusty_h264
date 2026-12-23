@@ -145,6 +145,26 @@ pub(crate) mod rows {
         s & MAX_STRIDE
     }
 
+    /// `k * stride`, for a product the caller has bounded (each use says how).
+    #[inline(always)]
+    #[allow(dead_code)] // which kernels exist depends on the target
+    pub(crate) fn off(k: usize, stride: usize) -> usize {
+        debug_assert!(k.checked_mul(stride).is_some(), "offset {k} * {stride} wraps");
+        k.wrapping_mul(stride)
+    }
+
+    /// Whether `a` and `b`, given as `(length, stride)`, both hold `k + 1` rows of `w`:
+    /// `len >= k * stride + w`. It refuses a stride of 2^40 or more (a terabyte a row)
+    /// and a `k` or `w` of 2^20 or more, so no product below can wrap, and a height
+    /// of 0 passed as `h.wrapping_sub(1)` is refused too.
+    #[inline(always)]
+    #[allow(dead_code)] // which kernels exist depends on the target
+    pub(crate) fn fit2(a: (usize, usize), b: (usize, usize), k: usize, w: usize) -> bool {
+        let (sa, sb, k, w) = (a.1 as u64, b.1 as u64, k as u64, w as u64);
+        let need = |s: u64| k.wrapping_mul(s).wrapping_add(w);
+        ((sa | sb) >> 40) | ((k | w) >> 20) == 0 && a.0 as u64 >= need(sa) && b.0 as u64 >= need(sb)
+    }
+
     /// `len >= K * stride + tail`, decided without forming `K * stride`: exact,
     /// because `len - tail >= K*s` iff `(len - tail) / K >= s` for integers. The
     /// entry-point bounds asserts use it, so the per-call bound has no
@@ -153,6 +173,32 @@ pub(crate) mod rows {
     #[inline(always)]
     pub(crate) fn fit<const K: usize>(len: usize, stride: usize, tail: usize) -> bool {
         len.checked_sub(tail).is_some_and(|r| r / K >= stride)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{fit, fit2};
+
+        /// `fit2` is `len >= k * stride + w` for both buffers, refuses what would wrap,
+        /// and agrees with `fit`.
+        #[test]
+        fn fit2_is_exact_and_never_wraps() {
+            for (s, k, w) in [(0usize, 7usize, 8usize), (1, 7, 8), (16, 15, 16), (4096, 16, 9), (9, 1, 8), (77, 0, 4)] {
+                let need = k * s + w;
+                assert!(fit2((need, s), (need, s), k, w));
+                assert!(!fit2((need - 1, s), (need, s), k, w) && !fit2((need, s), (need - 1, s), k, w));
+            }
+            for len in 100..140 {
+                for s in 0..24 {
+                    assert_eq!(fit2((len, s), (len, s), 7, 8), fit::<7>(len, s, 8));
+                }
+            }
+            let huge = [usize::MAX, usize::MAX / 7 + 1, usize::MAX / 15 + 1, 1 << (usize::BITS - 1)];
+            for s in huge {
+                assert!(!fit2((4096, s), (4096, 16), 7, 8) && !fit2((4096, 16), (4096, s), 15, 16));
+            }
+            assert!(!fit2((4096, 16), (4096, 16), 0usize.wrapping_sub(1), 8), "height 0");
+        }
     }
 }
 

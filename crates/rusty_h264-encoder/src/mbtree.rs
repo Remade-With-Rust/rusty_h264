@@ -33,6 +33,8 @@ use rusty_h264_common::fmath::{F32Ext as _, F64Ext as _};
 use rusty_h264_common::once::OnceLock;
 
 use crate::config::{EncoderConfig, LookaheadMode};
+use rusty_h264_common::exact::Ex;
+use rusty_h264_common::geom::Ix;
 use rusty_h264_common::inter::mc_luma;
 use rusty_h264_common::transform::hadamard_4x4;
 use rusty_h264_common::{YuvFrame, YuvPlanes};
@@ -67,7 +69,7 @@ pub(crate) fn coded_luma(cfg: &EncoderConfig, frame: &YuvPlanes<'_>) -> Vec<u8> 
     let wc = w.min(cw);
     for j in 0..ch {
         let src = &frame.y[j.min(h - 1) * w..][..w];
-        let dst = &mut y[j * cw..][..cw];
+        let dst = &mut y[(Ix(j) * cw).0..][..cw];
         dst[..wc].copy_from_slice(&src[..wc]);
         dst[wc..].fill(src[w - 1]);
     }
@@ -116,7 +118,7 @@ fn intra_cost(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) -> i32 {
     #[cfg(accel)]
     if bs == 16 || bs == 8 {
         static ZERO: [u8; 256] = [0; 256];
-        let src = &sy[by0 * cw + bx0..];
+        let src = &sy[(Ix(by0) * cw + bx0).0..];
         let all = crate::mb16::satd_px(src, cw, &ZERO, 16, bs, bs);
         let dc = if bs == 16 {
             rusty_h264_accel::sad_16x16(src, cw, &ZERO, 16)
@@ -127,6 +129,16 @@ fn intra_cost(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) -> i32 {
     }
     #[allow(unreachable_code)]
     intra_cost_scalar(sy, cw, bx0, by0, bs)
+}
+
+/// `mv` (quarter samples) moved by `d` whole samples.
+///
+/// Range (H-05): the diamond steps at most 8 samples, only to a strictly lower
+/// distortion, which no longer changes beyond the frame: a component stays below the
+/// frame's size in quarter samples (2^24), plus one step.
+#[inline(always)]
+fn step_by(mv: (i32, i32), d: (i32, i32)) -> (i32, i32) {
+    ((Ex(d.0) * 4 + mv.0).0, (Ex(d.1) * 4 + mv.1).0)
 }
 
 /// [`intra_cost`]'s scalar form — the definition, the no-accel path, and the
@@ -249,11 +261,11 @@ fn inter_cost(
     #[cfg(accel_x86)]
     let mut tr = rusty_h264_accel::SatdSource::new(bs, bs);
     #[cfg(accel_x86)]
-    tr.load(&sy[by0 * cw + bx0..], cw);
+    tr.load(&sy[(Ix(by0) * cw + bx0).0..], cw);
     #[cfg(accel_x86)]
     let full = rusty_h264_accel::FullPel::<false>::new(
         &tr,
-        &sy[by0 * cw + bx0..],
+        &sy[(Ix(by0) * cw + bx0).0..],
         cw,
         ref_y,
         cw,
@@ -266,7 +278,7 @@ fn inter_cost(
     );
     let mut calls = 0u64;
     let mut satd = |mv: (i32, i32)| -> i64 {
-        calls += 1;
+        calls = calls.wrapping_add(1);
         #[cfg(accel_x86)]
         if let Some(s) = full.as_ref().and_then(|f| f.eval(mv)) {
             return s as i64;
@@ -314,12 +326,12 @@ fn inter_cost(
             }) {
                 match r.iter().position(|&s| (s as i64) < best) {
                     None => {
-                        ring_calls += 4;
+                        ring_calls = ring_calls.wrapping_add(4);
                         break;
                     }
                     Some(k) => {
                         best = r[k] as i64;
-                        best_mv = (best_mv.0 + ring[k].0 * 4, best_mv.1 + ring[k].1 * 4);
+                        best_mv = step_by(best_mv, ring[k]);
                         moved = true;
                         from = k + 1;
                         ring_calls += from as u64;
@@ -327,7 +339,7 @@ fn inter_cost(
                 }
             }
             for &(dx, dy) in &ring[from..] {
-                let mv = (best_mv.0 + dx * 4, best_mv.1 + dy * 4); // quarter-pel units
+                let mv = step_by(best_mv, (dx, dy)); // quarter-pel units
                 let s = satd(mv);
                 if s < best {
                     best = s;
@@ -371,33 +383,33 @@ fn frame_costs(
         for mb_x in 0..mb_w {
             // Neighbour MV seed (full-res quarter-pel), for pan coherence.
             let seed_full = if mb_x > 0 {
-                out[mb_y * mb_w + mb_x - 1].mv
+                out[(Ix(mb_y) * mb_w + mb_x - 1).0].mv
             } else if mb_y > 0 {
-                out[(mb_y - 1) * mb_w + mb_x].mv
+                out[((Ix(mb_y) - 1) * mb_w + mb_x).0].mv
             } else {
                 (0, 0)
             };
             // Intra cost at the scoring resolution (full for FullRes/Hybrid, half for HalfRes).
             let intra = if mode == LookaheadMode::HalfRes {
-                intra_cost(half, cwh, mb_x * 8, mb_y * 8, 8)
+                intra_cost(half, cwh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8)
             } else {
-                intra_cost(full, cwf, mb_x * 16, mb_y * 16, 16)
+                intra_cost(full, cwf, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, 16)
             };
             let (inter, mv) = match (mode, ref_full, ref_half) {
                 (LookaheadMode::FullRes, Some(rf), _) => {
                     let (ic, mv) =
-                        inter_cost(full, cwf, chf, rf, mb_x * 16, mb_y * 16, 16, seed_full, 8);
+                        inter_cost(full, cwf, chf, rf, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, 16, seed_full, 8);
                     (ic.min(intra), mv)
                 }
                 (LookaheadMode::HalfRes, _, Some(rh)) => {
                     let seed = (seed_full.0 / 2, seed_full.1 / 2);
-                    let (ic, mvp) = inter_cost(half, cwh, chh, rh, mb_x * 8, mb_y * 8, 8, seed, 8);
-                    (ic.min(intra), (mvp.0 * 2, mvp.1 * 2))
+                    let (ic, mvp) = inter_cost(half, cwh, chh, rh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8, seed, 8);
+                    (ic.min(intra), (mvp.0 << 1, mvp.1 << 1))
                 }
                 (LookaheadMode::Hybrid, Some(rf), Some(rh)) => {
                     // Coarse MV from the cheap half-res search…
                     let seed = (seed_full.0 / 2, seed_full.1 / 2);
-                    let (_, mvp) = inter_cost(half, cwh, chh, rh, mb_x * 8, mb_y * 8, 8, seed, 8);
+                    let (_, mvp) = inter_cost(half, cwh, chh, rh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8, seed, 8);
                     let coarse = (mvp.0 * 2, mvp.1 * 2); // → full-res quarter-pel
                                                          // …then a SMALL full-res refine that also gives the accurate cost.
                     let (ic, mv) =
@@ -429,8 +441,12 @@ fn propagate_to(
     }
     // Referenced block top-left in pixels (integer part of the quarter-pel MV),
     // clamped so it stays inside the frame.
-    let rx = (mb_x as i32 * 16 + (mv.0 >> 2)).clamp(0, (mb_w as i32 - 1) * 16);
-    let ry = (mb_y as i32 * 16 + (mv.1 >> 2)).clamp(0, (mb_h as i32 - 1) * 16);
+    // Macroblock coordinates below 2^18; `|mv| >> 2` below 2^29.
+    let at = |mb: usize, mv: i32, n: usize| {
+        (Ex((mb as i32) << 4) + (mv >> 2)).0.clamp(0, (Ex(n as i32) - 1).0 << 4)
+    };
+    let rx = at(mb_x, mv.0, mb_w);
+    let ry = at(mb_y, mv.1, mb_h);
     let cx0 = (rx / 16) as usize;
     let cy0 = (ry / 16) as usize;
     // Overlap widths with the left/top MB column/row (the remaining area spills into
@@ -443,12 +459,12 @@ fn propagate_to(
         if wy <= 0.0 {
             continue;
         }
-        let cy = (cy0 + dy).min(mb_h - 1);
+        let cy = (Ix(cy0) + dy).0.min((Ix(mb_h) - 1).0);
         for (dx, wx) in [(0usize, wl), (1, fx)] {
             if wx <= 0.0 {
                 continue;
             }
-            let cx = (cx0 + dx).min(mb_w - 1);
+            let cx = (Ix(cx0) + dx).0.min((Ix(mb_w) - 1).0);
             prev[cy * mb_w + cx] += amount * (wx * wy) / 256.0;
         }
     }
@@ -740,11 +756,11 @@ pub fn gop_qp_offsets_refs(
         let prev = &mut head[(f - 1) * mbs..];
         for mb_y in 0..mb_h {
             for mb_x in 0..mb_w {
-                let m = mb_y * mb_w + mb_x;
+                let m = (Ix(mb_y) * mb_w + mb_x).0;
                 let c = costs[f][m];
                 let total = c.intra as f64 + cur[m];
                 // Fraction of this MB's cost the previous frame's reference "carries".
-                let frac = (c.intra - c.inter) as f64 / c.intra as f64; // in [0,1]
+                let frac = (Ex(c.intra) - c.inter).0 as f64 / c.intra as f64; // in [0,1]
                 frac_buf[(f - 1) * mbs + m] = frac;
                 propagate_to(prev, mb_w, mb_h, mb_x, mb_y, c.mv, total * frac);
             }

@@ -5,6 +5,7 @@
 //! them in one place guarantees the two stay bit-for-bit in agreement, which is
 //! what intra prediction requires.
 
+use crate::exact::Ex;
 use crate::transform::inverse_core;
 
 /// 4×4 luma block scan order → (block-x, block-y) within a macroblock, in units
@@ -121,7 +122,8 @@ pub fn nc_from_neighbors(a: Option<u8>, b: Option<u8>) -> i32 {
 }
 
 fn sum(s: &[u8]) -> i32 {
-    s.iter().map(|&x| x as i32).sum()
+    // bytes of at most one macroblock edge
+    s.iter().fold(0i32, |a, &x| a.wrapping_add(x as i32))
 }
 
 /// Intra_16x16 DC luma prediction: a single value used for all 256 samples.
@@ -1252,7 +1254,7 @@ pub fn intra4x4_pred_all(
     #[cfg(accel)]
     {
         let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
-        let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
+        let sum = |s: &[u8]| s.iter().fold(0u32, |a, &v| a.wrapping_add(v as u32)); // one block edge
         let (ts, ls) = (sum(&top[..4]), sum(left));
         let dc = match (avail_top, avail_left) {
             (true, true) => (ts + ls + 4) >> 3,
@@ -1290,7 +1292,8 @@ pub fn intra8x8_pred_all(
     // (a + 2b + c + 2) >> 2 over a run whose two ends are repeated once.
     #[inline(always)]
     fn tap3(x: &[u16; 27]) -> [u16; 25] {
-        core::array::from_fn(|i| (x[i] + 2 * x[i + 1] + x[i + 2] + 2) >> 2)
+        // Samples: at most 4 * 255 + 2.
+        core::array::from_fn(|i| ((Ex(x[i]) + Ex(x[i + 1]) * 2 + x[i + 2] + 2) >> 2).0)
     }
     // One run through the corner: l7..l0, corner, t0..t15.
     #[inline(always)]
@@ -1327,7 +1330,7 @@ pub fn intra8x8_pred_all(
     // f3[i]: three-tap centred on r[i]; f2[i]: average of r[i], r[i + 1].
     let f3w = tap3(&ends(&r));
     let f3: [u8; 25] = core::array::from_fn(|i| f3w[i] as u8);
-    let f2: [u8; 24] = core::array::from_fn(|i| ((r[i] + r[i + 1] + 1) >> 1) as u8);
+    let f2: [u8; 24] = core::array::from_fn(|i| ((Ex(r[i]) + r[i + 1] + 1) >> 1).0 as u8);
     let rb: [u8; 25] = core::array::from_fn(|i| r[i] as u8);
 
     #[inline(always)]
@@ -1335,14 +1338,15 @@ pub fn intra8x8_pred_all(
         p[y * 8..y * 8 + 8].copy_from_slice(&run[at..at + 8]);
     }
     let dc = {
-        let sl: u16 = r[..8].iter().sum();
-        let st: u16 = r[9..17].iter().sum();
+        // eight filtered samples a side
+        let sum = |s: &[u16]| s.iter().fold(Ex(0u16), |a, &v| a + v);
+        let (sl, st) = (sum(&r[..8]), sum(&r[9..17]));
         if avail_top && avail_left {
-            (st + sl + 8) >> 4
+            (st + sl + 8).0 >> 4
         } else if avail_top {
-            (st + 4) >> 3
+            (st + 4).0 >> 3
         } else if avail_left {
-            (sl + 4) >> 3
+            (sl + 4).0 >> 3
         } else {
             128
         }

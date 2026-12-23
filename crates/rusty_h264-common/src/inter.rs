@@ -8,6 +8,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::exact::Ex;
 use crate::geom::Ix;
 
 /// Median of three values (`a + b + c − min − max`).
@@ -450,7 +451,7 @@ fn luma_tile_into(
         && iy0 - 2 >= 0
         && ix0 - 2 + ts as isize <= cw as isize
         && iy0 - 2 + (bh + 5) as isize <= ch as isize
-        && reference.len() >= cw * ch
+        && holds_plane(reference, cw, ch)
     {
         let (rx0, ry0) = ((ix0 - 2) as usize, (iy0 - 2) as usize);
         for ty in 0..bh + 5 {
@@ -463,7 +464,7 @@ fn luma_tile_into(
     // decomposition of `mc_luma`'s edge copy (see `clamp_span`): per tile row,
     // the clamped source row's first sample, its in-frame span, its last sample.
     // Was two clamps and a checked load for each of the (bw+5)x(bh+5) samples.
-    if cw > 0 && ch > 0 && reference.len() >= cw * ch {
+    if cw > 0 && ch > 0 && holds_plane(reference, cw, ch) {
         clamped_window(&mut t[..ts * (bh + 5)], reference, cw, ch, ix0 - 2, iy0 - 2, ts, bh + 5);
         return ts;
     }
@@ -1317,21 +1318,21 @@ pub fn hpel_ref(
         _ => return None,
     };
     let (ix0, iy0) = (
-        x0 as isize + (mvx >> 2) as isize,
-        y0 as isize + (mvy >> 2) as isize,
+        (Ex(x0 as isize) + (mvx >> 2) as isize).0,
+        (Ex(y0 as isize) + (mvy >> 2) as isize).0,
     );
-    let (px, py) = (ix0 + p.pad as isize, iy0 + p.pad as isize);
+    let (px, py) = ((Ex(ix0) + p.pad as isize).0, (Ex(iy0) + p.pad as isize).0);
     // Identical guard to `hpel_block`, including its `+1` slack, so the two paths
     // accept exactly the same candidate set (no bitstream drift from a wider path).
     if px < 0
         || py < 0
-        || px + bw as isize + 1 > p.pw as isize
-        || py + bh as isize + 1 > p.ph as isize
+        || (Ex(px) + bw as isize + 1).0 > p.pw as isize
+        || (Ex(py) + bh as isize + 1).0 > p.ph as isize
     {
         return None;
     }
-    let base = py as usize * p.stride + px as usize;
-    if base + (bh - 1) * p.stride + bw > plane.len() {
+    let base = (Ix(py as usize) * p.stride + px as usize).0;
+    if (Ix(base) + (Ix(bh) - 1) * p.stride + bw).0 > plane.len() {
         return None;
     }
     Some((plane, base, p.stride))
@@ -1359,19 +1360,19 @@ pub fn hpel_qpel_refs(
         return None;
     }
     let (ix0, iy0) = (
-        x0 as isize + (mvx >> 2) as isize,
-        y0 as isize + (mvy >> 2) as isize,
+        (Ex(x0 as isize) + (mvx >> 2) as isize).0,
+        (Ex(y0 as isize) + (mvy >> 2) as isize).0,
     );
-    let (px, py) = (ix0 + p.pad as isize, iy0 + p.pad as isize);
+    let (px, py) = ((Ex(ix0) + p.pad as isize).0, (Ex(iy0) + p.pad as isize).0);
     if px < 0
         || py < 0
-        || px + bw as isize + 1 > p.pw as isize
-        || py + bh as isize + 1 > p.ph as isize
+        || (Ex(px) + bw as isize + 1).0 > p.pw as isize
+        || (Ex(py) + bh as isize + 1).0 > p.ph as isize
     {
         return None;
     }
     let stride = p.stride;
-    let base = py as usize * stride + px as usize;
+    let base = (Ix(py as usize) * stride + px as usize).0;
     let g: &[u8] = &p.f;
     // The SAME operand table as `hpel_block`'s quarter arm (the spec's `m`/`s`
     // neighbour shifts baked into the base offsets).
@@ -1392,12 +1393,13 @@ pub fn hpel_qpel_refs(
     // Slice-length check so a short plane can never OOB (the `+1` slack in the
     // bounds test above covers the shifted operand's reach geometrically; this
     // makes it a hard guarantee at the slice level too).
-    if base + oa + (bh - 1) * stride + bw > pa.len()
-        || base + ob + (bh - 1) * stride + bw > pb.len()
+    // (`base` is inside the plane, `oa` and `ob` at most one row.)
+    let last = ((Ix(bh) - 1) * stride + bw).0;
+    if (Ix(base) + oa + last).0 > pa.len() || (Ix(base) + ob + last).0 > pb.len()
     {
         return None;
     }
-    Some((pa, base + oa, pb, base + ob, stride))
+    Some((pa, (Ix(base) + oa).0, pb, (Ix(base) + ob).0, stride))
 }
 
 pub fn hpel_block(
@@ -1412,24 +1414,24 @@ pub fn hpel_block(
 ) -> bool {
     let _g = crate::prof::scope(crate::prof::Stage::MeHpel);
     let (ix0, iy0) = (
-        x0 as isize + (mvx >> 2) as isize,
-        y0 as isize + (mvy >> 2) as isize,
+        (Ex(x0 as isize) + (mvx >> 2) as isize).0,
+        (Ex(y0 as isize) + (mvy >> 2) as isize).0,
     );
     let (fx, fy) = (mvx & 3, mvy & 3);
     if fx == 0 && fy == 0 {
         return false; // the full-pel copy path is already optimal
     }
     // Padded coordinates. The `+1` slack covers the `m`/`s` neighbours.
-    let (px, py) = (ix0 + p.pad as isize, iy0 + p.pad as isize);
+    let (px, py) = ((Ex(ix0) + p.pad as isize).0, (Ex(iy0) + p.pad as isize).0);
     if px < 0
         || py < 0
-        || px + bw as isize + 1 > p.pw as isize
-        || py + bh as isize + 1 > p.ph as isize
+        || (Ex(px) + bw as isize + 1).0 > p.pw as isize
+        || (Ex(py) + bh as isize + 1).0 > p.ph as isize
     {
         return false;
     }
     let stride = p.stride;
-    let base = py as usize * stride + px as usize;
+    let base = (Ix(py as usize) * stride + px as usize).0;
 
     let single = match (fx, fy) {
         (2, 0) => Some(&p.h),
@@ -1444,7 +1446,7 @@ pub fn hpel_block(
     crate::inter::hpelphase::bump(if single.is_some() { 0 } else { 1 });
     if let Some(src) = single {
         for r in 0..bh {
-            out[r * bw..r * bw + bw].copy_from_slice(&src[base + r * stride..][..bw]);
+            out[(Ix(r) * bw).0..(Ix(r) * bw + bw).0].copy_from_slice(&src[(Ix(base) + Ix(r) * stride).0..][..bw]);
         }
         return true;
     }
@@ -1557,17 +1559,17 @@ fn clamped_window(
             4 => clamped_rows::<4>(out, reference, cw, ch, y0, n, sx),
             _ => {
                 for r in 0..n {
-                    let ry = (y0 + r as isize).clamp(0, ch as isize - 1) as usize;
-                    out[r * w..r * w + w].copy_from_slice(&reference[ry * cw + sx..][..w]);
+                    let ry = (Ex(y0) + r as isize).0.clamp(0, (Ex(ch as isize) - 1).0) as usize;
+                    out[(Ix(r) * w).0..(Ix(r) * w + w).0].copy_from_slice(&reference[(Ix(ry) * cw + sx).0..][..w]);
                 }
             }
         }
         return;
     }
     for r in 0..n {
-        let ry = (y0 + r as isize).clamp(0, ch as isize - 1) as usize * cw;
-        let row = &reference[ry..ry + cw];
-        let orow = &mut out[r * w..][..w];
+        let ry = (Ix((Ex(y0) + r as isize).0.clamp(0, (Ex(ch as isize) - 1).0) as usize) * cw).0;
+        let row = &reference[ry..(Ix(ry) + cw).0];
+        let orow = &mut out[(Ix(r) * w).0..][..w];
         if left > 0 {
             orow[..left].fill(row[0]);
         }
@@ -1576,6 +1578,13 @@ fn clamped_window(
             orow[left + mid..].fill(row[cw - 1]);
         }
     }
+}
+
+/// Whether `reference` holds a whole `cw` x `ch` plane. Both are plane dimensions
+/// below [`crate::geom::MAX_STRIDE`], and every read this admits is bounds checked.
+#[inline(always)]
+fn holds_plane(reference: &[u8], cw: usize, ch: usize) -> bool {
+    reference.len() >= (Ix(cw) * ch).0
 }
 
 /// [`clamped_window`]'s rows-only case at a constant width `W`.
@@ -1590,8 +1599,8 @@ fn clamped_rows<const W: usize>(
     sx: usize,
 ) {
     for r in 0..n {
-        let ry = (y0 + r as isize).clamp(0, ch as isize - 1) as usize;
-        out[r * W..r * W + W].copy_from_slice(&reference[ry * cw + sx..][..W]);
+        let ry = (Ex(y0) + r as isize).0.clamp(0, (Ex(ch as isize) - 1).0) as usize;
+        out[(Ix(r) * W).0..(Ix(r) * W + W).0].copy_from_slice(&reference[(Ix(ry) * cw + sx).0..][..W]);
     }
 }
 
@@ -1601,7 +1610,7 @@ fn clamped_rows<const W: usize>(
 #[inline(always)]
 fn copy_rows<const W: usize>(out: &mut [u8], reference: &[u8], cw: usize, rx: usize, ry: usize, bh: usize) {
     for dy in 0..bh {
-        out[dy * W..dy * W + W].copy_from_slice(&reference[(ry + dy) * cw + rx..][..W]);
+        out[(Ix(dy) * W).0..(Ix(dy) * W + W).0].copy_from_slice(&reference[((Ix(ry) + dy) * cw + rx).0..][..W]);
     }
 }
 
@@ -1623,8 +1632,8 @@ pub fn mc_luma(
         return;
     }
     let (ix0, iy0) = (
-        x0 as isize + (mvx >> 2) as isize,
-        y0 as isize + (mvy >> 2) as isize,
+        (Ex(x0 as isize) + (mvx >> 2) as isize).0,
+        (Ex(y0 as isize) + (mvy >> 2) as isize).0,
     );
     let (fx, fy) = (mvx & 3, mvy & 3);
     #[cfg(feature = "profile")]
@@ -1640,9 +1649,9 @@ pub fn mc_luma(
         // row-wise slice copy (auto-vectorized); edge → per-pixel clamped.
         if ix0 >= 0
             && iy0 >= 0
-            && ix0 + bw as isize <= cw as isize
-            && iy0 + bh as isize <= ch as isize
-            && reference.len() >= cw * ch
+            && (Ex(ix0) + bw as isize).0 <= cw as isize
+            && (Ex(iy0) + bh as isize).0 <= ch as isize
+            && holds_plane(reference, cw, ch)
         {
             let (rx, ry) = (ix0 as usize, iy0 as usize);
             // Fixed-size fast path for the full 16×16 MB (the overwhelming common
@@ -1654,7 +1663,7 @@ pub fn mc_luma(
             // 4-wide sub-8x8 shapes were a `memcpy` call per row.
             if bw == 16 && bh == 16 {
                 for dy in 0..16 {
-                    let s = &reference[(ry + dy) * cw + rx..];
+                    let s = &reference[((Ix(ry) + dy) * cw + rx).0..];
                     out[dy * 16..dy * 16 + 16].copy_from_slice(&s[..16]);
                 }
             } else {
@@ -1670,7 +1679,7 @@ pub fn mc_luma(
                     }
                 }
             }
-        } else if cw > 0 && ch > 0 && reference.len() >= cw * ch {
+        } else if cw > 0 && ch > 0 && holds_plane(reference, cw, ch) {
             // V4 brick 1 (encoder Ir campaign): the EDGE full-pel copy, row-wise.
             // `at()` clamps x and y independently, so one output row is the
             // clamped source row's first sample (columns left of the frame), a
@@ -1701,13 +1710,13 @@ pub fn mc_luma(
     // each) of exactly the samples the kernels can read directly; every kernel's
     // bounds assert is relative to the halo origin at any stride (the decoder's
     // padded MC already runs them at frame strides). Edge blocks keep the tile.
-    if ix0 - 2 >= 0
-        && iy0 - 2 >= 0
-        && ix0 + bw as isize + 3 <= cw as isize
-        && iy0 + bh as isize + 3 <= ch as isize
-        && reference.len() >= cw * ch
+    if ix0 >= 2
+        && iy0 >= 2
+        && (Ex(ix0) + bw as isize + 3).0 <= cw as isize
+        && (Ex(iy0) + bh as isize + 3).0 <= ch as isize
+        && holds_plane(reference, cw, ch)
     {
-        let halo = &reference[(iy0 - 2) as usize * cw + (ix0 - 2) as usize..];
+        let halo = &reference[((Ix(iy0 as usize) - 2) * cw + ix0 as usize - 2).0..];
         MC_SCRATCH.with(|s| {
             let McScratch { a, b, .. } = &mut *s.borrow_mut();
             mc_luma_subpel(halo, cw, bw, bh, fx, fy, a, b, out);
@@ -1742,8 +1751,8 @@ pub fn mc_chroma(
         return;
     }
     let (ix0, iy0) = (
-        x0 as isize + (mvx >> 3) as isize,
-        y0 as isize + (mvy >> 3) as isize,
+        (Ex(x0 as isize) + (mvx >> 3) as isize).0,
+        (Ex(y0 as isize) + (mvy >> 3) as isize).0,
     );
     let (fx, fy) = (mvx & 7, mvy & 7);
     // Full-pel and fully inside the frame: `(64·a + 32) >> 6 == a`, a verbatim copy.
@@ -1752,9 +1761,9 @@ pub fn mc_chroma(
         && fy == 0
         && ix0 >= 0
         && iy0 >= 0
-        && ix0 + bw as isize <= cw as isize
-        && iy0 + bh as isize <= ch as isize
-        && reference.len() >= cw * ch
+        && (Ex(ix0) + bw as isize).0 <= cw as isize
+        && (Ex(iy0) + bh as isize).0 <= ch as isize
+        && holds_plane(reference, cw, ch)
     {
         let (rx, ry) = (ix0 as usize, iy0 as usize);
         // Const-8 fast path for the full 8×8 chroma block (skip / P_16x16 common
@@ -1762,7 +1771,7 @@ pub fn mc_chroma(
         // `memcpy` call per row. Byte-identical. See the luma twin in `mc_luma`.
         if bw == 8 && bh == 8 {
             for dy in 0..8 {
-                let src = &reference[(ry + dy) * cw + rx..];
+                let src = &reference[((Ix(ry) + dy) * cw + rx).0..];
                 out[dy * 8..dy * 8 + 8].copy_from_slice(&src[..8]);
             }
         } else {
@@ -1771,8 +1780,8 @@ pub fn mc_chroma(
             // the extra arms re-rolled the function -- more than the row memcpys
             // they removed. Measured 2026-11-08; do not retry without re-measuring.
             for dy in 0..bh {
-                let src = &reference[(ry + dy) * cw + rx..][..bw];
-                out[dy * bw..dy * bw + bw].copy_from_slice(src);
+                let src = &reference[((Ix(ry) + dy) * cw + rx).0..][..bw];
+                out[(Ix(dy) * bw).0..(Ix(dy) * bw + bw).0].copy_from_slice(src);
             }
         }
         return;
@@ -1792,11 +1801,11 @@ pub fn mc_chroma(
     // arithmetic, same order. (`mc_chroma_w8` takes any stride >= 9.)
     if ix0 >= 0
         && iy0 >= 0
-        && ix0 + ts as isize <= cw as isize
-        && iy0 + (bh + 1) as isize <= ch as isize
-        && reference.len() >= cw * ch
+        && (Ex(ix0) + ts as isize).0 <= cw as isize
+        && (Ex(iy0) + bh as isize + 1).0 <= ch as isize
+        && holds_plane(reference, cw, ch)
     {
-        let src = &reference[iy0 as usize * cw + ix0 as usize..];
+        let src = &reference[(Ix(iy0 as usize) * cw + ix0 as usize).0..];
         #[cfg(accel)]
         if bw == 8 {
             let abcd = [wa as u8, wb as u8, wc as u8, wd as u8];
@@ -1804,8 +1813,8 @@ pub fn mc_chroma(
             return;
         }
         for r in 0..bh {
-            let (r0, r1) = (&src[r * cw..][..bw + 1], &src[(r + 1) * cw..][..bw + 1]);
-            let orow = &mut out[r * bw..][..bw];
+            let (r0, r1) = (&src[(Ix(r) * cw).0..][..bw + 1], &src[((Ix(r) + 1) * cw).0..][..bw + 1]);
+            let orow = &mut out[(Ix(r) * bw).0..][..bw];
             for ((o, a), b) in orow.iter_mut().zip(r0.windows(2)).zip(r1.windows(2)) {
                 let v = wa * a[0] as i32 + wb * a[1] as i32 + wc * b[0] as i32 + wd * b[1] as i32;
                 *o = ((v + 32) >> 6) as u8;
@@ -1818,19 +1827,19 @@ pub fn mc_chroma(
     // row) instead of two clamps and a checked load per sample; the per-sample
     // form stays for a reference shorter than cw*ch.
     let mut t = [0u8; 9 * 9];
-    if cw > 0 && ch > 0 && reference.len() >= cw * ch {
+    if cw > 0 && ch > 0 && holds_plane(reference, cw, ch) {
         let (left, mid, sx) = clamp_span(ix0, ts, cw);
         for ty in 0..bh + 1 {
-            let ry = (iy0 + ty as isize).clamp(0, ch as isize - 1) as usize * cw;
-            let row = &reference[ry..ry + cw];
-            let trow = &mut t[ty * ts..][..ts];
+            let ry = (Ix((Ex(iy0) + ty as isize).0.clamp(0, (Ex(ch as isize) - 1).0) as usize) * cw).0;
+            let row = &reference[ry..(Ix(ry) + cw).0];
+            let trow = &mut t[(Ix(ty) * ts).0..][..ts];
             trow[..left].fill(row[0]);
             trow[left..left + mid].copy_from_slice(&row[sx..sx + mid]);
             trow[left + mid..].fill(row[cw - 1]);
         }
     } else {
         for ty in 0..bh + 1 {
-            let ry = (iy0 + ty as isize).clamp(0, ch as isize - 1) as usize * cw;
+            let ry = (Ix((Ex(iy0) + ty as isize).0.clamp(0, (Ex(ch as isize) - 1).0) as usize) * cw).0;
             let trow = &mut t[ty * ts..][..ts];
             for (tx, o) in trow.iter_mut().enumerate() {
                 let rx = (ix0 + tx as isize).clamp(0, cw as isize - 1) as usize;
@@ -1849,8 +1858,8 @@ pub fn mc_chroma(
     }
     // Fourth site of the two-row `windows(2)` bilinear (see `mc_chroma_padded`).
     for r in 0..bh {
-        let (r0, r1) = (&t[r * ts..][..bw + 1], &t[(r + 1) * ts..][..bw + 1]);
-        let orow = &mut out[r * bw..][..bw];
+        let (r0, r1) = (&t[(Ix(r) * ts).0..][..bw + 1], &t[((Ix(r) + 1) * ts).0..][..bw + 1]);
+        let orow = &mut out[(Ix(r) * bw).0..][..bw];
         for ((o, a), b) in orow.iter_mut().zip(r0.windows(2)).zip(r1.windows(2)) {
             let v = wa * a[0] as i32 + wb * a[1] as i32 + wc * b[0] as i32 + wd * b[1] as i32;
             *o = ((v + 32) >> 6) as u8;

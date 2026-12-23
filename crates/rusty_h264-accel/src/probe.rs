@@ -289,7 +289,8 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     unsafe fn hsum64(v: __m256i) -> u64 {
         let s = _mm_add_epi64(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        (_mm_cvtsi128_si64(s) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(s, s))) as u64
+        // byte differences of one frame
+        _mm_cvtsi128_si64(s).wrapping_add(_mm_cvtsi128_si64(_mm_unpackhi_epi64(s, s))) as u64
     }
 
     /// The last `n < 4` lanes at `p`, the rest zero.
@@ -323,7 +324,7 @@ mod x86 {
         let (n16, n4, tail) = (nx / 16, nx % 16 / 4, nx % 4);
         let mut s = 0u64;
         for r in 0..ny {
-            let (mut a, mut b) = (cur.add(r * 8 * stride), rf.add(r * 8 * stride));
+            let (mut a, mut b) = (crate::rows::at(cur, r << 3, stride), crate::rows::at(rf, r << 3, stride));
             let mut acc = _mm256_setzero_si256();
             for _ in 0..n16 {
                 let t0 = one(ld(a), ld(b));
@@ -343,7 +344,7 @@ mod x86 {
             if tail != 0 {
                 acc = _mm256_add_epi64(acc, one(ld_tail(a, tail), ld_tail(b, tail)));
             }
-            s += hsum64(acc);
+            s = s.wrapping_add(hsum64(acc));
             if s >= bound {
                 return u64::MAX;
             }
@@ -370,13 +371,13 @@ mod x86 {
         let (n4, tail) = (nx / 4, nx % 4);
         let mut acc = _mm256_setzero_si256();
         for r in 0..ny {
-            let o = r * 8 * stride;
+            let o = crate::rows::off(r << 3, stride);
             for c in 0..n4 {
-                let at = o + c * 32;
+                let at = o.wrapping_add(c << 5); // inside the plane
                 acc = _mm256_add_epi64(acc, one(ld(cur.add(at)), ld(p.add(at)), ld(f.add(at))));
             }
             if tail != 0 {
-                let at = o + n4 * 32;
+                let at = o.wrapping_add(n4 << 5);
                 let t = one(
                     ld_tail(cur.add(at), tail),
                     ld_tail(p.add(at), tail),
@@ -431,22 +432,22 @@ mod x86 {
         const ROOM: usize = 256;
         let mut room = ROOM;
         for r in 0..ny {
-            let (a, b) = (cur.add(r * 8 * stride), rf.add(r * 8 * stride));
+            let (a, b) = (crate::rows::at(cur, r << 3, stride), crate::rows::at(rf, r << 3, stride));
             let mut c = 0;
             while c < n4 {
                 if room == 0 {
                     tot = fold(tot, even, odd);
                     (even, odd, room) = (z, z, ROOM);
                 }
-                let end = n4.min(c + room);
-                room -= end - c;
+                let end = n4.min(c.wrapping_add(room)); // `room` <= 256
+                room = room.wrapping_sub(end.wrapping_sub(c)); // c <= end <= c + room
                 while c < end {
-                    let v = _mm256_shuffle_epi8(ld(a.add(c * 32)), rep);
-                    let w = ld(b.add(c * 32));
+                    let v = _mm256_shuffle_epi8(ld(a.add(c << 5)), rep);
+                    let w = ld(b.add(c << 5));
                     let d = _mm256_sub_epi8(_mm256_max_epu8(v, w), _mm256_min_epu8(v, w));
                     even = _mm256_add_epi16(even, _mm256_and_si256(d, low));
                     odd = _mm256_add_epi16(odd, _mm256_srli_epi16::<8>(d));
-                    c += 1;
+                    c = c.wrapping_add(1);
                 }
             }
             if tail != 0 {
@@ -515,8 +516,8 @@ mod x86 {
         for j in 0..7 {
             let mut acc = [_mm256_setzero_si256(); 7];
             for r in 0..ny {
-                let c = cur.add(r * row);
-                let a = rf.add((2 * r + j) * 2 * row);
+                let c = crate::rows::at(cur, r, row);
+                let a = crate::rows::at(rf, (r << 1).wrapping_add(j) << 1, row);
                 let b = a.add(row);
                 for k in 0..full {
                     let v = ld(c.add(k * 32));
@@ -552,7 +553,7 @@ mod x86 {
         let low = _mm_set1_epi16(0xff);
         let (mut s, mut q) = (_mm_setzero_si128(), _mm_setzero_si128());
         for r in 0..8 {
-            let v = _mm_and_si128(_mm_loadu_si128(a.add(2 * r * stride) as *const __m128i), low);
+            let v = _mm_and_si128(_mm_loadu_si128(crate::rows::at(a, 2 * r, stride) as *const __m128i), low);
             // 8 rows of 255 per lane, and two squares per i32 lane: no overflow.
             s = _mm_add_epi16(s, v);
             q = _mm_add_epi32(q, _mm_madd_epi16(v, v));

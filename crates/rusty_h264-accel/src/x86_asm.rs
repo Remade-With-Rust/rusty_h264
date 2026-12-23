@@ -789,7 +789,7 @@ unsafe fn dequant_4x4_avx2(out: &mut [i32; 16], levels: &[i32; 16], ls: &[i32; 1
         let c = _mm_cvtsi32_si128(shift - 4);
         (_mm256_sll_epi32(p0, c), _mm256_sll_epi32(p1, c))
     } else {
-        let add = _mm256_set1_epi32(1 << (3 - shift));
+        let add = _mm256_set1_epi32(8 >> shift); // 1 << (3 - shift)
         let c = _mm_cvtsi32_si128(4 - shift);
         (
             _mm256_sra_epi32(_mm256_add_epi32(p0, add), c),

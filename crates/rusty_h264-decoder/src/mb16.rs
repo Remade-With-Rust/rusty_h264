@@ -4728,7 +4728,7 @@ impl FrameDecoder {
                 I4Add::None
             } else if nnzs[blk] == 1 && scan[0] != 0 {
                 edcstat::bump(&edcstat::I4_DC, 1);
-                I4Add::Flat((dequant_first(scan[0], dq) + 32) >> 6)
+                I4Add::Flat(dequant_first(scan[0], dq).wrapping_add(32) >> 6)
             } else {
                 edcstat::bump(&edcstat::I4_DENSE, 1);
                 I4Add::Scan { scan, ls: &dq.ls, add: dq.add, sr: dq.sr }

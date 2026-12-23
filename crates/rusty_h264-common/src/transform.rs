@@ -10,6 +10,7 @@
 //! every conforming decoder using the exact spec tables below, so the forward
 //! quantizer must be the faithful inverse of that process.
 
+use crate::exact::Ex;
 #[allow(unused_imports)]
 use crate::fmath::{F32Ext as _, F64Ext as _};
 #[allow(unused_imports)]
@@ -103,23 +104,29 @@ const fn flatten_level_scale() -> [[i32; 16]; 6] {
 const LEVEL_SCALE_FLAT: [[i32; 16]; 6] = flatten_level_scale();
 
 /// One-dimensional forward core transform butterfly (rows of `Cf`).
+///
+/// Range (H-05): one pass grows a value at most 6-fold, so a residual (at most
+/// 255 in size, 2^14 for 14-bit samples) stays below 2^20 through both passes.
 #[inline]
 fn fwd_1d(x0: i32, x1: i32, x2: i32, x3: i32) -> (i32, i32, i32, i32) {
+    let (x0, x1) = (Ex(x0), Ex(x1));
     let t0 = x0 + x3;
     let t1 = x1 + x2;
     let t2 = x1 - x2;
     let t3 = x0 - x3;
-    (t0 + t1, 2 * t3 + t2, t0 - t1, t3 - 2 * t2)
+    ((t0 + t1).0, (t3 * 2 + t2).0, (t0 - t1).0, (t3 - t2 * 2).0)
 }
 
-/// One-dimensional inverse core transform butterfly (rows of `Ci`).
+/// One-dimensional inverse core transform butterfly (rows of `Ci`). It wraps, in every
+/// build and as the SIMD kernels do: a damaged stream's coefficients may be anything.
 #[inline]
 fn inv_1d(d0: i32, d1: i32, d2: i32, d3: i32) -> (i32, i32, i32, i32) {
-    let e0 = d0 + d2;
-    let e1 = d0 - d2;
-    let e2 = (d1 >> 1) - d3;
-    let e3 = d1 + (d3 >> 1);
-    (e0 + e3, e1 + e2, e1 - e2, e0 - e3)
+    use core::num::Wrapping as W;
+    let e0 = W(d0) + W(d2);
+    let e1 = W(d0) - W(d2);
+    let e2 = W(d1 >> 1) - W(d3);
+    let e3 = W(d1) + W(d3 >> 1);
+    ((e0 + e3).0, (e1 + e2).0, (e1 - e2).0, (e0 - e3).0)
 }
 
 /// Forward core transform `W = Cf · X · Cfᵀ` over a row-major 4×4 block.
@@ -164,11 +171,14 @@ pub fn quantize(coeffs: &[i32; 16], qp: u8, dz_div: i64) -> [i32; 16] {
     let ff = quant_dz_ff(qp, dz_div);
     const POS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
     let mut out = [0i32; 16];
+    // Range (H-05): `|c|` is at most 36 * 255 = 9180 for the transform of a residual
+    // of 8-bit samples, and `ff` and `mf_oh` are `i16`, so the product is at most
+    // (9180 + 32767) * 32767 < 2^31 (it holds up to `|c|` = 32767).
     for idx in 0..16 {
         let p = POS[idx];
-        let a = coeffs[idx].unsigned_abs() as i32;
-        let lvl = ((a + ff[p] as i32) * mf_oh[p] as i32) >> 16;
-        out[idx] = if coeffs[idx] < 0 { -lvl } else { lvl };
+        let a = Ex(coeffs[idx].unsigned_abs() as i32);
+        let lvl = ((a + ff[p] as i32) * mf_oh[p] as i32).0 >> 16;
+        out[idx] = if coeffs[idx] < 0 { lvl.wrapping_neg() } else { lvl };
     }
     out
 }
@@ -702,7 +712,7 @@ pub fn inverse_core(coeffs: &[i32; 16]) -> [i32; 16] {
         m[12 + c] = d;
     }
     for v in m.iter_mut() {
-        *v = (*v + 32) >> 6;
+        *v = v.wrapping_add(32) >> 6;
     }
     m
 }
@@ -769,6 +779,8 @@ const POS_GROUP_8X8_FLAT: [usize; 64] = {
 /// One-dimensional inverse 8×8 transform (spec §8.5.13.2 butterfly).
 #[inline]
 fn inv_1d_8x8(d: &[i32; 8]) -> [i32; 8] {
+    // Wraps, as `inv_1d` does and for the same reason.
+    let d = d.map(core::num::Wrapping);
     let a0 = d[0] + d[4];
     let a4 = d[0] - d[4];
     let a2 = (d[2] >> 1) - d[6];
@@ -786,14 +798,14 @@ fn inv_1d_8x8(d: &[i32; 8]) -> [i32; 8] {
     let b3 = a3 + (a5 >> 2);
     let b5 = (a3 >> 2) - a5;
     [
-        b0 + b7,
-        b2 + b5,
-        b4 + b3,
-        b6 + b1,
-        b6 - b1,
-        b4 - b3,
-        b2 - b5,
-        b0 - b7,
+        (b0 + b7).0,
+        (b2 + b5).0,
+        (b4 + b3).0,
+        (b6 + b1).0,
+        (b6 - b1).0,
+        (b4 - b3).0,
+        (b2 - b5).0,
+        (b0 - b7).0,
     ]
 }
 
@@ -848,7 +860,7 @@ pub fn inverse_core_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
         }
     }
     for v in m.iter_mut() {
-        *v = (*v + 32) >> 6;
+        *v = v.wrapping_add(32) >> 6;
     }
     m
 }
@@ -1134,9 +1146,15 @@ pub fn quantize_8x8(coeffs: &[i32; 64], qp: u8, weight: &[i32; 64], dz_div: i64)
 // ---- Secondary DC transforms for I_16x16 luma and chroma (Hadamard) ----
 
 /// In-place 1D 4-point Hadamard (its own inverse up to scale).
+///
+/// Range (H-05): the inputs are DC coefficients (below 2^19) or parsed levels, and two
+/// passes add four bits. A damaged stream's levels may be anything: those sums wrap, in
+/// every build, and give a wrong picture rather than a panic.
 #[inline]
 fn hadamard_1d(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
-    (a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d)
+    use core::num::Wrapping as W;
+    let (a, b, c, d) = (W(a), W(b), W(c), W(d));
+    ((a + b + c + d).0, (a + b - c - d).0, (a - b - c + d).0, (a - b + c - d).0)
 }
 
 /// 4×4 Hadamard transform (rows then columns), used for the I_16x16 luma DC
@@ -1470,8 +1488,9 @@ pub fn forward_quant_luma_dc(dc: &[i32; 16], qp: u8, intra: bool) -> [i32; 16] {
     let mf = QUANT_MF[m][0] as i64;
     let mut out = [0i32; 16];
     for (o, &fv) in out.iter_mut().zip(f.iter()) {
-        let level = ((fv.abs() as i64) * mf + off) >> qbits;
-        *o = if fv < 0 { -level as i32 } else { level as i32 };
+        // |fv| <= 2^31 and `mf` < 2^14, `off` < 2^25: below 2^46 whatever `fv` is.
+        let level = ((Ex(fv.unsigned_abs() as i64) * mf + off).0 >> qbits) as i32;
+        *o = if fv < 0 { level.wrapping_neg() } else { level };
     }
     out
 }
@@ -1487,12 +1506,28 @@ pub fn inverse_quant_luma_dc(levels: &[i32; 16], qp: u8) -> [i32; 16] {
     let mut out = [0i32; 16];
     for (o, &gv) in out.iter_mut().zip(g.iter()) {
         *o = if qp >= 36 {
-            (gv * level_scale) << (shift - 6)
+            gv.wrapping_mul(level_scale) << (shift - 6)
         } else {
-            (gv * level_scale + (1 << (5 - shift))) >> (6 - shift)
+            gv.wrapping_mul(level_scale).wrapping_add(1 << (5 - shift)) >> (6 - shift)
         };
     }
     out
+}
+
+/// [`inverse_quant_luma_dc`] for levels no larger than 2^17, which is every level of
+/// an 8-bit picture: a sum of sixteen times a scale of at most 288 stays below 2^30,
+/// so the product needs no overflow test (as [`inverse_quant_chroma_dc8`]).
+pub fn inverse_quant_luma_dc8(levels: &[i32; 16], qp: u8) -> [i32; 16] {
+    let _g = crate::prof::scope(crate::prof::Stage::Dequant);
+    debug_assert!(levels.iter().all(|l| l.unsigned_abs() <= 1 << 17));
+    let g = hadamard_4x4(levels);
+    let shift = (qp / 6) as u32;
+    let level_scale = NORM_ADJUST[(qp % 6) as usize][0] << 4;
+    if qp >= 36 {
+        g.map(|gv| (Ex(gv) * level_scale).0 << (shift - 6))
+    } else {
+        g.map(|gv| (Ex(gv) * level_scale + (1 << (5 - shift))).0 >> (6 - shift))
+    }
 }
 
 /// `inverse_quant_luma_dc` with the scaling matrix's DC weight (`w00`, the
@@ -1505,9 +1540,9 @@ pub fn inverse_quant_luma_dc_weighted(levels: &[i32; 16], qp: u8, w00: i32) -> [
     let mut out = [0i32; 16];
     for (o, &gv) in out.iter_mut().zip(g.iter()) {
         *o = if qp >= 36 {
-            (gv * level_scale) << (shift - 6)
+            gv.wrapping_mul(level_scale) << (shift - 6)
         } else {
-            (gv * level_scale + (1 << (5 - shift))) >> (6 - shift)
+            gv.wrapping_mul(level_scale).wrapping_add(1 << (5 - shift)) >> (6 - shift)
         };
     }
     out
@@ -1578,12 +1613,14 @@ pub fn inverse_quant_chroma_dc_weighted(levels: &[i32; 4], qp: u8, w00: i32) -> 
     let level_scale = w00 * NORM_ADJUST[m][0];
     let mut out = [0i32; 4];
     for (o, &gv) in out.iter_mut().zip(g.iter()) {
-        *o = ((gv * level_scale) << shift) >> 5;
+        *o = (gv.wrapping_mul(level_scale) << shift) >> 5; // wraps as the flat form does
     }
     out
 }
 
-/// 2×2 Hadamard for a chroma DC block (its own inverse up to scale).
+/// 2×2 Hadamard for a chroma DC block (its own inverse up to scale). Two bits of
+/// growth on the inputs [`hadamard_1d`] describes.
+#[inline]
 pub fn hadamard_2x2(dc: &[i32; 4]) -> [i32; 4] {
     use core::num::Wrapping as W;
     // Sums of four 16-bit levels, or of four transform DCs below 2^20.
@@ -1604,10 +1641,24 @@ pub fn forward_quant_chroma_dc(dc: &[i32; 4], qp: u8, intra: bool) -> [i32; 4] {
     let mf = QUANT_MF[m][0] as i64;
     let mut out = [0i32; 4];
     for (o, &fv) in out.iter_mut().zip(f.iter()) {
-        let level = ((fv.abs() as i64) * mf + 2 * off) >> (qbits + 1);
-        *o = if fv < 0 { -level as i32 } else { level as i32 };
+        // |fv| <= 2^31, `mf` < 2^14 and `off` < 2^23: below 2^46 whatever `fv` is.
+        let level = ((Ex(fv.unsigned_abs() as i64) * mf + 2 * off).0 >> (qbits + 1)) as i32;
+        *o = if fv < 0 { level.wrapping_neg() } else { level };
     }
     out
+}
+
+/// [`inverse_quant_chroma_dc`] for levels no larger than 2^17, which is every level
+/// of an 8-bit picture: a sum of four times a scale of at most 288 stays below 2^28,
+/// so the product needs no overflow test. Levels of deeper pictures can be larger and
+/// use the general form.
+pub fn inverse_quant_chroma_dc8(levels: &[i32; 4], qp: u8) -> [i32; 4] {
+    let _g = crate::prof::scope(crate::prof::Stage::Dequant);
+    debug_assert!(levels.iter().all(|l| l.unsigned_abs() <= 1 << 17));
+    let g = hadamard_2x2(levels);
+    let shift = (qp / 6) as i32;
+    let level_scale = NORM_ADJUST[(qp % 6) as usize][0] << 4;
+    g.map(|gv| ((Ex(gv) * level_scale).0 << shift) >> 5)
 }
 
 /// Inverse quantization + transform of a chroma DC block (spec §8.5.11.2).
@@ -1629,6 +1680,54 @@ pub fn inverse_quant_chroma_dc(levels: &[i32; 4], qp: u8) -> [i32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged stream can hold any level: the inverse DC transforms wrap on them, the
+    /// scan-order kernel exactly as its scalar form, and none panics in a checked build.
+    #[test]
+    fn inverse_dc_wraps_on_any_level() {
+        for v in [i32::MIN, i32::MAX, 1 << 24, -(1 << 29), 32767, -32768] {
+            for qp in 0..52u8 {
+                for w in [None, Some(16), Some(255)] {
+                    let scan: [i32; 16] = core::array::from_fn(|i| if i % 3 == 0 { v } else { v.wrapping_neg() });
+                    let raster = crate::cavlc::un_scan_4x4_dcac(&scan);
+                    let want = match w {
+                        Some(w) => inverse_quant_luma_dc_weighted(&raster, qp, w),
+                        None => inverse_quant_luma_dc(&raster, qp),
+                    };
+                    assert_eq!(inverse_quant_luma_dc_scan(&scan, qp, w), want, "{v} qp {qp} {w:?}");
+                    let c = [v, v.wrapping_neg(), v, v];
+                    let chroma = inverse_quant_chroma_dc_weighted(&c, qp, w.unwrap_or(16));
+                    if w != Some(255) {
+                        assert_eq!(chroma, inverse_quant_chroma_dc(&c, qp), "{v} qp {qp}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The 8-bit DC forms are the general ones on every level they accept, up to the
+    /// extreme of that range in every sign pattern and at every QP.
+    #[test]
+    fn dc8_forms_match_the_general_ones() {
+        const M: i32 = 1 << 17;
+        let mut s = 0x2545_f491u32;
+        let mut rnd = |lim: i32| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) as i32 % (lim + 1) * if s & 1 == 0 { 1 } else { -1 }
+        };
+        for qp in 0..52u8 {
+            for k in 0..64 {
+                let lim = [0, 1, 40, 2063, M][k % 5];
+                let mut l: [i32; 16] = core::array::from_fn(|_| rnd(lim));
+                if k < 3 {
+                    l = core::array::from_fn(|i| if k == 0 || (i >> k) & 1 == 0 { M } else { -M });
+                }
+                let c = [l[0], l[1], l[2], l[3]];
+                assert_eq!(inverse_quant_luma_dc8(&l, qp), inverse_quant_luma_dc(&l, qp), "qp {qp}");
+                assert_eq!(inverse_quant_chroma_dc8(&c, qp), inverse_quant_chroma_dc(&c, qp), "qp {qp}");
+            }
+        }
+    }
 
     /// The AVX2 dequant twin must be BIT-IDENTICAL to the scalar oracle — these are
     /// exact integer ops, so this is `assert_eq!`, not a tolerance.

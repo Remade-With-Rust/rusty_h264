@@ -80,9 +80,10 @@ impl<'a> MeCtx<'a> {
         }
         // px/py are padded-plane coordinates of the candidate's top-left sample;
         // the +1 covers the quarter phases' shifted operand (offset 1 or stride).
-        let px_max = pw as isize - w as isize - 1;
-        let py_max = ph as isize - h as isize - 1;
-        // Quarter-sample positions stay far inside i32.
+        // Every length is tested below against 2^24 before a result is used, so
+        // neither these nor the quarter-sample positions wrap.
+        let px_max = (pw as isize).wrapping_sub(w as isize).wrapping_sub(1);
+        let py_max = (ph as isize).wrapping_sub(h as isize).wrapping_sub(1);
         if px_max < 0 || py_max < 0 || pw.max(ph).max(lx).max(ly).max(pad) > 1 << 24 {
             return None;
         }
@@ -92,8 +93,8 @@ impl<'a> MeCtx<'a> {
             stride,
             px_max: px_max as u32,
             py_max: py_max as u32,
-            qx: 4 * (lx + pad) as i32,
-            qy: 4 * (ly + pad) as i32,
+            qx: (lx.wrapping_add(pad) as i32) << 2,
+            qy: (ly.wrapping_add(pad) as i32) << 2,
             tr,
         })
     }
@@ -109,7 +110,8 @@ impl<'a> MeCtx<'a> {
         if px > self.px_max || py > self.py_max {
             return None;
         }
-        let base = py as usize * self.stride + px as usize;
+        // INVARIANT: at most `pw * ph` by the window test, which `new` formed checked.
+        let base = crate::rows::off(py as usize, self.stride).wrapping_add(px as usize);
         let [pa, pb, da, db] = PHASES[(x & 3 | (y & 3) << 2) as usize];
         // SAFETY: an operand block starts at most one sample right of or one row below
         // `base`; that, `(h-1)·stride + w` and the slack are inside every plane by the
@@ -118,7 +120,7 @@ impl<'a> MeCtx<'a> {
         Some(unsafe {
             let at = |p: u8, d: u8| {
                 let plane = self.planes[p as usize & 3];
-                plane.as_ptr().add(base + self.shift[d as usize & 3])
+                plane.as_ptr().add(base.wrapping_add(self.shift[d as usize & 3]))
             };
             if pa == pb {
                 self.tr.one(at(pa, 0), self.stride)

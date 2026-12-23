@@ -59,7 +59,8 @@ impl SatdSource {
         if (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
             && matches!((self.w, self.h), (16, 16) | (16, 8) | (8, 16) | (8, 8))
             && ss <= 1 << 24
-            && src.len() >= (self.h - 1) * ss + self.w
+            // (`h <= 16`, `ss <= 2^24`: the product does not wrap.)
+            && src.len() >= crate::rows::off(self.h.wrapping_sub(1), ss).wrapping_add(self.w)
         {
             let out = self.rows.as_mut_ptr() as *mut core::arch::x86_64::__m256i;
             // SAFETY: AVX2, the shape and the block's extent in `src` were just checked;
@@ -224,7 +225,8 @@ mod x86 {
         let v = _mm256_madd_epi16(acc, _mm256_set1_epi16(2));
         let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b11_10_11_10>(v));
-        (_mm_cvtsi128_si32(v) + _mm_extract_epi32::<1>(v)) as u32
+        // At most 256 differences of 255, each counted 16 times over: below 2^21.
+        _mm_cvtsi128_si32(v).wrapping_add(_mm_extract_epi32::<1>(v)) as u32
     }
 
     /// [`total`] of four accumulators.
@@ -243,14 +245,14 @@ mod x86 {
         if w == 16 {
             let coef = coef16();
             for r in 0..h {
-                _mm256_storeu_si256(out.add(r), _mm256_maddubs_epi16(both(s.add(r * ss)), coef));
+                _mm256_storeu_si256(out.add(r), _mm256_maddubs_epi16(both(crate::rows::at(s, r, ss)), coef));
             }
         } else {
             let coef = coef8();
             for b in 0..h / 8 {
                 for r in 0..4 {
-                    let p = s.add((8 * b + r) * ss);
-                    let v = _mm256_maddubs_epi16(halves(l8x2(p, p.add(4 * ss))), coef);
+                    let p = crate::rows::at(s, 8 * b + r, ss);
+                    let v = _mm256_maddubs_epi16(halves(l8x2(p, crate::rows::at(p, 4, ss))), coef);
                     _mm256_storeu_si256(out.add(4 * b + r), v);
                 }
             }
@@ -281,12 +283,12 @@ mod x86 {
         b: usize,
         acc: __m256i,
     ) -> __m256i {
-        let (s, r, coef) = (s.add(4 * b), r.add(b * rows(WIDE) * rs), coef(WIDE));
+        let (s, r, coef) = (s.add(b << 2), crate::rows::at(r, crate::rows::off(b, rows(WIDE)), rs), coef(WIDE));
         let d = |i: usize| {
             let v = if WIDE {
-                both(r.add(i * rs))
+                both(crate::rows::at(r, i, rs))
             } else {
-                halves(l8x2(r.add(i * rs), r.add((4 + i) * rs)))
+                halves(l8x2(crate::rows::at(r, i, rs), crate::rows::at(r, 4 + i, rs)))
             };
             _mm256_sub_epi16(_mm256_maddubs_epi16(v, coef), *s.add(i))
         };
@@ -303,14 +305,14 @@ mod x86 {
         b: usize,
         acc: __m256i,
     ) -> __m256i {
-        let (at, coef) = (b * rows(WIDE) * rs, coef(WIDE));
-        let (s, p, q) = (s.add(4 * b), p.add(at), q.add(at));
+        let (at, coef) = (b * rows(WIDE), coef(WIDE));
+        let (s, p, q) = (s.add(4 * b), crate::rows::at(p, at, rs), crate::rows::at(q, at, rs));
         let d = |i: usize| {
             let v = if WIDE {
-                _mm256_avg_epu8(both(p.add(i * rs)), both(q.add(i * rs)))
+                _mm256_avg_epu8(both(crate::rows::at(p, i, rs)), both(crate::rows::at(q, i, rs)))
             } else {
-                let x = l8x2(p.add(i * rs), p.add((4 + i) * rs));
-                let y = l8x2(q.add(i * rs), q.add((4 + i) * rs));
+                let x = l8x2(crate::rows::at(p, i, rs), crate::rows::at(p, 4 + i, rs));
+                let y = l8x2(crate::rows::at(q, i, rs), crate::rows::at(q, 4 + i, rs));
                 halves(_mm_avg_epu8(x, y))
             };
             _mm256_sub_epi16(_mm256_maddubs_epi16(v, coef), *s.add(i))
@@ -368,10 +370,10 @@ mod x86 {
         let mut b = 0;
         let sums = loop {
             for _ in 0..half {
-                for (acc, &r) in acc.iter_mut().zip(r) {
-                    *acc = add_one::<WIDE>(s, r, rs, b, *acc);
+                for k in 0..4 {
+                    acc[k] = add_one::<WIDE>(s, r[k], rs, b, acc[k]);
                 }
-                b += 1;
+                b = b.wrapping_add(1); // at most `BANDS`
             }
             let t = totals(&acc);
             if b == BANDS {

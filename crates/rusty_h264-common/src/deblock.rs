@@ -10,6 +10,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::exact::Ex;
+use crate::geom::Ix;
+
 /// `α` threshold indexed by `indexA` (= clipped QP), spec Table 8-16.
 #[rustfmt::skip]
 const ALPHA: [i32; 52] = [
@@ -1415,7 +1418,7 @@ pub fn pack_mb_into(
     *rec = MbPack::default();
     let (bx0, by0) = (mb_x * 4, mb_y * 4);
     let w4 = info.w4;
-    let base = by0 * w4 + bx0;
+    let base = (Ix(by0) * w4 + bx0).0;
     rec.inter = info.inter.get(base).copied().unwrap_or(false);
     // AN INTRA MACROBLOCK'S RECORD IS ONE BOOLEAN.
     //
@@ -1529,7 +1532,7 @@ pub fn pack_mb_into(
     // same hoist was refuted here once before, on an earlier shape of this
     // function, so this is its second independent refutation.
     for r in 0..4 {
-        let row = base + r * w4;
+        let row = (Ix(base) + Ix(r) * w4).0;
         // ROW SLICES, NOT STRIDED INDEXES. One bounds check per grid per ROW
         // instead of one per BLOCK - the same shape the batch-10 motion-grid
         // gathers used. It took `pack_mb` from six `panic_bounds_check` edges
@@ -1538,9 +1541,9 @@ pub fn pack_mb_into(
         // `ref_id`). The List-1 arrays are NOT dead when `has1` is false -
         // `mb_uniform` hands `mvx1`/`mvy1`/`ref1` to the AVX2 kernel
         // unconditionally - so their defaults must stand.
-        let nnz = &info.nnz[row..row + 4];
-        let mvr = &info.mv[row..row + 4];
-        let rid = &info.ref_id[row..row + 4];
+        let nnz = &info.nnz[row..(Ix(row) + 4).0];
+        let mvr = &info.mv[row..(Ix(row) + 4).0];
+        let rid = &info.ref_id[row..(Ix(row) + 4).0];
         // `map0` is a property of the SLICE, so it is invariant across all 16
         // blocks -- hand-unswitched here so the identity case carries no test at
         // all and the mapped case tests nothing per block either.
@@ -2993,7 +2996,7 @@ fn derive_mb_general(
     let fast_kind = if use_tile && !kind_off {
         match info
             .kind
-            .get(mb_y * mb_w + mb_x)
+            .get((Ix(mb_y) * mb_w + mb_x).0)
             .copied()
             .and_then(MbKind::from_u8)
         {
@@ -3596,17 +3599,17 @@ fn filter_frame_rows_impl<const PRE: bool>(
                             qp_cur
                         }
                     });
-                    let qpav = (ql + qp_cur + 1) >> 1;
+                    let qpav = (Ex(ql) + qp_cur + 1).0 >> 1; // QPs, below 2^7
                     thresholds_lanes(qpav, offset_a, offset_b, &TC_LUMA_LANES)
                 } else {
                     int_y
                 };
-                let x = mb_x * 16 + be * 4;
+                let x = (Ix(mb_x) * 16 + Ix(be) * 4).0;
                 // Vertical edge via openh264's transpose → V-filter → transpose-back
                 // (the `DeblockLumaLt4H` wrapper). tc per 4-row segment (−1 = skip).
                 #[cfg(accel)]
                 {
-                    let base = mb_y * 16 * cw + (x - 4); // p3 column, top row
+                    let base = (Ix(mb_y) * 16 * cw + (Ix(x) - 4)).0; // p3 column, top row
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_luma_eq4_h(&mut y[base..], cw, alpha_y, beta_y);
                     } else {
@@ -3691,18 +3694,18 @@ fn filter_frame_rows_impl<const PRE: bool>(
                 let (alpha_y, beta_y, tcl) = if mb_edge {
                     let qu =
                         *qp_up.get_or_insert_with(|| qp_up_row.map_or(qp_cur, |r| r[mb_x] as i32));
-                    let qpav = (qu + qp_cur + 1) >> 1;
+                    let qpav = (Ex(qu) + qp_cur + 1).0 >> 1;
                     thresholds_lanes(qpav, offset_a, offset_b, &TC_LUMA_LANES)
                 } else {
                     int_y
                 };
-                let yy = mb_y * 16 + be * 4;
+                let yy = (Ix(mb_y) * 16 + Ix(be) * 4).0;
                 // openh264's DeblockLumaLt4V/Eq4V filter the whole 16-column horizontal
                 // edge at once (p/q vertical; plane 16-aligned via AlignedBytes).
                 // bit-identical spec filter; tc per 4-column segment (−1 = skip).
                 #[cfg(accel)]
                 {
-                    let base = (yy - 4) * cw + mb_x * 16; // p3 row (4 rows above q0)
+                    let base = ((Ix(yy) - 4) * cw + Ix(mb_x) * 16).0; // p3 row (4 rows above q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_luma_eq4_v(&mut y[base..], cw, alpha_y, beta_y);
                     } else {
@@ -3825,7 +3828,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                     } else {
                         int_c
                     };
-                    let base = (mb_y * 8) * ccw + (x - 2); // p1 (2 cols left of q0)
+                    let base = ((Ix(mb_y) * 8) * ccw + (Ix(x) - 2)).0; // p1 (2 cols left of q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_chroma_eq4_h(
                             &mut u[base..],
@@ -3855,7 +3858,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                         continue; // internal bs all 0 (flat inter MB)
                     }
                     let mb_edge = cye == 0;
-                    let yy = mb_y * 8 + cye;
+                    let yy = (Ix(mb_y) * 8 + cye).0;
                     if fs {
                         filtstat::bump(&filtstat::FR_CHROMA_TESTED, 1);
                     }
@@ -3897,7 +3900,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                     } else {
                         int_c
                     };
-                    let base = (yy - 2) * ccw + mb_x * 8; // p1 (2 rows above q0)
+                    let base = ((Ix(yy) - 2) * ccw + Ix(mb_x) * 8).0; // p1 (2 rows above q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_chroma_eq4_v(
                             &mut u[base..],
