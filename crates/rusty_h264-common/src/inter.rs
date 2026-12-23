@@ -2017,6 +2017,7 @@ pub fn mc_into(
     avg: bool,
 ) {
     let _g = crate::prof::scope(crate::prof::Stage::InterMc);
+    #[cfg_attr(not(accel), allow(unused_mut))]
     let mut luma_done = false;
     #[cfg(accel)]
     {
