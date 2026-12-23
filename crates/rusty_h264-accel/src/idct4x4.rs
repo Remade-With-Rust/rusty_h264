@@ -716,7 +716,7 @@ mod in_place_tests {
     fn in_place_matches_two_buffer() {
         let mut seed = 7u32;
         let stride = 19usize;
-        for trial in 0..4000 {
+        for trial in 0..crate::test_rounds(4000) {
             let mag = [2, 60, 300, 5_000, 40_000][trial % 5];
             let mut v = || lcg(&mut seed) % (2 * mag + 1) - mag;
             let scan: [i32; 16] = core::array::from_fn(|k| if k == 15 { 0 } else { v() });

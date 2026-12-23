@@ -83,7 +83,7 @@ mod tests {
                 assert_eq!(nonzero_mask(&c), 1 << i, "n {N} lane {i} value {v}");
             }
         }
-        for round in 0..2000 {
+        for round in 0..crate::test_rounds(2000) as u32 {
             let c: [i32; N] = core::array::from_fn(|_| {
                 let r = next();
                 if r % 7 < round % 8 { 0 } else { (next() as i32) >> (r % 31) }

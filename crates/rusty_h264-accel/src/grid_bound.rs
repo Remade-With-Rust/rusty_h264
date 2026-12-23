@@ -273,7 +273,8 @@ mod tests {
         };
         let (rs, ss) = (128usize, 40usize);
         let mut ran = 0;
-        for k in 0..240usize {
+        // Seven rounds under Miri meet every shape and every grid size.
+        for k in (0..240usize).step_by(if cfg!(miri) { 37 } else { 1 }) {
             let (w, h) = [(16, 16), (16, 8), (8, 16), (8, 8)][k % 4];
             let n = [17, 16, 1, 32, 9][k % 5];
             let flat = k % 3;
@@ -316,6 +317,6 @@ mod tests {
             let (i, j) = b.argmin();
             assert_eq!(b.get(i, j), least);
         }
-        assert!(ran > 200);
+        assert!(ran > if cfg!(miri) { 4 } else { 200 }, "{ran}");
     }
 }

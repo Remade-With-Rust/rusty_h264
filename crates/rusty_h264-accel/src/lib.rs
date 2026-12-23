@@ -76,8 +76,14 @@ pub(crate) mod rows {
         /// # Safety
         /// As [`pointer::sub`]: the result must stay inside the allocation.
         unsafe fn minus(self, n: usize) -> Self;
+        /// `self.wrapping_add(n)`: the result may lie anywhere.
+        fn step(self, n: usize) -> Self;
     }
     impl<T> Ptr for *const T {
+        #[inline(always)]
+        fn step(self, n: usize) -> Self {
+            self.wrapping_add(n)
+        }
         #[inline(always)]
         unsafe fn plus(self, n: usize) -> Self {
             // SAFETY: forwarded contract of `pointer::add`.
@@ -90,6 +96,10 @@ pub(crate) mod rows {
         }
     }
     impl<T> Ptr for *mut T {
+        #[inline(always)]
+        fn step(self, n: usize) -> Self {
+            self.wrapping_add(n)
+        }
         #[inline(always)]
         unsafe fn plus(self, n: usize) -> Self {
             // SAFETY: forwarded contract of `pointer::add`.
@@ -116,6 +126,15 @@ pub(crate) mod rows {
         );
         // SAFETY: in-allocation by the caller's contract (module docs).
         unsafe { p.plus(k.wrapping_mul(stride)) }
+    }
+
+    /// `p` moved down `k` rows for the next turn of a loop. After the last turn that is
+    /// below the block, and in the last rows of a plane outside its allocation, which
+    /// [`at`] may not form even if nothing is read there.
+    #[inline(always)]
+    #[allow(dead_code)] // which kernels exist depends on the target
+    pub(crate) fn step<P: Ptr>(p: P, k: usize, stride: usize) -> P {
+        p.step(k.wrapping_mul(stride))
     }
 
     /// `p - k * stride` elements: [`at`], upwards.

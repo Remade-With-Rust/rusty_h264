@@ -256,8 +256,8 @@ mod x86 {
                 acc = _mm_add_epi64(acc, _mm_sad_epu8(a, b));
             }
             let rows = if w == 16 { 4 } else { 8 };
-            s = crate::rows::at(s, rows, ss);
-            r = crate::rows::at(r, rows, rs);
+            s = crate::rows::step(s, rows, ss);
+            r = crate::rows::step(r, rows, rs);
         }
         // Two sums of at most 128 bytes each.
         _mm_cvtsi128_si32(acc).wrapping_add(_mm_extract_epi16::<4>(acc)) as u32
@@ -288,7 +288,7 @@ mod x86 {
                 let v = _mm256_broadcastsi128_si256(ld(s));
                 a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(ld(p), ld(p.offset(d1)))));
                 a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(ld(p.offset(d2)), ld(p.offset(d3)))));
-                (s, p) = (s.add(ss), p.add(rs));
+                (s, p) = (crate::rows::step(s, 1, ss), crate::rows::step(p, 1, rs));
             }
         } else {
             for _ in 0..h / 2 {
@@ -297,7 +297,7 @@ mod x86 {
                 let two_rows = |d: isize| l8x2(p.offset(d), q.offset(d));
                 a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(l8x2(p, q), two_rows(d1))));
                 a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(two_rows(d2), two_rows(d3))));
-                (s, p) = (crate::rows::at(s, 2, ss), crate::rows::at(p, 2, rs));
+                (s, p) = (crate::rows::step(s, 2, ss), crate::rows::step(p, 2, rs));
             }
         }
         // [0a 0b | 1a 1b] and [2a 2b | 3a 3b], each half below 2^16: narrow the 64-bit
@@ -349,8 +349,16 @@ mod tests {
                     v as u32
                 })
             };
-            for y in (-88..=(4 * ph as i32 + 20)).step_by(2).chain([-4000, 4000, 1]) {
-                for x in [-4000, -132, -68, -65, -64, -60, -4, -1, 0, 1, 2, 4, 64, 68, 72, 124, 128, 132, 9000] {
+            let all: Vec<i32> = (-88..=(4 * ph as i32 + 20)).step_by(2).chain([-4000, 4000, 1]).collect();
+            // Under Miri: outside, across and exactly on each border, for both sizes.
+            let ys = if cfg!(miri) { vec![-4000, -64, -33, -4, 0, 32, 36, 64, 100, 4000] } else { all };
+            let xs: &[i32] = if cfg!(miri) {
+                &[-4000, -64, 0, 1, 64, 96, 9000]
+            } else {
+                &[-4000, -132, -68, -65, -64, -60, -4, -1, 0, 1, 2, 4, 64, 68, 72, 124, 128, 132, 9000]
+            };
+            for y in ys {
+                for &x in xs {
                     let mv = (x, y);
                     assert_eq!(c.eval(mv), want(mv), "{w}x{h} {mv:?}");
                     for step in [4, 16] {
@@ -388,7 +396,7 @@ mod tests {
             (s >> 24) as u8
         };
         let (pw, ph, rs, ss) = (48usize, 32usize, 53usize, 21usize);
-        for kind in 0..3 {
+        for kind in 0..if cfg!(miri) { 1 } else { 3 } {
             let mut px = |x: usize| match kind {
                 0 => next(),
                 1 => 255 * (next() & 1),
@@ -401,7 +409,7 @@ mod tests {
             assert_eq!(a, b);
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
-                assert!(a > 100);
+                assert!(a > if cfg!(miri) { 10 } else { 100 }, "{a}");
             }
         }
     }

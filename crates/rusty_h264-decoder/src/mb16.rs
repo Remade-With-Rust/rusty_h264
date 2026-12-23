@@ -1359,8 +1359,8 @@ impl FrameDecoder {
             }
         };
         let (bx, by) = ((Ix(mb_x) * 4).0 as isize, (Ix(mb_y) * 4).0 as isize);
-        // One block or macroblock outside the picture at most: nothing wraps.
-        let (xl, xr, yu) = ((Ix(mb_x) - 1).0, (Ix(mb_x) + 1).0, (Ix(mb_y) - 1).0);
+        // At the first column or row `xl` or `yu` wraps, and is not used.
+        let (xl, xr, yu) = (mb_x.wrapping_sub(1), (Ix(mb_x) + 1).0, mb_y.wrapping_sub(1));
         let (left, up) = (bx.wrapping_sub(1), by.wrapping_sub(1));
         let a = get(mb_x > 0 && self.nbr_in_slice(xl, mb_y), left, by);
         let b = get(mb_y > 0 && self.nbr_in_slice(mb_x, yu), bx, up);

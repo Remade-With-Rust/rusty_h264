@@ -435,7 +435,7 @@ mod tests {
             (s >> 24) as u8
         };
         let (ss, rs) = (24usize, 40usize);
-        for round in 0..600 {
+        for round in 0..if cfg!(miri) { 16 } else { 600 } {
             let (w, h) = [(16, 16), (16, 8), (8, 16), (8, 8)][round % 4];
             let mut px = |k: usize| match (round / 4) % 4 {
                 0 => next(),

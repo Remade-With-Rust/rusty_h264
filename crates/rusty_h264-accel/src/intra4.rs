@@ -311,7 +311,7 @@ mod tests {
                 _ => (s >> 16) as u8,
             }
         };
-        for _ in 0..4000 {
+        for _ in 0..crate::test_rounds(4000) {
             let top = u64::from_le_bytes([(); 8].map(|_| next()));
             let left = u32::from_le_bytes([(); 4].map(|_| next()));
             let e = i4_edges(top, left, next());
@@ -339,7 +339,7 @@ mod tests {
             s >> 8
         };
         let (stride, o) = (21usize, 21 + 1);
-        for trial in 0..6000 {
+        for trial in 0..crate::test_rounds(6000) {
             // The block ends at the last sample of the plane.
             let plane: Vec<u8> = (0..o + 3 * stride + 4).map(|_| next() as u8).collect();
             let outside: Vec<u8> = (0..9).map(|_| next() as u8).collect();

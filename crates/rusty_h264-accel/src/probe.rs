@@ -620,7 +620,7 @@ mod tests {
     #[test]
     fn step8_forms_match_scalar() {
         let mut s = 5u32;
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let nx = 1 + (lcg(&mut s) % 80) as usize;
             let ny = 1 + (lcg(&mut s) % 9) as usize;
             let stride = nx * 8 + (lcg(&mut s) % 40) as usize;
@@ -664,7 +664,7 @@ mod tests {
     fn coarse_grid_matches_scalar() {
         let mut s = 9u32;
         let mut c = Coarse7x7::default();
-        for round in 0..120usize {
+        for round in 0..crate::test_rounds(120) {
             let (w, h) = (
                 48 + (lcg(&mut s) % 700) as usize,
                 48 + (lcg(&mut s) % 60) as usize,
@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn frame_statistics_match_scalar() {
         let mut s = 21u32;
-        for round in 0..300usize {
+        for round in 0..crate::test_rounds(300) {
             let stride = 16 + (lcg(&mut s) % 30) as usize;
             let (a, _, _) = planes(&mut s, 14 * stride + 16, round);
             assert_eq!(sum_sq_sub2_16x16(&a, stride), sum_sq_sub2_16x16_scalar(&a, stride));

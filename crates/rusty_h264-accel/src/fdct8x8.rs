@@ -215,7 +215,7 @@ mod tests {
             (s >> 24) as u8
         };
         let mfs = [[14564i16; 64], [4520; 64], core::array::from_fn(|i| 5000 + 150 * i as i16)];
-        for k in 0..6000usize {
+        for k in 0..crate::test_rounds(6000) {
             let (ss, ps) = (8 + k % 13, 8 + k % 5);
             let sign = k % 4;
             let mut px = |i: usize, flip: bool| match sign {

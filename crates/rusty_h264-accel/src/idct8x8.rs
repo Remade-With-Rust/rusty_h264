@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn in_place_matches_scalar() {
         let (mut seed, stride) = (5u32, 21usize);
-        for trial in 0..2000 {
+        for trial in 0..crate::test_rounds(2000) {
             let mag = [3i32, 200, 9_000, 60_000][trial % 4];
             let c: [i32; 64] = core::array::from_fn(|_| (lcg(&mut seed) >> 4) as i32 % (2 * mag + 1) - mag);
             let src: Vec<u8> = (0..7 * stride + 8 + 2).map(|_| (lcg(&mut seed) >> 9) as u8).collect();

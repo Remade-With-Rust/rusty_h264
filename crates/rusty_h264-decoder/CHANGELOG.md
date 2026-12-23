@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published 0.19.0; it takes a damaged stream.
 - Vectors, QP steps, picture distances and levels from a damaged stream wrap in every
   build instead of panicking one with overflow checks on.
+- A panic in one worker of `decode_stream_threaded` reaches the caller. It used to leave
+  the call waiting for ever.
 - A slice that fails part way no longer leaves its modes for the next one, and a block
   whose reference picture is missing is zero.
 

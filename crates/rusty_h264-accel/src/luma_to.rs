@@ -461,7 +461,7 @@ mod tests {
     fn matches_scalar() {
         let mut seed = 5u32;
         let mut ran = 0;
-        for trial in 0..60 {
+        for trial in 0..if cfg!(miri) { 3 } else { 60 } {
             for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8), (8, 16), (16, 8), (16, 16)] {
                 let ts = w + 5 + (trial % 4) * 7;
                 // Exactly the documented window: any wider read is out of bounds.
@@ -509,8 +509,9 @@ mod tests {
         for (w, h) in [(4, 4), (8, 8), (16, 16)] {
             let ts = 24;
             let n = (h + 4) * ts + 24;
-            for pr in 0..6 {
-                for pc in 0..6 {
+            let step = if cfg!(miri) { 5 } else { 1 };
+            for pr in (0..6).step_by(step) {
+                for pc in (0..6).step_by(step) {
                     for inv in 0..2u8 {
                         for m in 0..3 {
                             let t: Vec<u8> = (0..n)

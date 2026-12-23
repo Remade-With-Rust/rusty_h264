@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn batched_satd_matches_the_single_block_kernels() {
         let mut g = Lcg(7);
-        for k in 0..3000usize {
+        for k in 0..crate::test_rounds(3000) {
             let ss = 8 + k % 23;
             let src: Vec<u8> = (0..7 * ss + 8).map(|_| g.byte(k)).collect();
             let mut p4 = [[0u8; 16]; 9];

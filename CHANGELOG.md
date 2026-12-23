@@ -83,6 +83,8 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
 - **`rusty_h264-decoder`: damaged input no longer overflows in builds with overflow
   checks.** Vectors, QP steps, picture distances and levels from a damaged stream wrap in
   every build, as they always did without the checks.
+- **`rusty_h264-decoder`:** a panic in one worker of `decode_stream_threaded` reaches the
+  caller. It used to leave the call waiting for ever.
 - **`rusty_h264-decoder`:** a slice that fails part way no longer leaves its modes for the
   next one, and a block whose reference picture is missing is zero instead of whatever
   the recycled buffer held. Only damaged streams are affected.

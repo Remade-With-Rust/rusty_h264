@@ -182,8 +182,23 @@ mod tests {
                 let Some(ctx) = MeCtx::new(&tr, f, h, v, c, pw, pad, pw, ph, lx, ly) else {
                     return; // no AVX2
                 };
-                for mvy in -140..140i32 {
-                    for mvx in (-140 + (mvy & 1)..200i32).step_by(3) {
+                // Under Miri: a few vectors, and those that put the block on each border.
+                let edge = |l: usize, n: usize, size: usize| {
+                    let last = 4 * (n as i32 - 1 - size as i32 - (l + pad) as i32);
+                    [-4 * (l + pad) as i32, last, last + 1, last + 2, last + 3]
+                };
+                let mvys: Vec<i32> = if cfg!(miri) {
+                    (-140..140).step_by(71).chain(edge(ly, ph, hh)).collect()
+                } else {
+                    (-140..140).collect()
+                };
+                for mvy in mvys {
+                    let mvxs: Vec<i32> = if cfg!(miri) {
+                        (-140..200).step_by(97).chain(edge(lx, pw, w)).collect()
+                    } else {
+                        (-140 + (mvy & 1)..200).step_by(3).collect()
+                    };
+                    for mvx in mvxs {
                         let px = (lx + pad) as i32 + (mvx >> 2);
                         let py = (ly + pad) as i32 + (mvy >> 2);
                         let inside = px >= 0
@@ -214,7 +229,7 @@ mod tests {
                 }
             }
         }
-        assert!(served > 50_000);
+        assert!(served > if cfg!(miri) { 200 } else { 50_000 }, "{served}");
         // Vectors at the ends of the range are declined, not wrapped into the window.
         let mut tr = SatdSource::new(8, 8);
         assert!(tr.load(&src, cw));
