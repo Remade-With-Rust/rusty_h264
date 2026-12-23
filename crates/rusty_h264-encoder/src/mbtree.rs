@@ -33,6 +33,8 @@ use rusty_h264_common::fmath::{F32Ext as _, F64Ext as _};
 use rusty_h264_common::once::OnceLock;
 
 use crate::config::{EncoderConfig, LookaheadMode};
+use rusty_h264_common::exact::Ex;
+use rusty_h264_common::geom::Ix;
 use rusty_h264_common::inter::mc_luma;
 use rusty_h264_common::transform::hadamard_4x4;
 use rusty_h264_common::{YuvFrame, YuvPlanes};
@@ -67,7 +69,7 @@ pub(crate) fn coded_luma(cfg: &EncoderConfig, frame: &YuvPlanes<'_>) -> Vec<u8> 
     let wc = w.min(cw);
     for j in 0..ch {
         let src = &frame.y[j.min(h - 1) * w..][..w];
-        let dst = &mut y[j * cw..][..cw];
+        let dst = &mut y[(Ix(j) * cw).0..][..cw];
         dst[..wc].copy_from_slice(&src[..wc]);
         dst[wc..].fill(src[w - 1]);
     }
@@ -116,7 +118,7 @@ fn intra_cost(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) -> i32 {
     #[cfg(accel)]
     if bs == 16 || bs == 8 {
         static ZERO: [u8; 256] = [0; 256];
-        let src = &sy[by0 * cw + bx0..];
+        let src = &sy[(Ix(by0) * cw + bx0).0..];
         let all = crate::mb16::satd_px(src, cw, &ZERO, 16, bs, bs);
         let dc = if bs == 16 {
             rusty_h264_accel::sad_16x16(src, cw, &ZERO, 16)
@@ -127,6 +129,16 @@ fn intra_cost(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) -> i32 {
     }
     #[allow(unreachable_code)]
     intra_cost_scalar(sy, cw, bx0, by0, bs)
+}
+
+/// `mv` (quarter samples) moved by `d` whole samples.
+///
+/// Range (H-05): the diamond steps at most 8 samples, only to a strictly lower
+/// distortion, which no longer changes beyond the frame: a component stays below the
+/// frame's size in quarter samples (2^24), plus one step.
+#[inline(always)]
+fn step_by(mv: (i32, i32), d: (i32, i32)) -> (i32, i32) {
+    ((Ex(d.0) * 4 + mv.0).0, (Ex(d.1) * 4 + mv.1).0)
 }
 
 /// [`intra_cost`]'s scalar form — the definition, the no-accel path, and the
@@ -156,6 +168,14 @@ fn intra_cost_scalar(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) ->
 pub(crate) static SATD_CALLS: rusty_h264_common::atomic::AtomicU64 =
     rusty_h264_common::atomic::AtomicU64::new(0);
 
+/// Counted only under the `profile` feature: in a shipped build a shared atomic
+/// here is contended across the per-GOP encoder threads.
+#[inline(always)]
+fn count_satd_calls(_n: u64) {
+    #[cfg(feature = "profile")]
+    SATD_CALLS.fetch_add(_n, core::sync::atomic::Ordering::Relaxed);
+}
+
 fn mc_satd(
     sy: &[u8],
     cw: usize,
@@ -166,7 +186,11 @@ fn mc_satd(
     bs: usize,
     mv: (i32, i32),
 ) -> i64 {
-    SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // H-05: bounded geometry (`geom`), so the window tests and offsets below
+    // carry no overflow tests. `bs` is a block size (8 or 16).
+    use crate::{geom, MAX_SAMPLE_DIM};
+    let (cw, ch) = (geom(cw, MAX_SAMPLE_DIM), geom(ch, MAX_SAMPLE_DIM));
+    let (bx0, by0, bs) = (geom(bx0, MAX_SAMPLE_DIM), geom(by0, MAX_SAMPLE_DIM), geom(bs, 16));
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block
@@ -231,8 +255,38 @@ fn inter_cost(
     seed: (i32, i32),
     max_step: i32,
 ) -> (i32, (i32, i32)) {
+    // Every candidate but a sub-pel seed is full-pel, so the search runs on the
+    // validated-once [`rusty_h264_accel::FullPel`] where there is one: the block stays
+    // put, only the vector moves. `mc_satd` answers whatever it declines.
+    #[cfg(accel_x86)]
+    let mut tr = rusty_h264_accel::SatdSource::new(bs, bs);
+    #[cfg(accel_x86)]
+    tr.load(&sy[(Ix(by0) * cw + bx0).0..], cw);
+    #[cfg(accel_x86)]
+    let full = rusty_h264_accel::FullPel::<false>::new(
+        &tr,
+        &sy[(Ix(by0) * cw + bx0).0..],
+        cw,
+        ref_y,
+        cw,
+        cw,
+        ch,
+        bx0,
+        by0,
+        bs,
+        bs,
+    );
+    let mut calls = 0u64;
+    let mut satd = |mv: (i32, i32)| -> i64 {
+        calls = calls.wrapping_add(1);
+        #[cfg(accel_x86)]
+        if let Some(s) = full.as_ref().and_then(|f| f.eval(mv)) {
+            return s as i64;
+        }
+        mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv)
+    };
     let mut best_mv = (0, 0);
-    let mut best = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, (0, 0));
+    let mut best = satd((0, 0));
     // H-45: a PROVABLY byte-identical early-out. SATD is a sum of absolute values,
     // so every candidate is ≥ 0; once `best == 0` the guard `s < best` can never
     // fire again, and both the winning MV and the cost are already final. Without
@@ -242,10 +296,11 @@ fn inter_cost(
     // content-invariant (16–18 /MB/frame on flat AND busy clips) and why mb-tree's
     // relative cost was WORST on the static content it helps most (+18.8% akiyo).
     if best == 0 {
+        count_satd_calls(calls);
         return (0, best_mv);
     }
     if seed != (0, 0) {
-        let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, seed);
+        let s = satd(seed);
         if s < best {
             best = s;
             best_mv = seed;
@@ -254,12 +309,38 @@ fn inter_cost(
     // `max_step` bounds the initial diamond hop: 8 for a from-scratch search, small
     // (2) for the hybrid's full-res refine around an already-good coarse MV.
     let mut step = max_step;
+    #[cfg_attr(not(accel_x86), allow(unused_mut))]
+    let mut ring_calls = 0u64;
     while step >= 1 {
         loop {
             let mut moved = false;
-            for &(dx, dy) in &[(step, 0), (-step, 0), (0, step), (0, -step)] {
-                let mv = (best_mv.0 + dx * 4, best_mv.1 + dy * 4); // quarter-pel units
-                let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv);
+            let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+            #[cfg_attr(not(accel_x86), allow(unused_mut))]
+            let mut from = 0;
+            // The whole ring in one pass over the source block. Most rounds end here:
+            // no point wins. When one does, the points after it are measured from the
+            // NEW centre, below, as they always were.
+            #[cfg(accel_x86)]
+            if let Some(r) = full.as_ref().and_then(|f| {
+                f.ring(best_mv, step * 4, best.min(u32::MAX as i64) as u32)
+            }) {
+                match r.iter().position(|&s| (s as i64) < best) {
+                    None => {
+                        ring_calls = ring_calls.wrapping_add(4);
+                        break;
+                    }
+                    Some(k) => {
+                        best = r[k] as i64;
+                        best_mv = step_by(best_mv, ring[k]);
+                        moved = true;
+                        from = k + 1;
+                        ring_calls += from as u64;
+                    }
+                }
+            }
+            for &(dx, dy) in &ring[from..] {
+                let mv = step_by(best_mv, (dx, dy)); // quarter-pel units
+                let s = satd(mv);
                 if s < best {
                     best = s;
                     best_mv = mv;
@@ -272,6 +353,7 @@ fn inter_cost(
         }
         step >>= 1;
     }
+    count_satd_calls(calls + ring_calls);
     (best.min(i32::MAX as i64) as i32, best_mv)
 }
 
@@ -301,33 +383,33 @@ fn frame_costs(
         for mb_x in 0..mb_w {
             // Neighbour MV seed (full-res quarter-pel), for pan coherence.
             let seed_full = if mb_x > 0 {
-                out[mb_y * mb_w + mb_x - 1].mv
+                out[(Ix(mb_y) * mb_w + mb_x - 1).0].mv
             } else if mb_y > 0 {
-                out[(mb_y - 1) * mb_w + mb_x].mv
+                out[((Ix(mb_y) - 1) * mb_w + mb_x).0].mv
             } else {
                 (0, 0)
             };
             // Intra cost at the scoring resolution (full for FullRes/Hybrid, half for HalfRes).
             let intra = if mode == LookaheadMode::HalfRes {
-                intra_cost(half, cwh, mb_x * 8, mb_y * 8, 8)
+                intra_cost(half, cwh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8)
             } else {
-                intra_cost(full, cwf, mb_x * 16, mb_y * 16, 16)
+                intra_cost(full, cwf, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, 16)
             };
             let (inter, mv) = match (mode, ref_full, ref_half) {
                 (LookaheadMode::FullRes, Some(rf), _) => {
                     let (ic, mv) =
-                        inter_cost(full, cwf, chf, rf, mb_x * 16, mb_y * 16, 16, seed_full, 8);
+                        inter_cost(full, cwf, chf, rf, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, 16, seed_full, 8);
                     (ic.min(intra), mv)
                 }
                 (LookaheadMode::HalfRes, _, Some(rh)) => {
                     let seed = (seed_full.0 / 2, seed_full.1 / 2);
-                    let (ic, mvp) = inter_cost(half, cwh, chh, rh, mb_x * 8, mb_y * 8, 8, seed, 8);
-                    (ic.min(intra), (mvp.0 * 2, mvp.1 * 2))
+                    let (ic, mvp) = inter_cost(half, cwh, chh, rh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8, seed, 8);
+                    (ic.min(intra), (mvp.0 << 1, mvp.1 << 1))
                 }
                 (LookaheadMode::Hybrid, Some(rf), Some(rh)) => {
                     // Coarse MV from the cheap half-res search…
                     let seed = (seed_full.0 / 2, seed_full.1 / 2);
-                    let (_, mvp) = inter_cost(half, cwh, chh, rh, mb_x * 8, mb_y * 8, 8, seed, 8);
+                    let (_, mvp) = inter_cost(half, cwh, chh, rh, (Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0, 8, seed, 8);
                     let coarse = (mvp.0 * 2, mvp.1 * 2); // → full-res quarter-pel
                                                          // …then a SMALL full-res refine that also gives the accurate cost.
                     let (ic, mv) =
@@ -359,8 +441,12 @@ fn propagate_to(
     }
     // Referenced block top-left in pixels (integer part of the quarter-pel MV),
     // clamped so it stays inside the frame.
-    let rx = (mb_x as i32 * 16 + (mv.0 >> 2)).clamp(0, (mb_w as i32 - 1) * 16);
-    let ry = (mb_y as i32 * 16 + (mv.1 >> 2)).clamp(0, (mb_h as i32 - 1) * 16);
+    // Macroblock coordinates below 2^18; `|mv| >> 2` below 2^29.
+    let at = |mb: usize, mv: i32, n: usize| {
+        (Ex((mb as i32) << 4) + (mv >> 2)).0.clamp(0, (Ex(n as i32) - 1).0 << 4)
+    };
+    let rx = at(mb_x, mv.0, mb_w);
+    let ry = at(mb_y, mv.1, mb_h);
     let cx0 = (rx / 16) as usize;
     let cy0 = (ry / 16) as usize;
     // Overlap widths with the left/top MB column/row (the remaining area spills into
@@ -373,12 +459,12 @@ fn propagate_to(
         if wy <= 0.0 {
             continue;
         }
-        let cy = (cy0 + dy).min(mb_h - 1);
+        let cy = (Ix(cy0) + dy).0.min((Ix(mb_h) - 1).0);
         for (dx, wx) in [(0usize, wl), (1, fx)] {
             if wx <= 0.0 {
                 continue;
             }
-            let cx = (cx0 + dx).min(mb_w - 1);
+            let cx = (Ix(cx0) + dx).0.min((Ix(mb_w) - 1).0);
             prev[cy * mb_w + cx] += amount * (wx * wy) / 256.0;
         }
     }
@@ -670,11 +756,11 @@ pub fn gop_qp_offsets_refs(
         let prev = &mut head[(f - 1) * mbs..];
         for mb_y in 0..mb_h {
             for mb_x in 0..mb_w {
-                let m = mb_y * mb_w + mb_x;
+                let m = (Ix(mb_y) * mb_w + mb_x).0;
                 let c = costs[f][m];
                 let total = c.intra as f64 + cur[m];
                 // Fraction of this MB's cost the previous frame's reference "carries".
-                let frac = (c.intra - c.inter) as f64 / c.intra as f64; // in [0,1]
+                let frac = (Ex(c.intra) - c.inter).0 as f64 / c.intra as f64; // in [0,1]
                 frac_buf[(f - 1) * mbs + m] = frac;
                 propagate_to(prev, mb_w, mb_h, mb_x, mb_y, c.mv, total * frac);
             }
@@ -880,6 +966,7 @@ mod tests {
     /// full-res, 8 half-res), on random, saturated, flat and checkerboard
     /// content at odd strides and offsets.
     #[test]
+    #[cfg_attr(miri, ignore = "0.23 s native: randomised SIMD sweep, hours under Miri; the kernels run under Miri in rusty_h264-accel")]
     fn intra_cost_kernels_match_scalar() {
         let mut st = 0x6c07_8965u32;
         let mut next = move || {
@@ -990,6 +1077,7 @@ mod tests {
     /// they are set before the first call) so the golden pins the ARITHMETIC,
     /// not a veto's early-out zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "21 ms native: ~20 min under Miri; native on every PR")]
     fn gop_qp_offsets_golden() {
         std::env::set_var("RFF_MBTREE_GRAIN", "0");
         std::env::set_var("RFF_MBTREE_RESMIN", "0");

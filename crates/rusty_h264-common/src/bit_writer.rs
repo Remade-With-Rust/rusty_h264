@@ -73,14 +73,15 @@ impl BitWriter {
         if n == 0 {
             return;
         }
-        let mask = (1u64 << n) - 1; // n<=32 so 1<<32 fits u64
-        self.cache = (self.cache << n) | (value as u64 & mask);
-        self.nbits += n;
+        let mask = 1u64.wrapping_shl(n).wrapping_sub(1); // n<=32 so 1<<32 fits u64
+        self.cache = self.cache.wrapping_shl(n) | (value as u64 & mask);
+        // INVARIANT: below 32 between calls, so at most 63 here.
+        self.nbits = self.nbits.wrapping_add(n);
         if self.nbits >= 32 {
-            self.nbits -= 32;
-            let word = (self.cache >> self.nbits) as u32;
+            self.nbits = self.nbits.wrapping_sub(32);
+            let word = self.cache.wrapping_shr(self.nbits) as u32; // `nbits` < 32
             self.bytes.extend_from_slice(&word.to_be_bytes());
-            self.cache &= (1u64 << self.nbits) - 1; // drop the flushed high bits
+            self.cache &= 1u64.wrapping_shl(self.nbits).wrapping_sub(1); // drop the flushed high bits
         }
     }
 

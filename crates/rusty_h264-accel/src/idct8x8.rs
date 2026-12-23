@@ -121,9 +121,35 @@ pub fn idct8x8_add(
     idct8x8_add_scalar(coeffs, pred, p_off, p_stride, rec, r_off, r_stride)
 }
 
+/// [`idct8x8_add`] onto the prediction already in `rec`: an inter block whose prediction
+/// was written straight into the picture.
+#[inline]
+pub fn idct8x8_add_at(coeffs: &[i32; 64], rec: &mut [u8], off: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
+        let stride = crate::rows::stride(stride);
+        assert!(rec.len().checked_sub(off).is_some_and(|room| 7 * stride + 8 <= room));
+        crate::census::IDCT8X8_ADD.wide();
+        // SAFETY: AVX2 is present, the 8x8 window was just tested, `coeffs` is a fixed
+        // array. Each row is read before it is stored, so source and destination may be
+        // the same block.
+        unsafe {
+            let p = rec.as_mut_ptr().add(off);
+            x86::idct8x8_add_ptr(coeffs, p, stride, p, stride);
+        }
+        return;
+    }
+    let mut p = [0u8; 64];
+    for r in 0..8 {
+        p[r * 8..][..8].copy_from_slice(&rec[off + r * stride..][..8]);
+    }
+    idct8x8_add(coeffs, &p, 0, 8, rec, off, stride);
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
+    use crate::pack::packus128_vex;
 
     /// 8x8 i32 transpose: rows in, columns out (8 unpack-32, 8 unpack-64, 8 lane
     /// permutes).
@@ -223,6 +249,15 @@ mod x86 {
         r_off: usize,
         r_stride: usize,
     ) {
+        idct8x8_add_ptr(coeffs, pred.as_ptr().add(p_off), p_stride, rec.as_mut_ptr().add(r_off), r_stride);
+    }
+
+    /// # Safety
+    /// AVX2; `pp` and `rp` are valid for eight rows of eight bytes at their strides; they
+    /// may be the same block.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn idct8x8_add_ptr(coeffs: &[i32; 64], pp: *const u8, p_stride: usize, rp: *mut u8, r_stride: usize) {
         let c = coeffs.as_ptr() as *const __m256i;
         let rows = [
             _mm256_loadu_si256(c),
@@ -239,17 +274,15 @@ mod x86 {
         // Column pass: transpose back so lanes index columns; o[k] is output row k.
         let o = inv1d(transpose8(a));
         let k32 = _mm256_set1_epi32(32);
-        let pp = pred.as_ptr().add(p_off);
-        let rp = rec.as_mut_ptr().add(r_off);
         for (r, v) in o.iter().enumerate() {
             let res = _mm256_srai_epi32::<6>(_mm256_add_epi32(*v, k32));
             let r16 = _mm_packs_epi32(
                 _mm256_castsi256_si128(res),
                 _mm256_extracti128_si256::<1>(res),
             );
-            let p16 = _mm_cvtepu8_epi16(_mm_loadl_epi64(pp.add(r * p_stride) as *const __m128i));
+            let p16 = _mm_cvtepu8_epi16(_mm_loadl_epi64(crate::rows::at(pp, r, p_stride) as *const __m128i));
             let s = _mm_adds_epi16(r16, p16);
-            _mm_storel_epi64(rp.add(r * r_stride) as *mut __m128i, _mm_packus_epi16(s, s));
+            _mm_storel_epi64(crate::rows::at(rp, r, r_stride) as *mut __m128i, packus128_vex(s, s));
         }
     }
 }
@@ -264,12 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn in_place_matches_scalar() {
+        let (mut seed, stride) = (5u32, 21usize);
+        for trial in 0..crate::test_rounds(2000) {
+            let mag = [3i32, 200, 9_000, 60_000][trial % 4];
+            let c: [i32; 64] = core::array::from_fn(|_| (lcg(&mut seed) >> 4) as i32 % (2 * mag + 1) - mag);
+            let src: Vec<u8> = (0..7 * stride + 8 + 2).map(|_| (lcg(&mut seed) >> 9) as u8).collect();
+            let (mut a, mut b) = (src.clone(), src.clone());
+            idct8x8_add_at(&c, &mut a, 2, stride);
+            idct8x8_add_scalar(&c, &src, 2, stride, &mut b, 2, stride);
+            assert_eq!(a, b, "trial {trial}");
+        }
+    }
+
+    #[test]
     fn idct8x8_add_matches_scalar() {
         let mut s = 7u32;
         // Magnitudes from typical residuals up to values that saturate the i16
         // narrowing and the final clamp, plus extremes that wrap the i32 sums.
         for &mag in &[0i32, 1, 8, 64, 512, 4096, 1 << 15, 1 << 20, i32::MAX] {
-            for _ in 0..200 {
+            for _ in 0..crate::test_rounds(200) {
                 let coeffs: [i32; 64] = core::array::from_fn(|_| {
                     let v = lcg(&mut s) as i32;
                     if mag == i32::MAX {

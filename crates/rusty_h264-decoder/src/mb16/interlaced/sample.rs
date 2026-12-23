@@ -12,7 +12,22 @@ use rusty_h264_common::deblock::{
     filter_luma_line_at,
 };
 use rusty_h264_common::inter::{mc_chroma_padded_pair, mc_luma_padded_pre, with_mc_scratch};
+use rusty_h264_common::predict::intra4x4_pred_inline as intra4x4_pred;
 use rusty_h264_common::transform::transpose_8x8;
+
+/// Implicit-weighted bi-prediction sample (spec 8.4.2.3, `logWD = 5`):
+/// `clamp((p*w0 + q*w1 + 32) >> 6, 0, 255)`, in i16 so that the loop over a row has
+/// twice the lanes. Exact: both weights lie in `-64..=128` and sum to 64, so the
+/// sum lies in `-16_320..=32_640`. The wrapping ops never wrap; they are spelled
+/// that way so the arithmetic-checked profile carries no overflow branch.
+#[inline(always)]
+fn wavg(p: u8, q: u8, w0: i32, w1: i32) -> u8 {
+    let s = (p as i16)
+        .wrapping_mul(w0 as i16)
+        .wrapping_add((q as i16).wrapping_mul(w1 as i16))
+        .wrapping_add(32);
+    (s >> 6).clamp(0, 255) as u8
+}
 
 /// Dequantisation constants of a 4x4 block.
 pub(crate) type Dq4 = DequantQp;
@@ -1290,11 +1305,21 @@ mod tests {
         (a, b)
     }
 
+    /// Miri takes hours for the full sweeps: it checks memory accesses on a sample, and the
+    /// native run on every PR compares the values.
+    fn rounds(native: usize) -> usize {
+        if cfg!(miri) {
+            native / 25
+        } else {
+            native
+        }
+    }
+
     /// At 8 bits the 16-bit kernels must do what the 8-bit ones do.
     #[test]
     fn prediction_matches_the_8_bit_kernels() {
         let r = &mut Rng(1);
-        for round in 0..3000u32 {
+        for round in 0..rounds(3000) as u32 {
             // DC takes any neighbours, the other modes need theirs.
             let mode = (round % 9) as u8;
             let (a, b) = near(r, mode != 2);
@@ -1331,7 +1356,7 @@ mod tests {
             let a = pad_rows(&mut Vec::new(), (w, h, pad), |y| &src[y * w..][..w]);
             let b = pad_rows(&mut Vec::new(), (w, h, pad), |y| &deep[y * w..][..w]);
             let stride = w + 2 * pad;
-            for _ in 0..4000 {
+            for _ in 0..rounds(4000) {
                 let k = if pad == crate::LPAD { 4 } else { 2 };
                 let block = (k << r.below(3), k << r.below(3));
                 let win = Window {
@@ -1362,7 +1387,7 @@ mod tests {
     #[test]
     fn residuals_match_the_8_bit_kernels() {
         let r = &mut Rng(3);
-        for _ in 0..4000 {
+        for _ in 0..rounds(4000) {
             let pred: [u8; 256] = r.samples();
             let deep = widen(&pred);
             let qp = r.below(52) as u8;
@@ -1390,7 +1415,7 @@ mod tests {
     #[test]
     fn the_loop_filter_matches_the_8_bit_kernels() {
         let r = &mut Rng(4);
-        for round in 0..4000 {
+        for round in 0..rounds(4000) {
             let src: [u8; 1024] = r.samples();
             let (mut a, mut b) = (src, widen(&src));
             let dir = [EdgeDir::Vertical, EdgeDir::Horizontal][round % 2];
@@ -1418,7 +1443,7 @@ mod tests {
     #[test]
     fn whole_edges_match_single_lines() {
         let r = &mut Rng(6);
-        for round in 0..6000 {
+        for round in 0..rounds(6000) {
             let depth = 8 + r.below(7) as u8;
             let (top, spread) = (1 << depth, 1 + r.below(40 << (depth - 8)) as u32);
             let base = r.below((top - spread as i32).max(1) as u32);
@@ -1454,7 +1479,7 @@ mod tests {
     #[test]
     fn weights_match_the_8_bit_kernels() {
         let r = &mut Rng(5);
-        for _ in 0..4000 {
+        for _ in 0..rounds(4000) {
             let (x, y): ([u8; 64], [u8; 64]) = (r.samples(), r.samples());
             let d = r.below(8);
             let k = match r.below(3) {

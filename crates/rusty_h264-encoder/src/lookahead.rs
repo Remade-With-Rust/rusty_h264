@@ -285,6 +285,7 @@ mod scenecut_tests {
     /// cuts; `min_keyint` suppresses a too-early cut; the `gop_size` ceiling
     /// forces refresh; `scenecut = 0` reproduces fixed chunks (the anchor).
     #[test]
+    #[cfg_attr(miri, ignore = "70 ms native: multi-GOP lookahead, ~1 h under Miri; native on every PR")]
     fn segmentation_cuts_at_the_splice_and_only_there() {
         let (w, h) = (96, 80);
         let mut cfg = EncoderConfig::new(w, h);
@@ -340,6 +341,7 @@ mod scenecut_tests {
     /// routes). Also asserts the cut fired (2 IDRs), so the gate cannot pass
     /// on the fallback (gate-must-prove-the-tool-ran).
     #[test]
+    #[cfg_attr(miri, ignore = "0.27 s native: multi-GOP encode, hours under Miri; native on every PR")]
     fn streaming_equals_batch_with_a_firing_cut() {
         let (w, h) = (96, 80);
         let mut cfg = EncoderConfig::new(w, h);

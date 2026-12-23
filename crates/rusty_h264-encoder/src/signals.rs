@@ -28,10 +28,125 @@ use alloc::vec;
 use alloc::vec::Vec;
 #[allow(unused_imports)]
 use rusty_h264_common::fmath::{F32Ext as _, F64Ext as _};
+use rusty_h264_common::exact::Ex;
+use rusty_h264_common::geom::Ix;
 #[allow(unused_imports)]
 use rusty_h264_common::once::OnceLock;
 
 use core::cell::OnceCell;
+
+/// `Σ |cur - rf|` over every 8th column of every 8th row (`nx` x `ny` samples from
+/// the start of both slices), or `u64::MAX` once the rows so far reach `bound`: the
+/// distortion of one global shift in both global-motion probes.
+#[inline]
+pub(crate) fn sad_step8(
+    cur: &[u8],
+    rf: &[u8],
+    stride: usize,
+    nx: usize,
+    ny: usize,
+    bound: u64,
+) -> u64 {
+    #[cfg(accel)]
+    {
+        return rusty_h264_accel::sad_step8(cur, rf, stride, nx, ny, bound);
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut s = 0u64;
+        for r in 0..ny {
+            let (a, b) = (&cur[r * 8 * stride..], &rf[r * 8 * stride..]);
+            for (&p, &q) in a.iter().step_by(8).zip(b.iter().step_by(8)).take(nx) {
+                s += p.abs_diff(q) as u64;
+            }
+            if s >= bound {
+                return u64::MAX;
+            }
+        }
+        s
+    }
+}
+
+/// The coarse stage of the bi-prediction probe: all 49 shifts `(4i - 12, 4j - 12)`
+/// of one picture pair in one pass. Owns its packed planes across pairs.
+#[derive(Default)]
+pub(crate) struct CoarseMe {
+    #[cfg(accel)]
+    grid: rusty_h264_accel::Coarse7x7,
+}
+
+impl CoarseMe {
+    /// `out[7 * j + i]` = [`sad_step8`] at that shift, the grid's first sample being
+    /// `(16, 16)`; `false` (nothing written) where there is no fast form.
+    #[inline]
+    pub(crate) fn run(
+        &mut self,
+        cur: &[u8],
+        rf: &[u8],
+        stride: usize,
+        nx: usize,
+        ny: usize,
+        out: &mut [u32; 49],
+    ) -> bool {
+        #[cfg(accel)]
+        {
+            return self.grid.run(cur, rf, stride, 16, 16, nx, ny, out);
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (cur, rf, stride, nx, ny, out);
+            false
+        }
+    }
+}
+
+/// [`sad_step8`] at the eight shifts `rf`, `rf[1..]`, .., `rf[7..]`: the refine
+/// window's rows.
+#[inline]
+pub(crate) fn sad_step8_x8(
+    cur: &[u8],
+    rf: &[u8],
+    stride: usize,
+    nx: usize,
+    ny: usize,
+) -> [u32; 8] {
+    #[cfg(accel)]
+    {
+        let mut out = [0u32; 8];
+        rusty_h264_accel::sad_step8_x8(cur, rf, stride, nx, ny, &mut out);
+        return out;
+    }
+    #[allow(unreachable_code)]
+    core::array::from_fn(|k| sad_step8(cur, &rf[k..], stride, nx, ny, u64::MAX) as u32)
+}
+
+/// `Σ |cur - ((p + f + 1) >> 1)|` over the same grid: the bi-prediction residual.
+#[inline]
+pub(crate) fn sad_bi_step8(
+    cur: &[u8],
+    p: &[u8],
+    f: &[u8],
+    stride: usize,
+    nx: usize,
+    ny: usize,
+) -> u64 {
+    #[cfg(accel)]
+    {
+        return rusty_h264_accel::sad_bi_step8(cur, p, f, stride, nx, ny);
+    }
+    #[allow(unreachable_code)]
+    {
+        let mut s = 0u64;
+        for r in 0..ny {
+            for c in 0..nx {
+                let at = (r * stride + c) * 8;
+                let avg = (p[at] as u32 + f[at] as u32 + 1) >> 1;
+                s += (cur[at] as u32).abs_diff(avg) as u64;
+            }
+        }
+        s
+    }
+}
 
 /// 256·variance of one 16×16 luma macroblock (monotone in variance; the ×256 is
 /// never divided out because every consumer compares, not reports).
@@ -40,14 +155,15 @@ use core::cell::OnceCell;
 // pixel) were pure width — and they stop LLVM vectorising what is otherwise a
 // textbook pair of reductions over 16 contiguous bytes.
 pub(crate) fn mb_variance(sy: &[u8], cw: usize, mb_x: usize, mb_y: usize) -> i64 {
-    let base = mb_y * 16 * cw + mb_x * 16;
+    let base = (Ix(mb_y) * 16 * cw + Ix(mb_x) * 16).0;
     // V2 brick 3: the same two moments from the SSE2/NEON kernel (exact integers;
     // psadbw for the sum, pmaddwd for the squares) instead of a scalar
     // per-pixel loop — ~921 Ir per macroblock, run for every MB of every frame.
     #[cfg(accel)]
     {
         let (s, ss) = rusty_h264_accel::sum_sq_16x16(&sy[base..], cw);
-        return ss as i64 - (s as i64) * (s as i64) / 256;
+        // `s` is a sum of 256 bytes: its square is below 2^32
+        return (Ex(ss as i64) - ((Ex(s as i64) * s as i64).0 >> 8)).0;
     }
     #[allow(unreachable_code)]
     let (mut s, mut ss) = (0u32, 0u32);
@@ -194,9 +310,9 @@ fn me_wide_headroom(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
         #[cfg(accel)]
         {
             return Some(rusty_h264_accel::sad_16x16(
-                &sy[by * cw + bx..],
+                &sy[(Ix(by) * cw + bx).0..],
                 cw,
-                &ref_y[ry * cw + rx..],
+                &ref_y[(Ix(ry) * cw + rx).0..],
                 cw,
             ) as u32);
         }
@@ -287,25 +403,12 @@ fn global_mc_residual(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
     // coarse argmin `best` (the refine window's centre) nor the minimum `bc`,
     // which is this function's output. `m0` (zero shift) bounds the coarse scan
     // strictly, so a shift tying the minimum is never dropped.
+    let nx = (16..cw - 16).step_by(8).count();
+    let ny = (16..ch - 16).step_by(8).count();
+    let cur = &sy[16 * cw + 16..];
     let sad = |dx: isize, dy: isize, bound: u64| -> u64 {
-        let mut s = 0u64;
-        let mut y = 16;
-        while y < ch - 16 {
-            let cbase = (y * cw) as isize;
-            let rbase = (y as isize + dy) * cw as isize + dx;
-            let mut x = 16isize;
-            while x < (cw - 16) as isize {
-                let c = sy[(cbase + x) as usize] as i32;
-                let r = ref_y[(rbase + x) as usize] as i32;
-                s += (c - r).unsigned_abs() as u64;
-                x += 8;
-            }
-            if s >= bound {
-                return u64::MAX;
-            }
-            y += 8;
-        }
-        s
+        let at = (16 + dy) * cw as isize + 16 + dx;
+        sad_step8(cur, &ref_y[at as usize..], cw, nx, ny, bound)
     };
     let (mut best, mut bc) = ((0isize, 0isize), u64::MAX);
     let m0 = sad(0, 0, u64::MAX);
@@ -327,21 +430,36 @@ fn global_mc_residual(sy: &[u8], cw: usize, ch: usize, ref_y: &[u8]) -> f64 {
         dy += 4;
     }
     for dy in best.1 - 3..=best.1 + 3 {
-        for dx in best.0 - 3..=best.0 + 3 {
-            // The window's centre IS `best`, whose cost `bc` already holds: the
-            // strict `<` can never take it, so it is not re-evaluated.
-            if (dx, dy) == best {
-                continue;
-            }
-            let c = sad(dx, dy, bc);
-            if c < bc {
-                bc = c;
-            }
+        // The row's seven shifts are adjacent columns: one pass gives all of them
+        // (and an eighth, unused). The window's centre costs `bc` already, so it
+        // needs no exclusion from the minimum.
+        let at = (16 + dy) * cw as isize + 16 + best.0 - 3;
+        let row = sad_step8_x8(cur, &ref_y[at as usize..], cw, nx, ny);
+        for &c in &row[..7] {
+            bc = bc.min(c as u64);
         }
     }
-    let nx = (16..cw - 16).step_by(8).count();
-    let ny = (16..ch - 16).step_by(8).count();
     bc as f64 / (nx * ny).max(1) as f64
+}
+
+/// `(sum, sum of squares)` of the 64 even-row, even-column samples of a 16x16 block.
+#[inline]
+fn sum_sq_sub2(a: &[u8], stride: usize) -> (u32, u32) {
+    #[cfg(accel)]
+    {
+        return rusty_h264_accel::sum_sq_sub2_16x16(a, stride);
+    }
+    #[allow(unreachable_code)]
+    {
+        let (mut s, mut q) = (0u32, 0u32);
+        for r in (0..16).step_by(2) {
+            for &v in a[r * stride..][..16].iter().step_by(2) {
+                s += v as u32;
+                q += v as u32 * v as u32;
+            }
+        }
+        (s, q)
+    }
 }
 
 /// Median subsampled MB variance over the frame — the TEXTURE term of the lme
@@ -353,17 +471,10 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
     let mut vs: Vec<i64> = Vec::with_capacity(mb_w * mb_h);
     for my in 0..mb_h {
         for mx in 0..mb_w {
-            let (mut sum, mut sq) = (0i64, 0i64);
-            for r in (0..16).step_by(2) {
-                let row = (my * 16 + r) * cw + mx * 16;
-                for c in (0..16).step_by(2) {
-                    let v = sy[row + c] as i64;
-                    sum += v;
-                    sq += v * v;
-                }
-            }
+            let (sum, sq) = sum_sq_sub2(&sy[((Ix(my) * cw + mx) * 16).0..], cw);
+            let (sum, sq) = (sum as i64, sq as i64);
             let n = 64i64;
-            vs.push((sq - sum * sum / n) / n);
+            vs.push((Ex(sq) - (Ex(sum) * sum).0 / n).0 / n); // sums of 64 bytes and squares
         }
     }
     if vs.is_empty() {
@@ -377,6 +488,21 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
     *vs.select_nth_unstable(mid).1
 }
 
+/// Number of runs of equal samples in `row`.
+#[inline]
+fn count_runs(row: &[u8]) -> u64 {
+    #[cfg(accel)]
+    {
+        return rusty_h264_accel::count_runs(row);
+    }
+    #[allow(unreachable_code)]
+    if row.is_empty() {
+        0
+    } else {
+        1 + row.windows(2).filter(|p| p[0] != p[1]).count() as u64
+    }
+}
+
 /// SYNTHETIC-VS-NATURAL axis (great-gate.md §2, "build in P1"): one pass over
 /// every 4th row computing BOTH tells at once. No consumer yet — harvest-only.
 ///
@@ -388,25 +514,40 @@ fn frame_median_mb_var(sy: &[u8], cw: usize, mb_w: usize, mb_h: usize) -> i64 {
 ///   populated luma bins — palette concentration. Rendered content draws from a
 ///   small palette (→ 1.0); natural exposure spreads mass across the range.
 fn flat_hist(sy: &[u8], cw: usize, ch: usize) -> (f64, f64) {
-    let mut hist = [0u64; 256];
+    // Runs (no run continues across a row seam) and histogram are separate passes
+    // over each row: the run count is a vector compare of the row with itself one
+    // sample on, and the histogram, which cannot be vectorised, takes eight samples
+    // per load into four tables so that equal neighbours do not serialise on one
+    // counter.
+    let mut hist = [[0u32; 256]; 4];
     let (mut runs, mut px) = (0u64, 0u64);
     let mut y = 0;
     while y < ch {
         let row = &sy[y * cw..y * cw + cw];
-        let mut prev = 0x100u32; // sentinel: no run continues across a row seam
-        for &p in row {
-            hist[p as usize] += 1;
-            if p as u32 != prev {
-                runs += 1;
-                prev = p as u32;
+        runs += count_runs(row);
+        let eights = row.chunks_exact(8);
+        let rest = eights.remainder();
+        for c in eights {
+            let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            for k in 0..8 {
+                // Counts samples of one frame: below 2^26.
+                let n = &mut hist[k & 3][(v >> (8 * k)) as usize & 255];
+                *n = n.wrapping_add(1);
             }
+        }
+        for &p in rest {
+            hist[0][p as usize] += 1;
         }
         px += cw as u64;
         y += 4;
     }
-    let mut bins = hist;
-    bins.sort_unstable_by(|a, b| b.cmp(a));
-    let top16: u64 = bins[..16].iter().sum();
+    let [mut bins, h1, h2, h3] = hist;
+    for i in 0..256 {
+        bins[i] = (Ex(bins[i]) + h1[i] + h2[i] + h3[i]).0; // samples of one frame
+    }
+    // Only the SUM of the sixteen largest is read, so a selection does.
+    bins.select_nth_unstable_by(15, |a, b| b.cmp(a));
+    let top16: u64 = bins[..16].iter().map(|&n| n as u64).sum();
     (
         px as f64 / runs.max(1) as f64,
         top16 as f64 / px.max(1) as f64,
@@ -582,9 +723,9 @@ impl<'a> FrameSignals<'a> {
                     if v == 0 {
                         0.0
                     } else if poly {
-                        crate::fastmath::log2_poly((v + 1) as f64)
+                        crate::fastmath::log2_poly(v.wrapping_add(1) as f64)
                     } else {
-                        rusty_h264_common::fmath::log2((v + 1) as f64)
+                        rusty_h264_common::fmath::log2(v.wrapping_add(1) as f64)
                     }
                 })
                 .collect();
@@ -1113,6 +1254,7 @@ mod tests {
     // the coding path routed through `fmath`, the `libm` build is what a chip
     // reproduces, and this pins it to the same vector on every host.
     #[test]
+    #[cfg_attr(miri, ignore = "47 ms native: ~1 h under Miri; native on every PR")]
     fn signal_probes_golden() {
         // This golden hashes lv f64 BITS, so it pins the LIBM arm (the
         // reference arithmetic); the poly arm is compared against it below.

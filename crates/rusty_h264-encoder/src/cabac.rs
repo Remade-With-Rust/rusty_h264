@@ -15,19 +15,23 @@ use alloc::vec::Vec;
 
 use rusty_h264_common::cabac_tables::{CTX_INIT, RANGE_LPS, STATE_TRANS};
 
+/// Slots of the context array: the 460 models, rounded up to a power of two so
+/// that masking an index replaces its bounds check.
+const CTXS: usize = 512;
+
 /// Initialise the 460 context models from `CTX_INIT` (spec §9.3.1.1), each
-/// packed as one byte `(pStateIdx << 1) | valMPS` (V5 brick 2; see `CTX_LPS`).
+/// packed as one byte `(pStateIdx << 1) | valMPS` (V5 brick 2; see [`CTX`]).
 /// Identical to the decoder's `Cabac::new` context init.
-fn init_ctx(qp: i32, init_idc: u32, is_i: bool) -> [u8; 460] {
+fn init_ctx(qp: i32, init_idc: u32, is_i: bool) -> [u8; CTXS] {
     let model = if is_i {
         0
     } else {
         ((init_idc + 1) as usize).min(3)
     };
     let q = qp.clamp(0, 51);
-    let mut ctx = [0u8; 460];
-    for (i, slot) in ctx.iter_mut().enumerate() {
-        let (m, n) = CTX_INIT[i][model];
+    let mut ctx = [0u8; CTXS];
+    for (slot, init) in ctx.iter_mut().zip(CTX_INIT.iter()) {
+        let (m, n) = init[model];
         let pre = (((m as i32 * q) >> 4) + n as i32).clamp(1, 126);
         *slot = if pre <= 63 {
             ((63 - pre) as u8) << 1
@@ -48,38 +52,47 @@ const LPS_SHIFT: [u8; 32] = [
 ];
 
 /// V5 brick 2: the coding tables re-indexed by the PACKED context byte
-/// `s = (pStateIdx << 1) | valMPS` (x264's layout). 256 rows, so a `u8`
-/// indexes them with no bounds check (the old `RANGE_LPS[state]` checked
-/// `state < 64` on every bin); rows past 127 are never reached (pStateIdx
-/// <= 62). `CTX_LPS[s][q]` is `[rangeTabLPS[pStateIdx][q], its renormalising
-/// shift]`, so the LPS path's shift is the neighbouring byte of the same load.
-static CTX_LPS: [[[u8; 2]; 4]; 256] = {
-    let mut t = [[[0u8; 2]; 4]; 256];
-    let mut s = 0;
-    while s < 128 {
-        let mut q = 0;
-        while q < 4 {
-            let lps = RANGE_LPS[s >> 1][q];
-            t[s][q] = [lps, LPS_SHIFT[(lps >> 3) as usize]];
-            q += 1;
-        }
-        s += 1;
-    }
-    t
-};
+/// `s = (pStateIdx << 1) | valMPS` (x264's layout), in ONE object so that the bin
+/// coder holds one base address. Every table is long enough for any `u8`, so no
+/// index is checked; rows past `s = 127` are never reached (pStateIdx <= 62).
+#[derive(Clone, Copy)]
+struct CtxTables {
+    /// `rangeTabLPS[pStateIdx][q]` at `s + 128 q`. `q` is bits 6..=7 of the range,
+    /// so the offset is just those two bits moved up by one: no shift to the bottom
+    /// and back (see [`lps_index`]).
+    lps: [u8; 640],
+    /// That LPS range's renormalising shift, at the same index.
+    shift: [u8; 640],
+    /// `[s][0]`: the packed model after the MPS (transIdxMPS). `[s][1]`: after the
+    /// LPS (transIdxLPS, with valMPS flipped at pStateIdx 0).
+    next: [[u8; 2]; 256],
+}
 
-/// `CTX_NEXT[s][k]`: the packed model after coding the MPS (`k = 0`,
-/// transIdxMPS) or the LPS (`k = 1`, transIdxLPS, with valMPS flipped at
-/// pStateIdx 0) — one load and one byte store per bin.
-static CTX_NEXT: [[u8; 2]; 256] = {
-    let mut t = [[0u8; 2]; 256];
+/// Index of `(s, range)` in [`CtxTables::lps`]: at most 255 + 384.
+#[inline(always)]
+fn lps_index(s: u8, range: u32) -> usize {
+    s as usize + 2 * (range & 0xc0) as usize
+}
+
+static CTX: CtxTables = {
+    let mut t = CtxTables {
+        lps: [0; 640],
+        shift: [0; 640],
+        next: [[0; 2]; 256],
+    };
     let mut s = 0;
     while s < 128 {
         let st = s >> 1;
+        let mut q = 0;
+        while q < 4 {
+            let lps = RANGE_LPS[st][q];
+            t.lps[s + 128 * q] = lps;
+            t.shift[s + 128 * q] = LPS_SHIFT[(lps >> 3) as usize];
+            q += 1;
+        }
         let mps = (s & 1) as u8;
-        t[s][0] = (STATE_TRANS[st][1] << 1) | mps;
         let nm = if st == 0 { 1 - mps } else { mps };
-        t[s][1] = (STATE_TRANS[st][0] << 1) | nm;
+        t.next[s] = [(STATE_TRANS[st][1] << 1) | mps, (STATE_TRANS[st][0] << 1) | nm];
         s += 1;
     }
     t
@@ -134,12 +147,127 @@ pub struct CabacEncoder {
     /// bounds check per bin on top of the array access. Fixed-size = the length
     /// is a constant the optimizer folds against. Byte-identical (same values,
     /// same order). V5 brick 2: one byte per model, `(pStateIdx << 1) |
-    /// valMPS`, indexing `CTX_LPS`/`CTX_NEXT` directly.
-    ctx: [u8; 460],
-    /// Running count of bins emitted — the RD bit-cost proxy (each context/bypass
-    /// bin is ~1 coded bit; adaptive contexts make it fractional, but the *count*
-    /// is the cheap monotone cost surrogate the mode decision can use).
-    pub bins: u64,
+    /// valMPS`, indexing [`CTX`] directly; padded to a power of two ([`CTXS`]).
+    ctx: [u8; CTXS],
+    /// A copy of [`CTX`], next to the models it is read with: one base register then
+    /// reaches the state, the models and the tables (the static's address was
+    /// recomputed for every table read once the bins ran out of registers).
+    tab: CtxTables,
+}
+
+/// A run of bins coded with the interval coder's state held in LOCALS: what
+/// [`CabacEncoder::encode_decision`] and friends do through `&mut self` -- three
+/// loads and three stores of `low` / `range` / `queue` a bin, plus the call -- the
+/// residual coder does here in registers, storing the state once in
+/// [`Burst::end`]. The arithmetic is the same, bin for bin.
+pub(crate) struct Burst<'a> {
+    enc: &'a mut CabacEncoder,
+    low: u64,
+    range: u32,
+    queue: i32,
+}
+
+impl Burst<'_> {
+    /// Write the coder state back. A burst that is dropped without this loses its bins.
+    #[inline(always)]
+    pub(crate) fn end(mut self) {
+        self.store();
+    }
+
+    #[inline(always)]
+    fn store(&mut self) {
+        self.enc.low = self.low;
+        self.enc.range = self.range;
+        self.enc.queue = self.queue;
+    }
+
+    /// Account `n` more pending bits.
+    #[inline(always)]
+    fn shifted(&mut self, n: i32) {
+        // INVARIANT: `queue` is in -33..0 between symbols and `n` in 0..=16.
+        self.queue = self.queue.wrapping_add(n);
+        if self.queue >= self.enc.trigger {
+            (self.low, self.queue) = self.enc.drain(self.low, self.queue);
+        }
+    }
+
+    /// [`CabacEncoder::encode_decision`].
+    #[inline(always)]
+    pub(crate) fn decision(&mut self, ctx_idx: usize, bin: u32) {
+        debug_assert!(ctx_idx < 460);
+        let slot = &mut self.enc.ctx[ctx_idx & (CTXS - 1)];
+        let s = *slot;
+        #[cfg(feature = "prometheus-telemetry")]
+        crate::telemetry::record(ctx_idx as u16, s >> 1, s & 1, bin as u8);
+        let at = lps_index(s, self.range);
+        let lps = self.enc.tab.lps[at] as u32;
+        // INVARIANT: `range` >= 256 between symbols and no table entry exceeds 240.
+        let range = self.range.wrapping_sub(lps);
+        if bin != (s & 1) as u32 {
+            let shift = self.enc.tab.shift[at];
+            *slot = self.enc.tab.next[s as usize][1];
+            self.low = self.low.wrapping_add(range as u64).wrapping_shl(shift as u32);
+            self.range = lps.wrapping_shl(shift as u32);
+            self.shifted(shift as i32);
+        } else {
+            *slot = self.enc.tab.next[s as usize][0];
+            self.range = range;
+            if range < 256 {
+                self.low <<= 1;
+                self.range = range << 1;
+                self.shifted(1);
+            }
+        }
+    }
+
+    /// `n <= 16` bypass bins of `val`, MSB first. `n` single bins double `low` and add
+    /// `range` for every 1, which is `low 2^n + range val`; at most 43 + 16 bits are
+    /// then pending, and one drain takes 32 of them.
+    #[inline(always)]
+    pub(crate) fn bypass(&mut self, val: u32, n: u32) {
+        debug_assert!(n <= 16 && val >> n == 0);
+        // At most 43 + 16 bits pending (above), and `range val` below 2^25.
+        self.low = (self.low << (n & 63)).wrapping_add((self.range as u64).wrapping_mul(val as u64));
+        self.shifted(n as i32);
+    }
+
+    /// UEG0 coefficient-level suffix: a unary prefix of at most 13 at `ctx`, then an
+    /// Exp-Golomb (k = 0) bypass suffix.
+    #[inline(always)]
+    pub(crate) fn ueg_level(&mut self, ctx: usize, value: u32) {
+        for _ in 0..value.min(13) {
+            self.decision(ctx, 1);
+        }
+        if value < 13 {
+            self.decision(ctx, 0);
+        } else {
+            // Rare and out of line, so it runs on the encoder's own copy of the state:
+            // a call that took `&mut self` would pin the burst in memory for every bin.
+            self.store();
+            self.enc.exp_golomb0(value - 13);
+            (self.low, self.range, self.queue) = (self.enc.low, self.enc.range, self.enc.queue);
+        }
+    }
+
+    /// `n` in Exp-Golomb order 0, all bypass: `k` ones, a zero, then the `k` low bits
+    /// of `n + 1` (whose bit length is `k + 1`).
+    #[inline(always)]
+    fn exp_golomb0(&mut self, n: u32) {
+        let v = n as u64 + 1;
+        let k = 63 - v.leading_zeros();
+        let (mut ones, mut rest) = (k, k);
+        while ones > 0 {
+            let c = ones.min(16);
+            self.bypass((1 << c) - 1, c);
+            ones -= c;
+        }
+        self.bypass(0, 1);
+        while rest > 0 {
+            let c = rest.min(16);
+            rest -= c;
+            self.bypass((v >> rest) as u32 & ((1 << c) - 1), c);
+        }
+    }
 }
 
 impl CabacEncoder {
@@ -165,8 +293,39 @@ impl CabacEncoder {
             lead: true,
             out,
             ctx: init_ctx(qp, init_idc, is_i),
-            bins: 0,
+            tab: CTX,
         }
+    }
+
+    /// Start a run of bins with the coder state in registers; finish it with
+    /// [`Burst::end`].
+    #[inline(always)]
+    pub(crate) fn burst(&mut self) -> Burst<'_> {
+        Burst {
+            low: self.low,
+            range: self.range,
+            queue: self.queue,
+            enc: self,
+        }
+    }
+
+    /// [`Burst::exp_golomb0`] on the stored state.
+    #[cold]
+    #[inline(never)]
+    fn exp_golomb0(&mut self, n: u32) {
+        let mut run = self.burst();
+        run.exp_golomb0(n);
+        run.end();
+    }
+
+    /// [`slow`](Self::slow) on a [`Burst`]'s state, by value so that the burst's own
+    /// copy never has to live in memory. Cold, so that the registers go to the bins.
+    #[cold]
+    #[inline(never)]
+    fn drain(&mut self, low: u64, queue: i32) -> (u64, i32) {
+        (self.low, self.queue) = (low, queue);
+        self.slow();
+        (self.low, self.queue)
     }
 
     /// The slow path of every shift: tracks `lead` while it is set, and writes
@@ -187,10 +346,12 @@ impl CabacEncoder {
                 return;
             }
         }
-        let sh = (self.queue + 10) as u32;
-        let chunk = self.low >> sh;
-        self.low &= (1u64 << sh) - 1;
-        self.queue -= 32;
+        // `queue` is a small non-negative count here: `low` holds no more than 64 bits.
+        debug_assert!((0..=53).contains(&self.queue));
+        let sh = self.queue.wrapping_add(10) as u32;
+        let chunk = self.low.wrapping_shr(sh);
+        self.low &= 1u64.wrapping_shl(sh).wrapping_sub(1);
+        self.queue = self.queue.wrapping_sub(32);
         if chunk >> 32 != 0 {
             self.carry();
         }
@@ -213,36 +374,43 @@ impl CabacEncoder {
 
     /// EncodeDecision (§9.3.4.3.1) — code one context-adaptive bin and update the model.
     pub fn encode_decision(&mut self, ctx_idx: usize, bin: u32) {
-        // Counted first so each path can END in the slow-path call: a tail
-        // call needs no saved register and no stack frame (V5 brick 2).
-        self.bins += 1;
-        // H-18: ONE bounds-checked slot borrow for the read AND the write-back
-        // (was up to three separate indexings per bin). V5 brick 2: the slot
-        // is the packed byte, so the table rows it indexes need no check.
-        let slot = &mut self.ctx[ctx_idx];
-        let s = *slot as usize;
+        // Each path ENDS in the slow-path call: a tail call needs no saved
+        // register and no stack frame (V5 brick 2).
+        //
+        // H-18: ONE slot borrow for the read AND the write-back (was up to three
+        // separate indexings per bin). V5 brick 2: the slot is the packed byte, so
+        // the table rows it indexes need no check.
+        debug_assert!(ctx_idx < 460);
+        let slot = &mut self.ctx[ctx_idx & (CTXS - 1)];
+        let s = *slot;
         // Prometheus entropy tap: the model state BEFORE the bin — exactly
         // what the shipping coder knew. Observe-only; emit path unchanged.
         #[cfg(feature = "prometheus-telemetry")]
-        crate::telemetry::record(ctx_idx as u16, (s >> 1) as u8, (s & 1) as u8, bin as u8);
-        let [lps, shift] = CTX_LPS[s][((self.range >> 6) & 3) as usize];
-        let range = self.range - lps as u32;
+        crate::telemetry::record(ctx_idx as u16, s >> 1, s & 1, bin as u8);
+        let at = lps_index(s, self.range);
+        // OVERFLOW (H-05): spelled `wrapping_*` because each step is exact by the
+        // field invariants: `range` is in 256..=510 between symbols and lps <= 240,
+        // the renorm shift is at most 6, and `queue` is negative between symbols and
+        // grows by at most 7 before the slow path rebases it, so `low` < 2^50.
+        let lps = self.tab.lps[at] as u32;
+        let range = self.range.wrapping_sub(lps);
         if bin != (s & 1) as u32 {
             // LPS: the range becomes `lps` (>= 6), renormalised in one shift.
-            *slot = CTX_NEXT[s][1];
-            self.low = (self.low + range as u64) << shift;
-            self.range = (lps as u32) << shift;
-            self.queue += shift as i32;
+            let shift = self.tab.shift[at];
+            *slot = self.tab.next[s as usize][1];
+            self.low = self.low.wrapping_add(range as u64).wrapping_shl(shift as u32);
+            self.range = lps.wrapping_shl(shift as u32);
+            self.queue = self.queue.wrapping_add(shift as i32);
             if self.queue >= self.trigger {
                 self.slow();
             }
         } else {
             // MPS: `range` stays >= 128, so at most one doubling.
-            *slot = CTX_NEXT[s][0];
+            *slot = self.tab.next[s as usize][0];
             if range < 256 {
                 self.low <<= 1;
                 self.range = range << 1;
-                self.queue += 1;
+                self.queue = self.queue.wrapping_add(1);
                 if self.queue >= self.trigger {
                     self.slow();
                 }
@@ -254,15 +422,15 @@ impl CabacEncoder {
 
     /// EncodeBypass (§9.3.4.3.2) — code one equiprobable bin (no context).
     pub fn encode_bypass(&mut self, bin: u32) {
+        // Same invariants as `encode_decision` (H-05): nothing here can wrap.
         self.low <<= 1;
         if bin != 0 {
-            self.low += self.range as u64;
+            self.low = self.low.wrapping_add(self.range as u64);
         }
-        self.queue += 1;
+        self.queue = self.queue.wrapping_add(1);
         if self.queue >= self.trigger {
             self.slow();
         }
-        self.bins += 1;
     }
 
     /// Code `n` bypass bins of `val`, MSB first (unsigned bypass strings) — the
@@ -280,7 +448,7 @@ impl CabacEncoder {
     /// EncodeFlush (§9.3.4.6) to close the stream. After `end == true` call
     /// [`into_bytes`](Self::into_bytes).
     pub fn encode_terminate(&mut self, end: bool) {
-        self.range -= 2;
+        self.range = self.range.wrapping_sub(2); // 256..=510 between calls
         if !end {
             if self.range < 256 {
                 self.low <<= 1;
@@ -320,7 +488,6 @@ impl CabacEncoder {
             self.queue = rem as i32 - 32;
             self.trigger = i32::MAX;
         }
-        self.bins += 1;
     }
 
     /// EXACT emitted-bit position — the bit accountant's clock (analyzer
@@ -427,7 +594,7 @@ mod tests {
         acc: u32,
         nacc: u32,
         out: Vec<u8>,
-        ctx: [(u8, u8); 460],
+        ctx: [(u8, u8); CTXS],
     }
 
     impl SpecEngine {
@@ -591,6 +758,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "1.0 s native: exhaustive engine sweep, hours under Miri; native on every PR")]
     fn byte_engine_matches_spec_engine() {
         // Short streams (0..=40 symbols) put the flush inside the spec's
         // initial outstanding run; long ones exercise carries through runs of
@@ -608,6 +776,63 @@ mod tests {
         }
     }
 
+    /// A burst against the one-bin calls: the same random symbols, cut into bursts of
+    /// random length, give the same position after every burst and the same bytes.
+    #[test]
+    fn burst_matches_single_bins() {
+        for seed in 1..=600u32 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9) | 1);
+            let mut a = CabacEncoder::new(26, seed % 3, seed % 4 == 0);
+            let mut b = CabacEncoder::new(26, seed % 3, seed % 4 == 0);
+            for _ in 0..seed % 90 {
+                let mut run = a.burst();
+                for _ in 0..rng.next() % 40 {
+                    let r = rng.next();
+                    let ctx = (r >> 4) as usize % 460;
+                    match r % 8 {
+                        0..=4 => {
+                            let bin = if seed % 2 == 0 { (r >> 20) & 1 } else { 1 };
+                            run.decision(ctx, bin);
+                            b.encode_decision(ctx, bin);
+                        }
+                        5 => {
+                            let n = (r >> 16) % 17;
+                            let v = if seed % 3 == 0 { u32::MAX } else { r >> 3 };
+                            let v = v & ((1 << n) - 1);
+                            run.bypass(v, n);
+                            b.encode_bypass_bits(v, n);
+                        }
+                        _ => {
+                            let v = (r >> 12) >> ((r >> 7) % 20);
+                            run.ueg_level(ctx, v);
+                            for _ in 0..v.min(13) {
+                                b.encode_decision(ctx, 1);
+                            }
+                            if v < 13 {
+                                b.encode_decision(ctx, 0);
+                            } else {
+                                let (mut n, mut k) = (v - 13, 0);
+                                while n >= 1 << k {
+                                    b.encode_bypass(1);
+                                    n -= 1 << k;
+                                    k += 1;
+                                }
+                                b.encode_bypass(0);
+                                b.encode_bypass_bits(n, k);
+                            }
+                        }
+                    }
+                }
+                run.end();
+                assert_eq!(a.pos(), b.pos(), "seed {seed}");
+            }
+            assert_eq!(a.ctx, b.ctx, "seed {seed}");
+            a.encode_terminate(true);
+            b.encode_terminate(true);
+            assert_eq!(a.into_bytes(), b.into_bytes(), "seed {seed}");
+        }
+    }
+
     #[test]
     fn lps_shift_renormalises() {
         for st in 0..63 {
@@ -620,6 +845,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         for &qp in &[0, 12, 26, 37, 51] {
             for &(idc, is_i) in &[(0u32, true), (0, false), (1, false), (2, false)] {

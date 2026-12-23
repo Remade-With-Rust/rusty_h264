@@ -22,7 +22,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.19.0"
+version = "1.0.0"
 edition = "2021"
 license = "BSD-2-Clause"
 repository = "https://github.com/remade-with-rust/rusty_h264"
@@ -48,39 +48,38 @@ wide = { version = "0.7", default-features = false }
 # scalar oracle arm would be dead while every gate claimed to test it. Members
 # that want defaults opt back IN (enabling is allowed; only disabling is
 # ignored).
-rusty_h264-common = { path = "crates/rusty_h264-common", version = "0.19.0", default-features = false }
-rusty_h264-encoder = { path = "crates/rusty_h264-encoder", version = "0.19.0", default-features = false }
-rusty_h264-decoder = { path = "crates/rusty_h264-decoder", version = "0.19.0", default-features = false }
+rusty_h264-common = { path = "crates/rusty_h264-common", version = "1.0.0", default-features = false }
+rusty_h264-encoder = { path = "crates/rusty_h264-encoder", version = "1.0.0", default-features = false }
+rusty_h264-decoder = { path = "crates/rusty_h264-decoder", version = "1.0.0", default-features = false }
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# HARDENING GATE H-05 -- AND THE ONE PLACE THIS AUDIT CHOSE SPEED, WITH A NUMBER.
+# HARDENING GATE H-05. An arithmetic result nobody intended stops here instead of
+# becoming a wrong picture.
 #
-# `overflow-checks = true` here was MEASURED at **1.225x slower decode** (9/9
-# paired, z=3.00, 1800-frame 720p workload, CPU time, bench/pinvs.ps1). The
-# other two mitigations added in the same pass cost nothing at all: Control Flow
-# Guard and frame pointers together measured **1.000x** (3/15, z=-2.32). So the
-# entire cost of hardening this codec was this one line, and it was 22.5%.
+# This was `false` until 1.0.0 because it cost 10% of decoding and 17% to 24% of
+# encoding (1.225x and 1.281x when first measured). It now costs +0.3% to +1.0% of
+# the instructions of a decode and +0.2% to +0.4% of an encode (callgrind, nine decodes
+# and six encodes, output byte-identical), because the hot paths no longer ask for
+# a test they do not need:
 #
-# Why shipping without it is defensible HERE specifically, and would not be in C:
-# every crate that touches a bitstream is `#![forbid(unsafe_code)]`, so a wrapped
-# value cannot become an out-of-bounds access. It becomes a bounds-checked panic
-# -- and since the panic-elimination pass, a `DecodeError`. The exploit path that
-# makes overflow-checks non-negotiable in an unsafe language does not exist here;
-# what is left is a wrong-pixels bug, at 22.5% of every frame for every user.
+#   * indices go through `rusty_h264_common::geom::Ix`, and rows of raw pointers
+#     through `rusty_h264_accel`'s `rows`: machine arithmetic, asserted in debug
+#     builds. A wrong index is still caught, by the slice's own bounds check.
+#   * values whose range is proved beside them use `rusty_h264_common::exact::Ex`,
+#     also asserted in debug builds.
+#   * sums of values that come out of a bitstream WRAP, spelled `wrapping_*`, in every
+#     build. A damaged stream may hold any vector or level, so testing those would
+#     turn a wrong picture into a panic.
 #
-# The check is NOT abandoned -- it moves to where it catches bugs rather than
-# where it taxes users. `release-checked` below is what CI, the fuzz job and the
-# conformance gates build, so any arithmetic that was not deliberately modular
-# still trips there, on every PR.
+# Everything else is plain `+ - *`, and tested. Write new code that way, and reach for
+# one of the three only in a hot path, with the reason beside it.
 #
-# TO REVERSE (if wrong pixels ever matter more than 22.5%): set this to `true`.
-# The proper fix is to spell the hot loops' modular arithmetic `wrapping_*` so
-# the checks vanish from them and this can go back on cheaply; that is the
-# tracked follow-up on H-05's waiver.
-overflow-checks = false
+# This setting is for this workspace's own builds: the CLI, the tests, the fuzzers.
+# A program that depends on the published crates chooses its own.
+overflow-checks = true
 # Declared, not defaulted (the gate asks binaries to choose). UNWIND, not abort:
 # the EDC worker's cleanup path in `mb16.rs` uses `catch_unwind` to close the
 # job channel before joining, and the no-panic fuzzer needs to catch an unwind
@@ -88,15 +87,10 @@ overflow-checks = false
 # crash and would silently disable the recovery.
 panic = "unwind"
 
-# The arithmetic-checked profile: identical to `release` but with the overflow
-# checks on. CI, the fuzzer and the conformance gates build THIS, so a
-# non-deliberate overflow is still caught on every PR -- it just is not paid for
-# on every frame in production.
-#
-#     cargo test --profile release-checked --workspace --features asm
-[profile.release-checked]
+# `release` without the overflow tests: the other arm when their cost is measured.
+[profile.release-unchecked]
 inherits = "release"
-overflow-checks = true
+overflow-checks = false
 
 # ---------------------------------------------------------------------------
 # WORKSPACE LINT POLICY (hardening gate H-15).

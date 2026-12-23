@@ -11,7 +11,7 @@
 //! Measure with `bench/pinmt.ps1` — not the 1T CPU race.
 
 use crate::params::{ActiveSps, Pps};
-use crate::sync::MutexPf;
+use crate::sync::{LockPf, MutexPf};
 use crate::{DecodeError, Decoder, PocState, Ref, RefFrame};
 use alloc::collections::BTreeMap as HashMap;
 use rusty_h264_common::nal::{emulation_unprevent, split_annex_b};
@@ -277,6 +277,35 @@ fn advance_poc(
     Ok((frame_num, pic_poc))
 }
 
+/// What a worker leaves behind if it panics in the middle of a picture. Without it the
+/// submitting thread would wait for that picture for ever, and the scope never get to
+/// hand the panic on. (An ordinary error is sent as one.)
+struct Abandon<'a> {
+    results: &'a mpsc::Sender<Result<JobOut, DecodeError>>,
+    slot: Option<Ref>,
+}
+
+impl Abandon<'_> {
+    /// Wakes the pictures that wait for rows or motion of a picture that never comes.
+    fn release(&self) {
+        if let Some(slot) = &self.slot {
+            if let Some(live) = &slot.live {
+                live.meta.write_pf().motion_ready = true;
+            }
+            slot.mark_fully_ready();
+        }
+    }
+}
+
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.release();
+            let _ = self.results.send(Err(DecodeError::Truncated));
+        }
+    }
+}
+
 fn decode_pic_detached(
     refs: Vec<Ref>,
     packet: &PicPacket,
@@ -388,6 +417,12 @@ pub(crate) fn decode_stream_threaded_sink(
                     break;
                 };
                 let Some(pic_w) = pics_w.get(idx) else { break };
+                let abandon = Abandon {
+                    results: &res_tx,
+                    slot: progress.clone(),
+                };
+                #[cfg(test)]
+                tests::maybe_panic(idx);
                 let mut out = match decode_pic_detached(
                     refs,
                     pic_w,
@@ -398,6 +433,7 @@ pub(crate) fn decode_stream_threaded_sink(
                 ) {
                     Ok(o) => o,
                     Err(e) => {
+                        abandon.release();
                         let _ = res_tx.send(Err(e));
                         break;
                     }
@@ -535,5 +571,36 @@ impl Clone for PicPacket {
             b_possible: self.b_possible,
             mb_w: self.mb_w,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The picture whose worker panics; none by default.
+    static PANIC_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    pub(super) fn maybe_panic(idx: usize) {
+        assert_ne!(idx, PANIC_AT.load(Ordering::Relaxed), "injected");
+    }
+
+    /// A panic in one worker reaches the caller. It used to leave the call waiting for
+    /// that picture for ever, with the other workers waiting for more to do.
+    #[test]
+    #[cfg_attr(miri, ignore = "threaded decode of a stream, hours under Miri; native on every PR")]
+    fn a_worker_panic_reaches_the_caller() {
+        let s = include_bytes!("../../../tests/conformance_data/order_reset.264");
+        assert!(assemble(s).unwrap().is_some_and(|p| p.len() > 1), "not decoded by workers");
+        PANIC_AT.store(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| decode_stream_threaded(s, 4).map(|f| f.len()));
+            let _ = tx.send(r.is_err());
+        });
+        let panicked = rx.recv_timeout(std::time::Duration::from_secs(60));
+        PANIC_AT.store(usize::MAX, Ordering::Relaxed);
+        assert_eq!(panicked, Ok(true));
     }
 }

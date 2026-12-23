@@ -4,6 +4,98 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-23
+
+All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
+`-accel`) move to 1.0.0 together. Decoding takes 30% to 41% fewer instructions than
+0.19.0 and encoding 30% to 48% fewer, for the same bytes. One breaking change for users
+of the codec: `global-alloc` is no longer a default feature (below). One tightening:
+`Encoder::new` refuses frames above the decoder's frame-size ceiling (below).
+
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+- **`rusty_h264-accel` only:** `MeCtx::new` and `SatdGrid::new` take a prepared
+  `&SatdSource`. This is the kernel crate; the encoder, decoder and facade keep their API.
+
+### Performance
+
+Instructions executed against 0.19.0 (callgrind, one thread, x86-64-v3, output
+byte-identical), three clips each unless noted:
+
+| | |
+|---|---|
+| Decode, CAVLC | -30% to -36% |
+| Decode, CABAC Main | -37% to -40% |
+| Decode, High | -38% to -41% |
+| Encode, `fast` | -40% to -47% |
+| Encode, `balanced` (two clips) | -30%, -33% |
+| Encode, `quality` (one clip) | -48% |
+
+On the clock, on a machine that was also doing other work, decoding took 0.68 to 0.78 of
+0.19.0's time and encoding 0.71 to 0.88. ARM was tested but not timed.
+
+### Security
+
+- **The 1.0.0 hardening pass** (use-protection-please, deep re-audit of all
+  eight units). Per-unit status lives in each `docs/plans/use-protection-please.md`
+  and the README tables rendered from them.
+  - **`cargo vet`: 20/20 certified, 0 exemptions** (was 15 audited, 88
+    exempted). The headful viewers and their `minifb` dev-dependency moved to
+    the separate `bench/` workspace, so the codec workspace's lock is exactly
+    the shipped closure; every remaining crate is covered by an audit or a
+    trust entry, and a `vet` job enforces it per PR. Four trust entries without
+    an owner precedent were accepted by the owner on 2026-12-23.
+  - **Miri on every published crate**, per PR (was `-common` only). The first
+    run of `rusty_h264-accel` found two real faults, fixed in 0.18.1.
+  - **Continuous fuzzing**: `fuzz-campaign.yml` runs each decoder entry point
+    for 30 minutes daily under ASan with overflow checks, carrying the corpus
+    between runs.
+  - `cargo deny` and `cargo audit` clean with **empty ignore lists**
+    (RUSTSEC-2024-0384 left with `minifb`); `pin-project-lite` 0.2.17, yanked
+    upstream, left the lock the same way.
+  - Every GitHub Action pinned to a commit SHA (was tags).
+  - **Overflow checks are on in the release profile.** They cost +0.3% to +1.0% of the
+    instructions of a decode and +0.2% to +0.4% of an encode; a month ago it was 10%, and 17%
+    to 24%. Indices, proved ranges and values out of the bitstream are now spelled as
+    such in the hot paths (`geom::Ix`, `exact::Ex`, `wrapping_*`), and everything else
+    is tested. The profile covers this workspace's builds. Your program sets its own, and
+    can now turn the checks on for far less than before.
+
+### Changed
+
+- **`rusty_h264-encoder`: `Encoder::new` refuses frames above 147,456
+  macroblocks** (`EncodeError::Unsupported("frame too large")`) -- the same
+  ceiling the decoder has always enforced on an SPS (about 4x Level 5.2's
+  MaxFS), so the encoder no longer emits streams its own decoder rejects. It
+  also bounds every whole-frame pixel sum the encoder's analysis passes take.
+
+### Fixed
+
+- **`rusty_h264-decoder`: a damaged stream could panic the decoder.** A B slice in a
+  stream whose profile has none read grids that did not exist. This is in the published
+  0.19.0; conforming streams are not affected.
+- **`rusty_h264-decoder`: damaged input no longer overflows in builds with overflow
+  checks.** Vectors, QP steps, picture distances and levels from a damaged stream wrap in
+  every build, as they always did without the checks.
+- **`rusty_h264-decoder`:** a panic in one worker of `decode_stream_threaded` reaches the
+  caller. It used to leave the call waiting for ever.
+- **`rusty_h264-decoder`:** a slice that fails part way no longer leaves its modes for the
+  next one, and a block whose reference picture is missing is zero instead of whatever
+  the recycled buffer held. Only damaged streams are affected.
+- **`rusty_h264-decoder`:** macroblocks that a damaged stream decodes a second time are
+  deblocked by their new motion. Notes from the first pass were still used, so the SIMD
+  and the pure Rust build could differ by a few samples.
+- **`rusty_h264-decoder`: B-direct colocated-zero test on an `i16::MIN`
+  motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
+  (overflow-checked) on a vector of -32768; it is now a range test. No
+  conforming stream can carry such a vector, so decoded output is unchanged.
+
 ## [0.19.0] - 2026-12-20
 
 The decoder reads **more than 8 bits per sample**: High 10 and the rest of the 4:2:0

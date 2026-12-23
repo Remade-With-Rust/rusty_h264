@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-decoder-v0.19.0...rusty_h264-decoder-v1.0.0) - 2026-12-23
+
+### Breaking
+
+- **`global-alloc` is no longer a default feature** of `rusty_h264`,
+  `rusty_h264-common`, `rusty_h264-encoder` or `rusty_h264-decoder`. A library
+  must not choose the allocator of the program that uses it. Defaults are now
+  `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
+  the codec is measured under), enable it from your binary:
+  `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+
+### Performance
+
+- 30% to 41% fewer instructions than 0.19.0 (callgrind, nine streams, x86-64-v3), for
+  the same pictures.
+
+### Security
+
+- 1.0.0 hardening pass (use-protection-please, deep re-audit; see
+  `docs/plans/use-protection-please.md`). The v1.0 gates are closed with
+  evidence except two that cannot close on day one: 30 days of continuous
+  fuzzing (H-27), waived until 2027-01-31, and the residual-risk register (H-41),
+  both accepted by the owner on 2026-12-23:
+  - Overflow checks are on in the workspace's release profile, for about 1% or less.
+  - `cargo vet`: 20/20 crates of the shipped closure certified, 0 exemptions
+    (was 15 audited / 88 exempted); enforced per PR.
+  - Miri on every published crate's suite, per PR.
+  - A daily 30-minute coverage-guided fuzz campaign per decoder entry point,
+    corpus carried between runs.
+  - `cargo deny` / `cargo audit` clean with empty ignore lists; every GitHub
+    Action pinned to a commit SHA.
+
+### Fixed
+
+- A B slice in a stream whose profile has none panicked the decoder. This is in the
+  published 0.19.0; it takes a damaged stream.
+- Vectors, QP steps, picture distances and levels from a damaged stream wrap in every
+  build instead of panicking one with overflow checks on.
+- A panic in one worker of `decode_stream_threaded` reaches the caller. It used to leave
+  the call waiting for ever.
+- A slice that fails part way no longer leaves its modes for the next one, and a block
+  whose reference picture is missing is zero.
+- Macroblocks that a damaged stream decodes a second time are deblocked by their new
+  motion, the same in every build.
+
+### Changed
+
+- The headful viewer examples (`sim_sxs`, `sim_oppy`) and their `minifb`
+  dev-dependency moved to the separate `bench/` workspace. No library change.
+
 ## [0.17.2](https://github.com/Remade-With-Rust/rusty_h264/compare/rusty_h264-decoder-v0.17.1...rusty_h264-decoder-v0.17.2) - 2026-11-09
 
 ### Other

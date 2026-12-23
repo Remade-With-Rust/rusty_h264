@@ -10,6 +10,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::exact::Ex;
+use crate::geom::Ix;
+
 /// `α` threshold indexed by `indexA` (= clipped QP), spec Table 8-16.
 #[rustfmt::skip]
 const ALPHA: [i32; 52] = [
@@ -332,6 +335,71 @@ impl MbBs {
 
 /// Sentinel for an unused reference slot.
 const NO_REF: i32 = i32::MIN;
+
+/// Reference index to picture number for [`row_strengths`], per list: entries with the
+/// same picture order count get the same number, whichever list they are in. 0 = no
+/// picture. `None` when a list is longer than sixteen entries.
+pub fn picture_numbers(poc0: &[i32], poc1: &[i32]) -> Option<[[u8; 16]; 2]> {
+    let mut ids = [[0u8; 16]; 2];
+    for (ids, list) in ids.iter_mut().zip([poc0, poc1]) {
+        if list.len() > ids.len() {
+            return None;
+        }
+        for (id, poc) in ids.iter_mut().zip(list).filter(|(_, &poc)| poc != NO_REF) {
+            let first = poc0.iter().chain(poc1).position(|p| p == poc);
+            *id = first.map_or(0, |i| i as u8 + 1);
+        }
+    }
+    Some(ids)
+}
+
+/// Boundary strengths of macroblock row `r`, one entry of `out` per macroblock, straight
+/// from the block grids. `info` holds raw coefficient counts and raw reference indexes,
+/// which `ids` resolves; its List-1 grids are empty for a picture without List 1. `above`
+/// is as long as `out` and is passed on unchanged from row to row.
+///
+/// `false`: nothing was written, because this build or CPU has no kernel for it.
+#[inline]
+pub fn row_strengths(
+    info: &BlockInfo,
+    ids: &[[u8; 16]; 2],
+    r: usize,
+    above: &mut [u32],
+    out: &mut [MbBs],
+) -> bool {
+    #[cfg(accel)]
+    {
+        let first = r * out.len();
+        let (Some(t8), Some(kind)) = (info.t8x8.get(first..), info.kind.get(first..)) else {
+            return false;
+        };
+        let g = rusty_h264_accel::BsRow {
+            nnz: info.nnz,
+            inter: info.inter,
+            mv0: info.mv,
+            ref0: info.ref_id,
+            mv1: info.mv1,
+            ref1: info.ref_id1,
+            w4: info.w4,
+            row: r,
+            t8,
+            kind,
+            intra: MB_KIND_INTRA,
+            ids,
+        };
+        above.len() == out.len()
+            && rusty_h264_accel::bs_row(&g, above, |x, s| {
+                if let Some(o) = out.get_mut(x) {
+                    *o = MbBs { v: s[0], h: s[1] };
+                }
+            })
+    }
+    #[cfg(not(accel))]
+    {
+        let _ = (info, ids, r, above, out);
+        false
+    }
+}
 
 /// The `NO_REF` sentinel in the GRID's width. `BlockInfo::ref_id`/`ref_id1` are
 /// `i8` (a `ref_idx` is -1..31), so a scan that compares grid entries to each
@@ -1350,7 +1418,7 @@ pub fn pack_mb_into(
     *rec = MbPack::default();
     let (bx0, by0) = (mb_x * 4, mb_y * 4);
     let w4 = info.w4;
-    let base = by0 * w4 + bx0;
+    let base = (Ix(by0) * w4 + bx0).0;
     rec.inter = info.inter.get(base).copied().unwrap_or(false);
     // AN INTRA MACROBLOCK'S RECORD IS ONE BOOLEAN.
     //
@@ -1464,7 +1532,7 @@ pub fn pack_mb_into(
     // same hoist was refuted here once before, on an earlier shape of this
     // function, so this is its second independent refutation.
     for r in 0..4 {
-        let row = base + r * w4;
+        let row = (Ix(base) + Ix(r) * w4).0;
         // ROW SLICES, NOT STRIDED INDEXES. One bounds check per grid per ROW
         // instead of one per BLOCK - the same shape the batch-10 motion-grid
         // gathers used. It took `pack_mb` from six `panic_bounds_check` edges
@@ -1473,9 +1541,9 @@ pub fn pack_mb_into(
         // `ref_id`). The List-1 arrays are NOT dead when `has1` is false -
         // `mb_uniform` hands `mvx1`/`mvy1`/`ref1` to the AVX2 kernel
         // unconditionally - so their defaults must stand.
-        let nnz = &info.nnz[row..row + 4];
-        let mvr = &info.mv[row..row + 4];
-        let rid = &info.ref_id[row..row + 4];
+        let nnz = &info.nnz[row..(Ix(row) + 4).0];
+        let mvr = &info.mv[row..(Ix(row) + 4).0];
+        let rid = &info.ref_id[row..(Ix(row) + 4).0];
         // `map0` is a property of the SLICE, so it is invariant across all 16
         // blocks -- hand-unswitched here so the identity case carries no test at
         // all and the mapped case tests nothing per block either.
@@ -1736,8 +1804,10 @@ fn pk_differs(p: &MbPack, pk: usize, q: &MbPack, qk: usize) -> bool {
         // max and one compare -- the same identity that folded the paired beta
         // tests in the deblock kernels, on the predicate the flat prefix
         // evaluates eight times per macroblock.
+        // The difference of two vectors fits `i16` in a conforming stream; a damaged one
+        // wraps, in every build.
         let far4 = |d: i16| d.wrapping_add(3) as u16;
-        let far = far4(p.mvx[pk] - q.mvx[qk]).max(far4(p.mvy[pk] - q.mvy[qk])) >= 7;
+        let far = far4(p.mvx[pk].wrapping_sub(q.mvx[qk])).max(far4(p.mvy[pk].wrapping_sub(q.mvy[qk]))) >= 7;
         return (p.ref_id[pk] != q.ref_id[qk]) | ((p.ref_id[pk] != NO_REF) & far);
     }
     // IDENTICAL TWO-LIST MOTION, ANSWERED WITHOUT THE CALL (Ir vein V11): the
@@ -2928,7 +2998,7 @@ fn derive_mb_general(
     let fast_kind = if use_tile && !kind_off {
         match info
             .kind
-            .get(mb_y * mb_w + mb_x)
+            .get((Ix(mb_y) * mb_w + mb_x).0)
             .copied()
             .and_then(MbKind::from_u8)
         {
@@ -3115,9 +3185,121 @@ pub fn filter_frame_rows_pre(
     offset_b: i32,
     info: &BlockInfo,
 ) {
+    #[cfg_attr(not(accel), allow(unused_mut))]
+    let mut rows = rows;
+    #[cfg(accel)]
+    while !rows.is_empty() {
+        let at = (rows.start, chroma_qp_offset, offset_a, offset_b);
+        if !filter_row_direct(y, u, v, mb_w, mb_qp, info.bs, at) {
+            break;
+        }
+        rows.start += 1;
+    }
+    if rows.is_empty() {
+        return;
+    }
     filter_frame_rows_impl::<true>(
         y, u, v, mb_w, mb_h, rows, mb_qp, chroma_qp_offset, offset_a, offset_b, info,
     )
+}
+
+/// The thresholds of [`edge_thresholds`] as the row filter reads them. Entry `i` is
+/// `indexA` (or `indexB`) `i - 12`, clamped, so a slice's offset in -12..=12 is a
+/// position in the table and a QP of 0..=63 needs no clamp after it.
+#[cfg(accel)]
+static INDEX_A: [rusty_h264_accel::IndexA; 88] = {
+    let (luma, chroma) = (tc_lane_rows(false), tc_lane_rows(true));
+    let none = rusty_h264_accel::IndexA {
+        alpha_less_1: 0,
+        off: true,
+        luma: [0; 8],
+        chroma: [0; 8],
+    };
+    let mut t = [none; 88];
+    let mut i = 0;
+    while i < 88 {
+        let ia = clamped_index(i);
+        t[i].off = ALPHA[ia] == 0;
+        t[i].alpha_less_1 = if ALPHA[ia] == 0 { 0 } else { ALPHA[ia] as u8 - 1 };
+        t[i].luma = luma[ia];
+        t[i].chroma = chroma[ia];
+        i += 1;
+    }
+    t
+};
+/// Beta, laid out as [`INDEX_A`].
+#[cfg(accel)]
+static INDEX_B: [u8; 88] = {
+    let mut t = [0; 88];
+    let mut i = 0;
+    while i < 88 {
+        t[i] = BETA[clamped_index(i)] as u8;
+        i += 1;
+    }
+    t
+};
+/// Chroma QP by luma QP plus `chroma_qp_index_offset`, laid out as [`INDEX_A`].
+#[cfg(accel)]
+static CHROMA_QP: [u8; 88] = {
+    let mut t = [0; 88];
+    let mut i = 0;
+    while i < 88 {
+        t[i] = crate::predict::chroma_qp(clamped_index(i) as u8);
+        i += 1;
+    }
+    t
+};
+#[cfg(accel)]
+const fn clamped_index(i: usize) -> usize {
+    let i = i.saturating_sub(12);
+    if i > 51 {
+        51
+    } else {
+        i
+    }
+}
+
+/// One macroblock row through the row filter; `at` is the row and the chroma QP, alpha
+/// and beta offsets. `false`: nothing was done.
+#[cfg(accel)]
+fn filter_row_direct(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    mb_w: usize,
+    mb_qp: &[u8],
+    bs: &[MbBs],
+    at: (usize, i32, i32, i32),
+) -> bool {
+    fn from<T>(table: &'static [T; 88], offset: i32) -> Option<&'static [T; 64]> {
+        let first = usize::try_from(offset.checked_add(12)?).ok()?;
+        table.get(first..)?.first_chunk()
+    }
+    let (row, chroma, a, b) = at;
+    let first = row * mb_w;
+    let own = first..first + mb_w;
+    let (Some(chroma_qp), Some(index_a), Some(beta)) =
+        (from(&CHROMA_QP, chroma), from(&INDEX_A, a), from(&INDEX_B, b))
+    else {
+        return false;
+    };
+    let (Some(qp), Some(bs)) = (mb_qp.get(own.clone()), bs.get(own)) else {
+        return false;
+    };
+    let f = rusty_h264_accel::RowFilter {
+        mb_w,
+        row,
+        qp,
+        qp_above: &mb_qp[first.saturating_sub(mb_w)..first],
+        index_a,
+        beta,
+        chroma_qp,
+    };
+    rusty_h264_accel::deblock_row(y, u, v, &f, |x| {
+        let b = &bs[x];
+        let e = |k: usize| u32::from_ne_bytes(if k < 4 { b.v[k] } else { b.h[k - 4] });
+        [e(0), e(1), e(2), e(3), e(4), e(5), e(6), e(7)]
+    })
 }
 
 pub fn filter_frame_rows(
@@ -3419,17 +3601,17 @@ fn filter_frame_rows_impl<const PRE: bool>(
                             qp_cur
                         }
                     });
-                    let qpav = (ql + qp_cur + 1) >> 1;
+                    let qpav = (Ex(ql) + qp_cur + 1).0 >> 1; // QPs, below 2^7
                     thresholds_lanes(qpav, offset_a, offset_b, &TC_LUMA_LANES)
                 } else {
                     int_y
                 };
-                let x = mb_x * 16 + be * 4;
+                let x = (Ix(mb_x) * 16 + Ix(be) * 4).0;
                 // Vertical edge via openh264's transpose → V-filter → transpose-back
                 // (the `DeblockLumaLt4H` wrapper). tc per 4-row segment (−1 = skip).
                 #[cfg(accel)]
                 {
-                    let base = mb_y * 16 * cw + (x - 4); // p3 column, top row
+                    let base = (Ix(mb_y) * 16 * cw + (Ix(x) - 4)).0; // p3 column, top row
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_luma_eq4_h(&mut y[base..], cw, alpha_y, beta_y);
                     } else {
@@ -3514,18 +3696,18 @@ fn filter_frame_rows_impl<const PRE: bool>(
                 let (alpha_y, beta_y, tcl) = if mb_edge {
                     let qu =
                         *qp_up.get_or_insert_with(|| qp_up_row.map_or(qp_cur, |r| r[mb_x] as i32));
-                    let qpav = (qu + qp_cur + 1) >> 1;
+                    let qpav = (Ex(qu) + qp_cur + 1).0 >> 1;
                     thresholds_lanes(qpav, offset_a, offset_b, &TC_LUMA_LANES)
                 } else {
                     int_y
                 };
-                let yy = mb_y * 16 + be * 4;
+                let yy = (Ix(mb_y) * 16 + Ix(be) * 4).0;
                 // openh264's DeblockLumaLt4V/Eq4V filter the whole 16-column horizontal
                 // edge at once (p/q vertical; plane 16-aligned via AlignedBytes).
                 // bit-identical spec filter; tc per 4-column segment (−1 = skip).
                 #[cfg(accel)]
                 {
-                    let base = (yy - 4) * cw + mb_x * 16; // p3 row (4 rows above q0)
+                    let base = ((Ix(yy) - 4) * cw + Ix(mb_x) * 16).0; // p3 row (4 rows above q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_luma_eq4_v(&mut y[base..], cw, alpha_y, beta_y);
                     } else {
@@ -3648,7 +3830,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                     } else {
                         int_c
                     };
-                    let base = (mb_y * 8) * ccw + (x - 2); // p1 (2 cols left of q0)
+                    let base = ((Ix(mb_y) * 8) * ccw + (Ix(x) - 2)).0; // p1 (2 cols left of q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_chroma_eq4_h(
                             &mut u[base..],
@@ -3678,7 +3860,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                         continue; // internal bs all 0 (flat inter MB)
                     }
                     let mb_edge = cye == 0;
-                    let yy = mb_y * 8 + cye;
+                    let yy = (Ix(mb_y) * 8 + cye).0;
                     if fs {
                         filtstat::bump(&filtstat::FR_CHROMA_TESTED, 1);
                     }
@@ -3720,7 +3902,7 @@ fn filter_frame_rows_impl<const PRE: bool>(
                     } else {
                         int_c
                     };
-                    let base = (yy - 2) * ccw + mb_x * 8; // p1 (2 rows above q0)
+                    let base = ((Ix(yy) - 2) * ccw + Ix(mb_x) * 8).0; // p1 (2 rows above q0)
                     if bs4 == [4u8; 4] {
                         rusty_h264_accel::deblock_chroma_eq4_v(
                             &mut u[base..],
@@ -4185,6 +4367,9 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", feature = "asm"))]
     #[test]
     fn two_list_masks_match_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return; // the kernel is AVX2 only
+        }
         let mut seed = 0x2545_F491u32;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -5015,5 +5200,183 @@ mod blind_arm_tests {
             tiled.0, y0,
             "fixture filtered no luma pixels - it proves nothing"
         );
+    }
+
+    #[cfg(accel)]
+    struct Rng(u64);
+    #[cfg(accel)]
+    impl Rng {
+        fn below(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 33) as u32 % n
+        }
+    }
+
+    /// The row filter against the edge-by-edge one: whole random pictures, every
+    /// strength, QPs that differ between macroblocks, all slice offsets.
+    #[cfg(accel)]
+    #[test]
+    #[cfg_attr(miri, ignore = "whole pictures: hours under Miri; runs natively on every CI arm")]
+    fn row_filter_matches_edges() {
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut taken, mut changed) = (0, 0);
+        for round in 0..600 {
+            let (mb_w, mb_h) = (1 + r.below(5) as usize, 1 + r.below(4) as usize);
+            // From flat, where every filter passes, to noise, where none does.
+            let spread = [2, 5, 12, 30, 256][r.below(5) as usize];
+            let mut plane = |n: usize| -> Vec<u8> {
+                let base = r.below(257 - spread);
+                (0..n).map(|_| (base + r.below(spread)) as u8).collect()
+            };
+            let start = [plane(mb_w * mb_h * 256), plane(mb_w * mb_h * 64), plane(mb_w * mb_h * 64)];
+            let qp0 = r.below(52);
+            let qp: Vec<u8> = (0..mb_w * mb_h)
+                .map(|_| if round % 3 == 0 { qp0 as u8 } else { r.below(52) as u8 })
+                .collect();
+            let offset = |r: &mut Rng| r.below(25) as i32 - 12;
+            let (oc, oa, ob) = (offset(&mut r), offset(&mut r), offset(&mut r));
+            let bs: Vec<MbBs> = (0..mb_w * mb_h)
+                .map(|i| {
+                    let (x, y) = (i % mb_w, i / mb_w);
+                    match r.below(4) {
+                        0 => intra_mb_bs(x, y, r.below(2) == 0),
+                        1 => MbBs::default(),
+                        _ => {
+                            let mut m = MbBs::default();
+                            for e in 0..4 {
+                                for group in [&mut m.v[e], &mut m.h[e]] {
+                                    if r.below(3) != 0 {
+                                        *group = core::array::from_fn(|_| r.below(3) as u8);
+                                    }
+                                    if e == 0 && r.below(4) == 0 {
+                                        *group = [4; 4];
+                                    }
+                                }
+                            }
+                            m
+                        }
+                    }
+                })
+                .collect();
+            let none = BlockInfo {
+                inter: &[],
+                nnz: &[],
+                mv: &[],
+                ref_id: &[],
+                mv1: &[],
+                ref_id1: &[],
+                w4: mb_w * 4,
+                t8x8: &[],
+                bs: &bs,
+                poc0: &[],
+                poc1: &[],
+                kind: &[],
+            };
+            let [mut y, mut u, mut v] = start.clone();
+            filter_frame_rows_impl::<true>(&mut y, &mut u, &mut v, mb_w, mb_h, 0..mb_h, &qp, oc, oa, ob, &none);
+            let want = [y, u, v];
+            let [mut y, mut u, mut v] = start.clone();
+            let rows = (0..mb_h)
+                .take_while(|&row| filter_row_direct(&mut y, &mut u, &mut v, mb_w, &qp, &bs, (row, oc, oa, ob)))
+                .count();
+            if rows == 0 {
+                continue; // no AVX2
+            }
+            assert_eq!(rows, mb_h);
+            let got = [y, u, v];
+            for p in 0..3 {
+                let at = got[p].iter().zip(&want[p]).position(|(a, b)| a != b);
+                assert_eq!(at, None, "round {round} plane {p}, {mb_w}x{mb_h}, offsets {oc} {oa} {ob}");
+                changed += want[p].iter().zip(&start[p]).filter(|(a, b)| a != b).count();
+            }
+            taken += 1;
+        }
+        assert!(taken == 0 || changed > 100_000, "the filters hardly ran: {changed}");
+    }
+
+    /// The row derivation against the packed records, over random motion in one and two
+    /// lists, with 8x8 transforms and intra macroblocks.
+    #[cfg(accel)]
+    #[test]
+    #[cfg_attr(miri, ignore = "whole pictures: hours under Miri; runs natively on every CI arm")]
+    fn row_strengths_match_records() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut seen = [0usize; 5];
+        for round in 0..600 {
+            let (mb_w, mb_h) = (1 + r.below(5) as usize, 1 + r.below(4) as usize);
+            let w4 = mb_w * 4;
+            let blocks = w4 * mb_h * 4;
+            let busy = 1 + r.below(10);
+            // List 1 names some of List 0's pictures, in another order.
+            let (poc0, poc1) = ([8, 4, 12, 0], [12, 16, 8]);
+            let motion = |r: &mut Rng| -> Vec<(i16, i16)> {
+                let mut c = |on| if on { r.below(9) as i16 - 4 } else { 0 };
+                (0..blocks).map(|i| (c(i as u32 % 11 < busy), c(i as u32 % 7 < busy))).collect()
+            };
+            let refs = |r: &mut Rng, n: u32| -> Vec<i8> {
+                (0..blocks).map(|_| if r.below(12) < busy { r.below(n + 1) as i8 - 1 } else { 0 }).collect()
+            };
+            let (mv, mv1) = (motion(&mut r), motion(&mut r));
+            let (ref_id, ref_id1) = (refs(&mut r, 4), refs(&mut r, 3));
+            let nnz: Vec<u8> = (0..blocks).map(|_| if r.below(14) < busy { r.below(17) as u8 } else { 0 }).collect();
+            let (mut inter, mut t8x8, mut kind) = (vec![true; blocks], vec![], vec![]);
+            let mut coded = nnz.clone();
+            for mb in 0..mb_w * mb_h {
+                let block = |k: usize| (mb / mb_w * 4 + k / 4) * w4 + mb % mb_w * 4 + k % 4;
+                let intra = r.below(5) == 0;
+                (0..16).for_each(|k| inter[block(k)] = !intra);
+                kind.push(if intra { MB_KIND_INTRA } else { MB_KIND_UNSET });
+                let t8 = round % 3 == 0 && r.below(2) == 0;
+                t8x8.push(t8);
+                if t8 {
+                    for k in [0, 2, 8, 10] {
+                        let cells = [k, k + 1, k + 4, k + 5].map(block);
+                        let any = cells.iter().any(|&c| nnz[c] != 0);
+                        cells.iter().for_each(|&c| coded[c] = any as u8);
+                    }
+                }
+            }
+            let two = round % 2 == 0;
+            let raw = BlockInfo {
+                inter: &inter,
+                nnz: &nnz,
+                mv: &mv,
+                ref_id: &ref_id,
+                mv1: if two { &mv1 } else { &[] },
+                ref_id1: if two { &ref_id1 } else { &[] },
+                w4,
+                t8x8: &t8x8,
+                bs: &[],
+                poc0: &poc0,
+                poc1: if two { &poc1 } else { &[] },
+                kind: &kind,
+            };
+            let mut want = vec![];
+            precompute_bs_frame(&BlockInfo { nnz: &coded, ..raw }, mb_w, mb_h, &mut want);
+            let ids = picture_numbers(raw.poc0, raw.poc1).unwrap();
+            let (mut above, mut got) = (vec![0; mb_w], vec![MbBs::UNSET; mb_w * mb_h]);
+            let rows = (0..mb_h)
+                .take_while(|&row| row_strengths(&raw, &ids, row, &mut above, &mut got[row * mb_w..][..mb_w]))
+                .count();
+            if rows == 0 {
+                return; // no AVX2
+            }
+            assert_eq!(rows, mb_h);
+            assert_eq!(got, want, "round {round}, {mb_w}x{mb_h}");
+            for m in &want {
+                m.v.iter().chain(&m.h).flatten().for_each(|&b| seen[b as usize] += 1);
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+    }
+
+    #[test]
+    fn picture_numbers_join_the_lists() {
+        let ids = picture_numbers(&[8, 4, NO_REF, 8], &[4, 9]).unwrap();
+        assert_eq!(ids[0][..5], [1, 2, 0, 1, 0]);
+        assert_eq!(ids[1][..3], [2, 6, 0]);
+        assert_eq!(picture_numbers(&[0; 17], &[]), None);
     }
 }

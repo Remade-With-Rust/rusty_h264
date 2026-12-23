@@ -138,6 +138,8 @@ pub mod prometheus_telemetry {
 /// Lookahead candidate evaluations so far (mb-tree cost instrument, H-36) — a
 /// deterministic stand-in for wall time, which this box cannot measure at the
 /// precision the content effect needs. `reset` before an encode, read after.
+/// Counts only when built with the `profile` feature (it reads 0 otherwise):
+/// the counter is a shared atomic on the lookahead's hottest path.
 pub fn mbtree_satd_calls() -> u64 {
     mbtree::SATD_CALLS.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -189,12 +191,15 @@ fn estimate_luma_weights(
         // `x < w == row.len()` lets LLVM discharge the indexing, where the
         // multiplied form re-proved bounds per sample.
         let row = &frame.y[y * frame.width..][..w];
+        // every 4th sample. OVERFLOW (H-05): `sc`
+        // sums at most one sample per pixel of a frame below
+        // `MAX_FRAME_PIXELS` (< 2^26), so it stays below 2^34.
         let mut x = 0;
         while x < w {
             let p = row[x];
-            sc += p as u64;
+            sc = sc.wrapping_add(p as u64);
             cur.push(p);
-            x += 4;
+            x = x.wrapping_add(4); // `w` is a frame width
         }
         y += 4;
     }
@@ -208,12 +213,13 @@ fn estimate_luma_weights(
             let mut y = 0;
             while y < h {
                 let row = &r.y[y * cw..][..w]; // w <= cw by construction
+                // same sampling and bound as `sc` above (H-05)
                 let mut x = 0;
                 while x < w {
                     let p = row[x];
-                    sr += p as u64;
+                    sr = sr.wrapping_add(p as u64);
                     rbuf.push(p);
-                    x += 4;
+                    x = x.wrapping_add(4);
                 }
                 y += 4;
             }
@@ -231,9 +237,11 @@ fn estimate_luma_weights(
             let (mut sad_u, mut sad_w) = (0u64, 0u64);
             for (&c, &rr) in cur.iter().zip(rbuf.iter()) {
                 let (c, rr) = (c as i32, rr as i32);
-                let rw = (((rr * lw + 32) >> 6) + lo).clamp(0, 255);
-                sad_u += c.abs_diff(rr) as u64;
-                sad_w += c.abs_diff(rw) as u64;
+                // `lw` is 1..=127 and `lo` one signed byte
+                let rw = (rr.wrapping_mul(lw).wrapping_add(32) >> 6).wrapping_add(lo).clamp(0, 255);
+                // one |difference| <= 255 per sample (H-05: < 2^34, as `sc`)
+                sad_u = sad_u.wrapping_add(c.abs_diff(rr) as u64);
+                sad_w = sad_w.wrapping_add(c.abs_diff(rw) as u64);
             }
             if sad_w * 100 < sad_u * 99 {
                 (lw, lo)
@@ -779,6 +787,20 @@ pub fn set_subpel_pattern(p: u32) {
     crate::mb16::SUBPEL_PAT.store(p, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Largest frame the encoder accepts, in macroblocks: the decoder's own SPS
+/// ceiling (`rusty_h264_common::geom::MAX_FRAME_MBS`, ≈ 4x Level 5.2's MaxFS
+/// of 36,864). See `Encoder::new`.
+pub(crate) const MAX_FRAME_MBS: u64 = rusty_h264_common::geom::MAX_FRAME_MBS as u64;
+
+/// Largest luma sample count of an accepted frame (`MAX_FRAME_MBS * 256`,
+/// below 2^26). The range bound the overflow-free pixel sums rely on.
+pub(crate) const MAX_FRAME_PIXELS: usize = (MAX_FRAME_MBS as usize) * 256;
+
+// Geometry range hints (H-05): every coordinate and plane width of a frame
+// `Encoder::new` accepted is bounded by `MAX_FRAME_MBS`; see
+// `rusty_h264_common::geom`.
+pub(crate) use rusty_h264_common::geom::{geom, MAX_MB_DIM, MAX_SAMPLE_DIM};
+
 impl Encoder {
     /// Creates an encoder, validating that the configuration is within the
     /// implemented subset.
@@ -836,6 +858,16 @@ impl Encoder {
             return Err(EncodeError::Unsupported(
                 "dimensions must be positive and even",
             ));
+        }
+        // The same finite frame-size ceiling the decoder enforces on an SPS
+        // (`MAX_FRAME_MBS`, ~4x Level 5.2's MaxFS): a stream above it is one our
+        // own decoder refuses. It is also the range proof that lets the
+        // whole-frame pixel sums and counters in the analysis passes skip their
+        // overflow tests (H-05): a frame holds at most 147,456 * 256 < 2^26 luma
+        // samples, so a sum of samples stays below 2^34 and a per-row sum
+        // below 2^32.
+        if (cfg.width.div_ceil(16) as u64) * (cfg.height.div_ceil(16) as u64) > MAX_FRAME_MBS {
+            return Err(EncodeError::Unsupported("frame too large"));
         }
         let sps = Sps::from_config(&cfg);
         let pps = Pps::from_config(&cfg);
@@ -1703,8 +1735,9 @@ impl Encoder {
                     let mut s = 0u64;
                     let mut i = 0;
                     while i < f.y.len() {
-                        s += f.y[i] as u64;
-                        i += 64;
+                        // (`i` is below the plane's length, `s` below 2^8 times it.)
+                        s = s.wrapping_add(f.y[i] as u64);
+                        i = i.wrapping_add(64);
                     }
                     let c = f.y.len().div_ceil(64) as u64;
                     means[x] = s as f64 / c.max(1) as f64;
@@ -2142,36 +2175,38 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
     // non-negative terms, so the full sum would be >= that partial sum >= bound;
     // every caller only asks `c < bc` of a candidate that could not reach the
     // bound, so the argmin, and every `best` update along the way, are unchanged.
+    let nx = (16..w - 16).step_by(8).count();
+    let ny = (16..h - 16).step_by(8).count();
+    // First sample of the grid in a plane shifted by (dx, dy).
+    let at = |dx: isize, dy: isize| ((16 + dy) * w as isize + 16 + dx) as usize;
     let sad = |cur: &[u8], rf: &[u8], dx: isize, dy: isize, bound: u64| -> u64 {
-        let mut s = 0u64;
-        let mut y = 16;
-        while y < h - 16 {
-            let cbase = (y * w) as isize;
-            let rbase = ((y as isize + dy) * w as isize) + dx;
-            let mut x = 16isize;
-            while x < (w - 16) as isize {
-                let c = cur[(cbase + x) as usize] as i32;
-                let r = rf[(rbase + x) as usize] as i32;
-                s += (c - r).unsigned_abs() as u64;
-                x += 8;
-            }
-            if s >= bound {
-                return u64::MAX;
-            }
-            y += 8;
-        }
-        s
+        signals::sad_step8(&cur[at(0, 0)..], &rf[at(dx, dy)..], w, nx, ny, bound)
     };
     // Coarse global ME: ±12 step 4, then refine ±3 step 1.
-    let global_me = |cur: &[u8], rf: &[u8]| -> (isize, isize) {
+    let mut coarse = signals::CoarseMe::default();
+    let mut grid = [0u32; 49];
+    let mut global_me = |cur: &[u8], rf: &[u8]| -> (isize, isize) {
         let (mut best, mut bc) = ((0isize, 0isize), u64::MAX);
+        // Every coarse shift is a multiple of four samples of a grid eight apart, so
+        // the 49 candidates read only two column phases and two row phases of the
+        // reference: pack those once and a candidate is a plain packed SAD. Same
+        // sums, same scan order, same strict first minimum.
+        let fast = coarse.run(cur, rf, w, nx, ny, &mut grid);
+        if fast {
+            for (k, &c) in grid.iter().enumerate() {
+                if (c as u64) < bc {
+                    bc = c as u64;
+                    best = ((k % 7) as isize * 4 - 12, (k / 7) as isize * 4 - 12);
+                }
+            }
+        }
         // The zero shift's cost `m0` is an upper bound on the minimum, so a
         // coarse candidate whose partial sum EXCEEDS it cannot be the first
         // minimiser in scan order (cost == m0 is kept: `m0 + 1`, strict). It is
         // evaluated up front so the raster scan can prune before reaching the
         // centre, and reused when the scan gets there.
-        let m0 = sad(cur, rf, 0, 0, u64::MAX);
-        let mut dy = -12;
+        let m0 = if fast { 0 } else { sad(cur, rf, 0, 0, u64::MAX) };
+        let mut dy = if fast { 16 } else { -12 };
         while dy <= 12 {
             let mut dx = -12;
             while dx <= 12 {
@@ -2197,31 +2232,21 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
         // always did, so the search visits the same points minus the centre.
         let centre = best;
         for dy in best.1 - 3..=best.1 + 3 {
-            for dx in best.0 - 3..=best.0 + 3 {
-                if (dx, dy) == centre {
-                    continue;
-                }
-                let c = sad(cur, rf, dx, dy, bc);
-                if c < bc {
-                    bc = c;
+            // Seven adjacent columns: one pass gives them all, then the same scan
+            // in the same order picks the first strict improvement.
+            let x0 = best.0 - 3;
+            let row = signals::sad_step8_x8(&cur[at(0, 0)..], &rf[at(x0, dy)..], w, nx, ny);
+            for (k, &c) in row[..7].iter().enumerate() {
+                let dx = x0 + k as isize;
+                if (dx, dy) != centre && (c as u64) < bc {
+                    bc = c as u64;
                     best = (dx, dy);
                 }
             }
         }
         best
     };
-    let mut n_samp = 0usize;
-    {
-        let mut y = 16;
-        while y < h - 16 {
-            let mut x = 16;
-            while x < w - 16 {
-                n_samp += 1;
-                x += 8;
-            }
-            y += 8;
-        }
-    }
+    let n_samp = nx * ny;
     let step = (n / 5).max(1);
     let (mut total, mut cnt) = (0f64, 0usize);
     // `gap` frames each side (1 = adjacent, for the B/P dispatch; 2 probes how well
@@ -2231,19 +2256,14 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
         let (cur, past, fut) = (&frames[d].y, &frames[d - gap].y, &frames[d + gap].y);
         let (mpx, mpy) = global_me(cur, past);
         let (mfx, mfy) = global_me(cur, fut);
-        let mut bi = 0u64;
-        let mut y = 16;
-        while y < h - 16 {
-            let mut x = 16isize;
-            while x < (w - 16) as isize {
-                let c = cur[y * w + x as usize] as i32;
-                let p = past[((y as isize + mpy) * w as isize + x + mpx) as usize] as i32;
-                let f = fut[((y as isize + mfy) * w as isize + x + mfx) as usize] as i32;
-                bi += (c - ((p + f + 1) >> 1)).unsigned_abs() as u64;
-                x += 8;
-            }
-            y += 8;
-        }
+        let bi = signals::sad_bi_step8(
+            &cur[at(0, 0)..],
+            &past[at(mpx, mpy)..],
+            &fut[at(mfx, mfy)..],
+            w,
+            nx,
+            ny,
+        );
         total += bi as f64 / n_samp as f64;
         cnt += 1;
         d += step;
@@ -2286,6 +2306,7 @@ mod tests {
     /// every reference's cache empty; the same configuration on
     /// `Preset::Balanced` fills it.
     #[test]
+    #[cfg_attr(miri, ignore = "70 ms native: multi-frame encode, ~1 h under Miri; native on every PR")]
     fn fast_preset_never_builds_the_half_pel_cache() {
         let (w, h) = (64, 48);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();
@@ -2368,6 +2389,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "55 ms native: two full encodes, ~1 h under Miri; native on every PR")]
     fn encode_all_matches_sequential_cqp() {
         // GOP-parallel batch encoding must be byte-identical to frame-by-frame
         // sequential encoding at constant QP (GOPs are independent).
@@ -2397,6 +2419,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.16 s native: two full encodes, hours under Miri; native on every PR")]
     fn encode_all_matches_sequential_quality_preset() {
         // Same invariant on the QUALITY preset, whose per-frame dispatch decisions
         // (b2_mgain SAD/mv-cost routing) once lived in a process-global and RACED
@@ -2495,6 +2518,7 @@ mod tests {
     /// scroll beside a static sidebar, and checks every reconstruction
     /// bit-exact against the decoder (encoder recon == decoder output).
     #[test]
+    #[cfg_attr(miri, ignore = "1.2 s native: multi-frame 1080p-class encode, ~1 day under Miri; native on every PR")]
     fn scroll_is_found_by_the_fast_search() {
         let (w, h) = (640usize, 352usize);
         let viewport = Some((w * 3 / 10, h / 10, w * 9 / 10, h * 8 / 10));
@@ -2560,6 +2584,7 @@ mod tests {
     /// the encoder actually EMITS for every profile, with and without B-frames
     /// where the profile allows them, and that the P-frames still decode.
     #[test]
+    #[cfg_attr(miri, ignore = "0.18 s native: multi-frame encode + decode, hours under Miri; native on every PR")]
     fn pps_weighted_prediction_follows_the_profile() {
         let (w, h) = (64usize, 48usize);
         let frames: Vec<YuvFrame> = (0..4).map(|t| textured(w, h, t)).collect();

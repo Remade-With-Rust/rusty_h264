@@ -23,21 +23,27 @@ use alloc::vec;
 use alloc::vec::Vec;
 use rusty_h264_common::bit_reader::OutOfData;
 use rusty_h264_common::cavlc::{decode_residual_block_into, read_cbp_inter_inline as read_cbp_inter, read_cbp_intra};
-use rusty_h264_common::inter::{
-    inter_partitions, mc_chroma_padded, mc_luma_padded, predict_mv, predict_partition_mv,
-    MvNeighbor,
-};
+use rusty_h264_common::inter::{inter_partitions, predict_mv, predict_partition_mv, MvNeighbor};
 use rusty_h264_common::predict::{
-    chroma8x8_pred_inline as chroma8x8_pred, chroma_qp, intra4x4_pred_inline as intra4x4_pred,
-    intra8x8_pred, luma16x16_pred_inline as luma16x16_pred, nnz_raster_from_z,
+    chroma8x8_pred_inline as chroma8x8_pred, chroma_qp, i4_edges, intra4x4_block, intra4x4_pred_edges,
+    intra8x8_pred, luma16x16_pred_inline as luma16x16_pred, nnz_raster_from_z, column, put_block, I4Add,
     reconstruct_4x4_dc_into, reconstruct_4x4_scan_into, reconstruct_8x8_into, I16Mode,
     CHROMA_4X4_SCAN_XY, LUMA_4X4_SCAN_XY,
 };
 use rusty_h264_common::transform::{
     dequantize_8x8_dq, inverse_quant_chroma_dc, inverse_quant_chroma_dc_weighted,
-    inverse_quant_luma_dc_scan, Dequant8Qp, DequantQp, DQ8_FLAT, DQ_FLAT,
+    inverse_quant_luma_dc_scan, Dequant8Qp, DequantQp, DQ8_FLAT, DQ_FLAT, DQ_FLAT_SCAN,
 };
 use rusty_h264_common::{BitReader, YuvFrame};
+
+mod into_picture;
+use into_picture::{add_8x8_of_4x4, add_residual, b_region, dequant_first, dequant_scan, motion_key, p_macroblock, p_part, picture};
+// Geometry range hints (hardening gate H-05): `Sps::parse` refuses any SPS with
+// `mb_w * mb_h > MAX_FRAME_MBS`, so every macroblock coordinate and plane width
+// here is bounded, and `geom` hands that bound to the optimiser where an index
+// is formed (see `rusty_h264_common::geom`). The bounds check on the index still
+// runs; only the overflow tests of its arithmetic fold away.
+pub(crate) use rusty_h264_common::geom::{geom, Ix, MAX_MB_DIM};
 
 /// One frame's motion field, in 4x4-block raster (`mb_w*4` wide).
 ///
@@ -233,9 +239,18 @@ pub struct FrameDecoder {
     /// for prediction (spec §8.3/§8.4). Slices are contiguous raster ranges (we
     /// reject FMO/slice-groups), so address ≥ this ⇔ same slice.
     slice_first_mb: usize,
+    /// The lists some slice of this picture has used: their motion grids hold this
+    /// picture's motion, the others hold leftovers (see [`Self::open_slice`]).
+    motion_live: [bool; 2],
+    /// Every macroblock below this address has valid motion cells.
+    grids_upto: usize,
+    /// A slice was opened and not closed: decoding, or given up on at an error.
+    slice_open: bool,
     nnz_y: Vec<u8>,
     nnz_c: [Vec<u8>; 2],
     modes_y: Vec<u8>,
+    /// Macroblock rows with an intra macroblock, i.e. rows `modes_y` may need cleaned.
+    modes_rows: Vec<bool>,
     coded_y: Vec<bool>,
     /// Per-4×4-block List-0 motion (mv + ref index, `-1` = no L0). For P slices
     /// this is the only motion; B slices add the List-1 grids below.
@@ -325,10 +340,20 @@ pub struct FrameDecoder {
     bs_rows: usize,
     /// Rows already deblock-FILTERED (watermark; R3).
     flt_rows: usize,
+    /// What each row's strengths leave for the row below (`row_strengths`).
+    bs_above: Vec<u32>,
+    /// The current slice's reference index to picture number, per list.
+    pic_ids: Option<[[u8; 16]; 2]>,
+    /// Rows packed so far when the last one derived came from records, else behind.
+    pk_rows: usize,
+    /// Macroblocks of a row whose strengths were already derived have changed since. The
+    /// rows below come from freshly built records.
+    redecoded: bool,
     /// Two-row rolling window of packed records (prev = row r-1, cur = row r).
     pk_prev: Vec<rusty_h264_common::deblock::MbPack>,
     pk_cur: Vec<rusty_h264_common::deblock::MbPack>,
-    /// Transform-block coded mask (nnz with the 8x8 OR applied), filled per row.
+    /// Transform-block coded mask (nnz with the 8x8 OR applied), filled per row. Only
+    /// the record form of the strength derivation reads it, and it is sized there.
     nnz_dbr: Vec<u8>,
     /// Unfiltered bottom rows of the last-filtered MB row (intra reads these).
     bak_y: Vec<u8>,
@@ -560,28 +585,6 @@ impl WeightTable {
             .unwrap_or((1 << self.chroma_log2_denom, 0))
     }
 
-    fn apply_luma(&self, sample: u8, list: usize, refi: usize) -> u8 {
-        let (w, o) = self.luma_wo(list, refi);
-        let lwd = self.luma_log2_denom;
-        let v = if lwd >= 1 {
-            ((sample as i32 * w + (1 << (lwd - 1))) >> lwd) + o
-        } else {
-            sample as i32 * w + o
-        };
-        v.clamp(0, 255) as u8
-    }
-
-    /// Applies a single-list (uni-prediction) chroma weight for component `cc`.
-    fn apply_chroma(&self, sample: u8, list: usize, refi: usize, cc: usize) -> u8 {
-        let (w, o) = self.chroma_wo(list, refi, cc);
-        let cwd = self.chroma_log2_denom;
-        let v = if cwd >= 1 {
-            ((sample as i32 * w + (1 << (cwd - 1))) >> cwd) + o
-        } else {
-            sample as i32 * w + o
-        };
-        v.clamp(0, 255) as u8
-    }
 }
 
 /// Why a macroblock could not be decoded.
@@ -610,11 +613,10 @@ impl From<OutOfData> for MbError {
 /// to whatever per-macroblock stage happens to touch it first, not to the
 /// allocation. Handing the same buffers back keeps the pages mapped and warm.
 ///
-/// The initialising fill is NOT skipped: these grids are read as neighbour
-/// context (`modes_y` must read 2/DC, `ref_idx_y` must read -1) before every
-/// block that writes them, so a stale value from the previous picture is a
-/// correctness bug, not a performance trade. `clear()` + `resize()` keeps the
-/// fill and drops only the allocation.
+/// Grids read as neighbour context before the block itself is written (`coded_y`,
+/// `nnz_y`) are filled for every picture: `clear()` + `resize()` keeps the fill and drops
+/// only the allocation. The motion grids are not (see [`FrameDecoder::open_slice`]), and
+/// `modes_y` only in the rows that changed.
 ///
 /// The reconstruction planes are MOVED out by `into_frame` as the caller's output
 /// frame, so they come back only if the caller returns the frame
@@ -635,6 +637,7 @@ pub struct GridPool {
     bits_per_mb: f64,
     mb_qp: Vec<u8>,
     bs_frame: Vec<rusty_h264_common::deblock::MbBs>,
+    bs_above: Vec<u32>,
     pk_prev: Vec<rusty_h264_common::deblock::MbPack>,
     pk_cur: Vec<rusty_h264_common::deblock::MbPack>,
     nnz_dbr: Vec<u8>,
@@ -645,6 +648,7 @@ pub struct GridPool {
     nnz_c0: Vec<u8>,
     nnz_c1: Vec<u8>,
     modes_y: Vec<u8>,
+    modes_rows: Vec<bool>,
     coded_y: Vec<bool>,
     /// NARROWED (i32,i32) -> (i16,i16). A motion vector is quarter-pel and
     /// level-bounded (+/-2048 qpel at 5.1), so i16 has 16x headroom -- and
@@ -811,6 +815,38 @@ fn reuse_grid<T: Clone + Default>(mut v: Vec<T>, n: usize) -> Vec<T> {
     v
 }
 
+/// A pooled grid of `n` entries that holds whatever the last picture left in it: every
+/// entry is written by the macroblock it belongs to before anything reads it (see
+/// [`FrameDecoder::open_slice`]). A debug build fills it with `junk` instead, so a read
+/// that comes too early changes the picture and fails the tests.
+fn unfilled_grid<T: Clone>(mut v: Vec<T>, n: usize, junk: T) -> Vec<T> {
+    if v.len() != n || cfg!(debug_assertions) {
+        v.clear();
+        v.resize(n, junk);
+    }
+    v
+}
+
+/// The intra mode grid with every cell at 2 (DC, which is also what a macroblock without
+/// 4x4 modes counts as). Only I_4x4 and I_8x8 macroblocks write anything else, and they
+/// mark their row in `rows`: only the marked rows are filled again.
+fn clean_modes(mut v: Vec<u8>, rows: &mut [bool], w4: usize) -> Vec<u8> {
+    let n = w4 * 4 * rows.len();
+    if v.len() != n {
+        v.clear();
+        v.resize(n, 2);
+    } else {
+        for (cells, dirty) in v.chunks_exact_mut((w4 * 4).max(1)).zip(rows.iter()) {
+            if *dirty {
+                cells.fill(2);
+            }
+        }
+    }
+    debug_assert!(v.iter().all(|&m| m == 2), "a row of modes was written without its mark");
+    rows.fill(false);
+    v
+}
+
 /// Reuse `v`'s allocation for `n` copies of `val`. Identical OBSERVABLE result to
 /// `vec![val; n]`; differs only in that it reuses the existing allocation when the
 /// capacity already suffices.
@@ -890,6 +926,10 @@ impl FrameDecoder {
         let (cw, ch) = (mb_w * 16, mb_h * 16);
         let (ccw, cch) = (cw / 2, ch / 2);
         let bits_per_mb = pool.bits_per_mb;
+        let mut modes_rows = pool.modes_rows;
+        if modes_rows.len() != mb_h {
+            modes_rows = vec![true; mb_h];
+        }
         let ref_poc0 = {
             let mut v = pool.ref_poc0;
             v.clear();
@@ -916,30 +956,19 @@ impl FrameDecoder {
                 refill(pool.nnz_c0, (mb_w * 2) * (mb_h * 2), 0),
                 refill(pool.nnz_c1, (mb_w * 2) * (mb_h * 2), 0),
             ],
-            modes_y: refill(pool.modes_y, (mb_w * 4) * (mb_h * 4), 2),
+            modes_y: clean_modes(pool.modes_y, &mut modes_rows, mb_w * 4),
+            modes_rows,
             coded_y: refill(pool.coded_y, (mb_w * 4) * (mb_h * 4), false),
-            mv_y: refill(pool.mv_y, (mb_w * 4) * (mb_h * 4), (0, 0)),
-            inter_y: refill(pool.inter_y, (mb_w * 4) * (mb_h * 4), false),
-            ref_idx_y: refill(pool.ref_idx_y, (mb_w * 4) * (mb_h * 4), -1i8),
-            // GATED ON b_possible: the List-1 grids are written only by B-slice
-            // paths and read only through `has1`/`ref_id1.is_empty()`, both of
-            // which are false without B slices. `as_reference_pooled` already
-            // gates its clones this way -- the pool refill did not, so a
-            // Baseline stream cleared 478 KB per picture it could never read.
-            mv1: if b_possible {
-                refill(pool.mv1, (mb_w * 4) * (mb_h * 4), (0, 0))
-            } else {
-                let mut v = pool.mv1;
-                v.clear();
-                v
-            },
-            ref_idx1: if b_possible {
-                refill(pool.ref_idx1, (mb_w * 4) * (mb_h * 4), -1i8)
-            } else {
-                let mut v = pool.ref_idx1;
-                v.clear();
-                v
-            },
+            // NO FILL for the motion grids: see `open_slice`.
+            mv_y: unfilled_grid(pool.mv_y, (mb_w * 4) * (mb_h * 4), (0x55, -0x55)),
+            inter_y: unfilled_grid(pool.inter_y, (mb_w * 4) * (mb_h * 4), true),
+            ref_idx_y: unfilled_grid(pool.ref_idx_y, (mb_w * 4) * (mb_h * 4), 1i8),
+            // The List-1 grids exist only where B slices can.
+            mv1: unfilled_grid(pool.mv1, if b_possible { (mb_w * 4) * (mb_h * 4) } else { 0 }, (0x55, -0x55)),
+            ref_idx1: unfilled_grid(pool.ref_idx1, if b_possible { (mb_w * 4) * (mb_h * 4) } else { 0 }, 1i8),
+            motion_live: [false; 2],
+            grids_upto: 0,
+            slice_open: false,
             refs1: Vec::new(),
             num_ref_active1: 0,
             is_b: false,
@@ -971,6 +1000,10 @@ impl FrameDecoder {
             bs_frame: reuse_grid(pool.bs_frame, mb_w * mb_h),
             bs_rows: 0,
             flt_rows: 0,
+            bs_above: pool.bs_above,
+            pic_ids: None,
+            pk_rows: 0,
+            redecoded: false,
             pk_prev: {
                 let mut v = pool.pk_prev;
                 v.clear();
@@ -981,21 +1014,8 @@ impl FrameDecoder {
                 v.clear();
                 v
             },
-            // GATED ON THE PPS FLAG, not just on `any_t8`. The four reads of
-            // this grid all sit inside `if self.any_t8`, and `any_t8` is only
-            // ever set from `transform_size_8x8_flag`, which the PPS's
-            // `transform_8x8_mode_flag` gates. So with 8x8 off the grid is never
-            // touched -- and it was still being cleared for every picture, which
-            // the copy census priced at 17.3 MB over a 60-frame decode. Main and
-            // Baseline profiles cannot carry 8x8 at all, so this is the common
-            // case rather than an edge one.
-            nnz_dbr: if transform_8x8_mode {
-                refill(pool.nnz_dbr, (mb_w * 4) * (mb_h * 4), 0)
-            } else {
-                let mut v = pool.nnz_dbr;
-                v.clear();
-                v
-            },
+            // Sized by its only writer, `pack_and_derive_row`.
+            nnz_dbr: pool.nnz_dbr,
             // NO FILL: `save_bak(r)` copies a full row into each before
             // `filter_row(r)`, and the backups are read only for rows already
             // filtered (`flt_rows` gates every read).
@@ -1128,6 +1148,7 @@ impl FrameDecoder {
             db: self.cur_db,
         });
         self.any_idc2 |= self.cur_idc2;
+        self.pic_ids = rusty_h264_common::deblock::picture_numbers(&self.ref_poc0, &self.ref_poc1);
         if let Some((_, p0, p1)) = self.slice_maps.last() {
             if *p0 != self.ref_poc0 || *p1 != self.ref_poc1 {
                 self.slice_maps
@@ -1141,95 +1162,6 @@ impl FrameDecoder {
         self.weights_id0 = weights.ref0_identity();
         self.weights_l0id = weights.list_identity(0);
         self.weights = Some(weights);
-    }
-
-    /// Explicit weighting of a whole macroblock prediction whose sixteen 4x4
-    /// blocks reference `gref` (list 0): ONE call when every block shares a
-    /// reference, one per 8x8 quadrant that does, and per 4x4 block only inside
-    /// a quadrant that mixes references.
-    ///
-    /// WIN (callgrind): the callers weighted all sixteen 4x4 blocks one by one -
-    /// 48 `weight_block` calls per macroblock, every luma row 4 samples and every
-    /// chroma row 2. Weighting is a per-sample map whose (w, o) depends only on
-    /// the reference, so weighting a region in one call or in pieces writes the
-    /// same bytes.
-    fn weight_mb_by_ref(&self, pred_y: &mut [u8; 256], c_pred: &mut [[u8; 64]; 2], gref: &[usize; 16]) {
-        let r0 = gref[0];
-        if gref.iter().all(|&r| r == r0) {
-            self.weight_partition(pred_y, c_pred, 0, r0, 0, 0, 16, 16);
-            return;
-        }
-        for q in 0..4usize {
-            let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
-            let b = |dx: usize, dy: usize| gref[((qy + dy) * 4 + qx + dx) & 15];
-            let r = b(0, 0);
-            if b(1, 0) == r && b(0, 1) == r && b(1, 1) == r {
-                self.weight_partition(pred_y, c_pred, 0, r, qx * 4, qy * 4, 8, 8);
-            } else {
-                for dy in 0..2usize {
-                    for dx in 0..2usize {
-                        let (bx, by) = (qx + dx, qy + dy);
-                        self.weight_partition(pred_y, c_pred, 0, b(dx, dy), bx * 4, by * 4, 4, 4);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Applies explicit uni-prediction weighting to a motion-compensated partition
-    /// (luma `pred_y` region + the two chroma planes), if weighting is active.
-    /// `list` is the reference list and `refi` the partition's reference index.
-    fn weight_partition(
-        &self,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
-        list: usize,
-        refi: usize,
-        rx: usize,
-        ry: usize,
-        rw: usize,
-        rh: usize,
-    ) {
-        let Some(wt) = &self.weights else { return };
-        // Identity list-0 table (x264 weightp=2 outside fades): the whole pass
-        // is an exact per-pixel no-op — skip it. RS_H264_NO_SKIPFP restores it
-        // for paired A/B (same knob family as the P_Skip weight skip).
-        if list == 0 && self.weights_l0id && !no_skipfp() {
-            edcstat::bump(&edcstat::WP_SKIPPED, 1);
-            return;
-        }
-        // REFUTED, reverted: row-slicing these loops measured +28% instructions
-        // on `weight_partition` (the extents are runtime values, so the slice
-        // bounds cost more than the per-sample checks they replaced). The real
-        // win for this function was hoisting the identity test to its CALLERS,
-        // which stands.
-        // RESOLVE ONCE, APPLY MANY. `apply_luma` re-read `self.luma[list][refi]`
-        // — an array index, a Vec deref and an element index, two of them bounds
-        // checked — on EVERY sample, up to 256 luma plus 128 chroma per call.
-        // The weight is a property of the partition, not of the pixel. (The loop
-        // SHAPE is untouched: row-slicing it is refuted above.)
-        // MASKED, not row-sliced. `pred_y` is a fixed `[u8; 256]` and `c_pred` a
-        // `[[u8; 64]; 2]`, so `& 255` / `& 63` are no-ops that prove the index
-        // outright — where SLICING these loops cost +28% (the extents are runtime
-        // values, so the slice bounds outweigh the checks). Same lesson as
-        // `luma_centre`: the refutation was of one SHAPE, not of the goal.
-        let (lw, lo) = wt.luma_wo(list, refi);
-        weight_block(pred_y, 16, rx, ry, rw, rh, lw, lo, wt.luma_log2_denom);
-        let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
-        for cc in 0..2 {
-            let (cw, co) = wt.chroma_wo(list, refi, cc);
-            weight_block(
-                &mut c_pred[cc & 1],
-                8,
-                crx,
-                cry,
-                crw,
-                crh,
-                cw,
-                co,
-                wt.chroma_log2_denom,
-            );
-        }
     }
 
     /// Sets the High-profile scaling matrices (raster order: six 4×4 lists, two
@@ -1260,15 +1192,6 @@ impl FrameDecoder {
         }
     }
 
-    /// Single-coefficient twin of `dequant` for position 0 (DC-only fast path).
-    fn dequant_dc4(&self, level: i32, qp: u8, list: usize) -> i32 {
-        rusty_h264_common::transform::dequantize_dc4(
-            level,
-            qp,
-            self.scaling.as_ref().map(|s| s[list][0]),
-        )
-    }
-
     /// Inverse-quantizes a chroma DC block with scaling list `list`'s DC weight.
     fn dequant_chroma_dc(&self, levels: &[i32; 4], qp: u8, list: usize) -> [i32; 4] {
         match &self.scaling {
@@ -1289,6 +1212,14 @@ impl FrameDecoder {
         direct_8x8_inference: bool,
     ) {
         self.is_b = true;
+        if !self.b_possible {
+            // A B slice in a stream whose profile has none: the List-1 grids do not exist
+            // yet, and every B macroblock indexes them.
+            self.b_possible = true;
+            let n = self.mv_y.len();
+            self.mv1 = unfilled_grid(core::mem::take(&mut self.mv1), n, (0x55, -0x55));
+            self.ref_idx1 = unfilled_grid(core::mem::take(&mut self.ref_idx1), n, 1);
+        }
         self.refs1 = refs1;
         self.num_ref_active1 = num_ref_active1;
         self.direct_spatial = direct_spatial;
@@ -1337,8 +1268,9 @@ impl FrameDecoder {
     /// and exact: all-PCM lossless streams (no mb_qp_delta) still decode.
     fn step_qp(&mut self, delta: i32) -> Result<(), MbError> {
         // Router counter: step_qp fires exactly once per residual-coded MB.
-        self.route_coded_mbs += 1;
-        self.cur_qp = (self.cur_qp as i32 + delta + 52).rem_euclid(52) as u8;
+        self.route_coded_mbs = self.route_coded_mbs.wrapping_add(1);
+        // A damaged stream can code any 32-bit `delta`; it wraps rather than panics.
+        self.cur_qp = (self.cur_qp as i32).wrapping_add(delta).wrapping_add(52).rem_euclid(52) as u8;
         if self.transform_bypass && self.cur_qp == 0 {
             return Err(MbError::Unsupported(
                 "transform-bypass (lossless) macroblock",
@@ -1350,7 +1282,8 @@ impl FrameDecoder {
     /// Maps a luma QP to its chroma QP, applying `chroma_qp_index_offset`
     /// (spec §8.5.8): `QPc = qpc_table(Clip3(0, 51, QPy + offset))`.
     fn chroma_qp_for(&self, qp_y: u8) -> u8 {
-        let qpi = (qp_y as i32 + self.chroma_qp_offset).clamp(0, 51) as u8;
+        // 0..=51 and -12..=12.
+        let qpi = (qp_y as i32).wrapping_add(self.chroma_qp_offset).clamp(0, 51) as u8;
         chroma_qp(qpi)
     }
 
@@ -1390,7 +1323,7 @@ impl FrameDecoder {
     /// `slice_first_mb == 0`, so this is always true and prediction is unchanged.
     #[inline]
     fn nbr_in_slice(&self, nbx: usize, nby: usize) -> bool {
-        nby * self.mb_w + nbx >= self.slice_first_mb
+        (Ix(nby) * self.mb_w + nbx).0 >= self.slice_first_mb
     }
 
     /// Whether the neighbor 4×4 block at `(nbx, nby)` may contribute to intra
@@ -1407,16 +1340,16 @@ impl FrameDecoder {
         !self.constrained_intra
             || !self
                 .inter_y
-                .get(nby * (self.mb_w * 4) + nbx)
+                .get((Ix(nby) * (Ix(self.mb_w) * 4) + nbx).0)
                 .copied()
                 .unwrap_or(true)
     }
 
     fn mv_neighbors(&self, mb_x: usize, mb_y: usize) -> [MvNeighbor; 3] {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let get = |avail: bool, bx: isize, by: isize| {
             if avail {
-                let idx = by as usize * w4 + bx as usize;
+                let idx = (Ix(by as usize) * w4 + bx as usize).0;
                 match (self.mv_y.get(idx), self.ref_idx_y.get(idx)) {
                     (Some(&m), Some(&r)) => MvNeighbor {
                         available: true,
@@ -1429,16 +1362,19 @@ impl FrameDecoder {
                 MvNeighbor::NONE
             }
         };
-        let (bx, by) = (mb_x as isize * 4, mb_y as isize * 4);
-        let a = get(mb_x > 0 && self.nbr_in_slice(mb_x - 1, mb_y), bx - 1, by);
-        let b = get(mb_y > 0 && self.nbr_in_slice(mb_x, mb_y - 1), bx, by - 1);
-        let c = if mb_y > 0 && mb_x + 1 < self.mb_w && self.nbr_in_slice(mb_x + 1, mb_y - 1) {
-            get(true, bx + 4, by - 1)
+        let (bx, by) = ((Ix(mb_x) * 4).0 as isize, (Ix(mb_y) * 4).0 as isize);
+        // At the first column or row `xl` or `yu` wraps, and is not used.
+        let (xl, xr, yu) = (mb_x.wrapping_sub(1), (Ix(mb_x) + 1).0, mb_y.wrapping_sub(1));
+        let (left, up) = (bx.wrapping_sub(1), by.wrapping_sub(1));
+        let a = get(mb_x > 0 && self.nbr_in_slice(xl, mb_y), left, by);
+        let b = get(mb_y > 0 && self.nbr_in_slice(mb_x, yu), bx, up);
+        let c = if mb_y > 0 && xr < self.mb_w && self.nbr_in_slice(xr, yu) {
+            get(true, bx.wrapping_add(4), up)
         } else {
             get(
-                mb_x > 0 && mb_y > 0 && self.nbr_in_slice(mb_x - 1, mb_y - 1),
-                bx - 1,
-                by - 1,
+                mb_x > 0 && mb_y > 0 && self.nbr_in_slice(xl, yu),
+                left,
+                up,
             )
         };
         [a, b, c]
@@ -1467,13 +1403,116 @@ impl FrameDecoder {
         // store at a time - FORTY-EIGHT separate bounds checks per call - and
         // re-evaluated `if inter` inside the inner loop. Each macroblock row is
         // four CONTIGUOUS cells, so twelve `fill`s cover it.
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let r = if inter { refi } else { -1 };
         for dy in 0..4 {
-            let a = (mb_y * 4 + dy) * w4 + mb_x * 4;
-            self.mv_y[a..a + 4].fill((mv.0 as i16, mv.1 as i16));
-            self.inter_y[a..a + 4].fill(inter);
-            self.ref_idx_y[a..a + 4].fill(r as i8);
+            let a = ((Ix(mb_y) * 4 + dy) * w4 + Ix(mb_x) * 4).0;
+            let end = (Ix(a) + 4).0;
+            self.mv_y[a..end].fill((mv.0 as i16, mv.1 as i16));
+            self.inter_y[a..end].fill(inter);
+            self.ref_idx_y[a..end].fill(r as i8);
+        }
+    }
+
+    /// Readies the motion grids for a slice that starts at macroblock `first`.
+    ///
+    /// They are not cleared between pictures: at 720p that wrote 630 KB per picture, all
+    /// of it overwritten or never read. An inter macroblock writes the lists of its slice
+    /// type, an intra macroblock writes "no motion" to the lists in use so far
+    /// ([`Self::mark_intra`]), and no macroblock reads a neighbour outside its own slice.
+    /// A list no slice of the picture has used is not read at all. What is left:
+    ///
+    /// - a list first used by a later slice: the macroblocks before it hold no motion in it;
+    /// - a P or I slice after a B slice: its inter macroblocks write list 0 only;
+    /// - macroblocks no slice covered (a lost or damaged slice): they count as intra.
+    pub fn open_slice(&mut self, first: usize, is_p: bool) {
+        let lists = if self.is_b { 2 } else { usize::from(is_p) };
+        for (l, live) in self.motion_live.iter_mut().enumerate().take(lists) {
+            if !*live && first != 0 {
+                let (mv, refs) = if l == 0 {
+                    (&mut self.mv_y, &mut self.ref_idx_y)
+                } else {
+                    (&mut self.mv1, &mut self.ref_idx1)
+                };
+                mv.fill((0, 0));
+                refs.fill(-1);
+            }
+            *live = true;
+        }
+        let covered = self.grids_upto;
+        self.grids_upto = covered.max(first);
+        // A slice given up on got an unknown number of macroblocks past `covered`.
+        let failed = core::mem::replace(&mut self.slice_open, true);
+        if failed || first != covered || (self.motion_live[1] && lists < 2) {
+            self.open_slice_uneven(first, covered, failed, lists);
+        }
+    }
+
+    /// The rare arms of [`Self::open_slice`].
+    #[cold]
+    fn open_slice_uneven(&mut self, first: usize, covered: usize, failed: bool, lists: usize) {
+        let (mbw, w4) = (self.mb_w.max(1), self.mb_w * 4);
+        let row = |mb: usize, k: usize| (mb / mbw * 4 + k) * w4 + mb % mbw * 4;
+        if failed || first < covered {
+            // From here on macroblocks were left half decoded, or are decoded a second
+            // time: what was noted about them, and about rows already derived, is void.
+            let from = first.min(covered);
+            self.mb_kind[from..].fill(rusty_h264_common::deblock::MB_KIND_UNSET);
+            self.mb_umot[from..].fill(false);
+            if from < self.bs_rows * mbw {
+                self.redecoded = true;
+                self.pk_rows = usize::MAX;
+            }
+        }
+        for mb in covered..first {
+            for a in (0..4).flat_map(|k| row(mb, k)..row(mb, k) + 4) {
+                if !self.coded_y[a] {
+                    self.inter_y[a] = false;
+                    (self.mv_y[a], self.ref_idx_y[a]) = ((0, 0), -1);
+                    if self.motion_live[1] {
+                        (self.mv1[a], self.ref_idx1[a]) = ((0, 0), -1);
+                    }
+                }
+            }
+        }
+        // Macroblocks decoded a second time: the modes of the first are not theirs.
+        let decoded = if failed { self.mb_w * self.mb_h } else { covered };
+        for mb in first..decoded {
+            for k in 0..4 {
+                self.modes_y[row(mb, k)..][..4].fill(2);
+            }
+        }
+        if lists < 2 && self.motion_live[1] {
+            for mb in first..self.mb_w * self.mb_h {
+                for k in 0..4 {
+                    self.mv1[row(mb, k)..][..4].fill((0, 0));
+                    self.ref_idx1[row(mb, k)..][..4].fill(-1);
+                }
+            }
+        }
+    }
+
+    /// Records that a slice ended before macroblock `next` (see [`Self::open_slice`]).
+    pub fn close_slice(&mut self, next: usize) {
+        self.grids_upto = self.grids_upto.max(next);
+        self.slice_open = false;
+    }
+
+    /// The motion cells of an intra macroblock: not inter, and in every list the picture
+    /// has used so far no reference and a zero vector.
+    fn mark_intra(&mut self, mb_x: usize, mb_y: usize) {
+        let w4 = (Ix(self.mb_w) * 4).0;
+        self.modes_rows[mb_y] = true;
+        for a in (0..4).map(|k| ((Ix(mb_y) * 4 + k) * w4 + Ix(mb_x) * 4).0) {
+            self.inter_y[a..][..4].fill(false);
+            if self.motion_live[0] {
+                self.mv_y[a..a + 4].fill((0, 0));
+                self.ref_idx_y[a..a + 4].fill(-1);
+            }
+            if self.motion_live[1] {
+                self.mv1[a..a + 4].fill((0, 0));
+                self.ref_idx1[a..a + 4].fill(-1);
+            }
         }
     }
 
@@ -1493,8 +1532,8 @@ impl FrameDecoder {
     ) {
         // Row-range fills instead of the per-4x4 scatter: partitions are
         // rectangles, so each grid row is one contiguous run (same values).
-        let w4 = self.mb_w * 4;
-        let (bx0, bw) = (mb_x * 4 + rx / 4, rw / 4);
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let (bx0, bw) = ((Ix(mb_x) * 4 + rx / 4).0, rw / 4);
         // CONSTANT WIDTH (Ir vein V3): a P partition is 16, 8 or 4 samples wide.
         // A runtime `bw` made each of the four fills a libc `memset` call (877k
         // calls on the 720p High corpus stream); a literal width lowers to stores.
@@ -1528,11 +1567,12 @@ impl FrameDecoder {
         refi: i8,
     ) {
         for by in ry / 4..ry / 4 + rh / 4 {
-            let a = (mb_y * 4 + by) * w4 + bx0;
-            self.mv_y[a..a + N].fill(mv);
-            self.inter_y[a..a + N].fill(true);
-            self.ref_idx_y[a..a + N].fill(refi);
-            self.coded_y[a..a + N].fill(true);
+            let a = ((Ix(mb_y) * 4 + by) * w4 + bx0).0;
+            let end = (Ix(a) + N).0;
+            self.mv_y[a..end].fill(mv);
+            self.inter_y[a..end].fill(true);
+            self.ref_idx_y[a..end].fill(refi);
+            self.coded_y[a..end].fill(true);
         }
     }
 
@@ -1560,14 +1600,90 @@ impl FrameDecoder {
     }
 
     /// Derives bS for macroblock row `r` from the just-decoded (hot) grids into
-    /// `bs_frame`, maintaining the two-row rolling record window (R2 of
-    /// docs/row-interleave-plan.md).
+    /// `bs_frame` (R2 of docs/row-interleave-plan.md).
     fn derive_bs_row(&mut self, r: usize) {
         // bS derivation reads the motion/nnz grids — flush deferred spans.
         self.span_flush();
         // Same stage label the in-filter derivation used, so profiles keep
         // pricing bS derivation wherever it lives.
         let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DebDerive);
+        if !self.derive_bs_row_direct(r) {
+            self.derive_bs_row_from_records(r);
+        }
+        #[cfg(test)]
+        self.check_bs_row(r);
+        if self.any_idc2 && self.slice_bounds.len() > 1 {
+            self.cut_slice_edges(r);
+        }
+    }
+
+    /// However row `r` was derived, records built from scratch give the same strengths.
+    #[cfg(test)]
+    fn check_bs_row(&mut self, r: usize) {
+        let rows = r.saturating_sub(1) * self.mb_w..(r + 1) * self.mb_w;
+        let (keep, pk_rows) = (self.bs_frame[rows.clone()].to_vec(), self.pk_rows);
+        let (prev, cur) = (self.pk_prev.clone(), self.pk_cur.clone());
+        self.pk_rows = usize::MAX;
+        self.derive_bs_row_from_records(r);
+        let row = |b: &[rusty_h264_common::deblock::MbBs]| {
+            b[b.len() - self.mb_w..].iter().map(|m| (m.v, m.h)).collect::<Vec<_>>()
+        };
+        assert_eq!(row(&keep), row(&self.bs_frame[rows.clone()]), "strengths of row {r}");
+        self.bs_frame[rows].copy_from_slice(&keep);
+        (self.pk_prev, self.pk_cur, self.pk_rows) = (prev, cur, pk_rows);
+    }
+
+    /// The whole row in one kernel, straight from the grids. `false`: not done, because
+    /// this build or CPU has no such kernel, or because a reference index means different
+    /// pictures in different slices of this picture.
+    #[inline]
+    fn derive_bs_row_direct(&mut self, r: usize) -> bool {
+        let Some(ids) = self.pic_ids.as_ref().filter(|_| self.slice_maps.len() <= 1) else {
+            return false;
+        };
+        // Without a list the indexes name nothing; only an all-intra picture has none.
+        if self.redecoded || self.ref_poc0.is_empty() && self.motion_live[0] {
+            return false;
+        }
+        let two = !self.ref_poc1.is_empty();
+        let info = rusty_h264_common::deblock::BlockInfo {
+            inter: &self.inter_y,
+            nnz: &self.nnz_y,
+            mv: &self.mv_y,
+            ref_id: &self.ref_idx_y,
+            mv1: if two { &self.mv1 } else { &[] },
+            ref_id1: if two { &self.ref_idx1 } else { &[] },
+            w4: self.mb_w * 4,
+            t8x8: &self.mb_t8x8,
+            bs: &[],
+            poc0: &[],
+            poc1: &[],
+            kind: &self.mb_kind,
+        };
+        self.bs_above.resize(self.mb_w, 0);
+        let row = &mut self.bs_frame[r * self.mb_w..][..self.mb_w];
+        rusty_h264_common::deblock::row_strengths(&info, ids, r, &mut self.bs_above, row)
+    }
+
+    /// The row from packed per-macroblock records, each compared with the records of its
+    /// neighbours: the form for every case [`Self::derive_bs_row_direct`] declines.
+    #[inline(never)]
+    fn derive_bs_row_from_records(&mut self, r: usize) {
+        if r > 0 && self.pk_rows != r {
+            // The row above was derived without records. Build them now and leave its
+            // strengths as they are.
+            let above = (r - 1) * self.mb_w..r * self.mb_w;
+            let keep = self.bs_frame[above.clone()].to_vec();
+            self.pack_and_derive_row(r - 1);
+            self.bs_frame[above].copy_from_slice(&keep);
+        }
+        self.pack_and_derive_row(r);
+        self.pk_rows = r + 1;
+    }
+
+    /// Maintains the two-row rolling record window: `pk_prev` = row `r - 1`,
+    /// `pk_cur` = row `r`.
+    fn pack_and_derive_row(&mut self, r: usize) {
         use rusty_h264_common::deblock::{
             derive_mb_kind, BlockInfo, MbBs, MbKind,
         };
@@ -1583,6 +1699,8 @@ impl FrameDecoder {
         // (DBSDERIVE) measured t8mb=0 on EVERY cavlc and main stream while
         // nnz_rowcopy ran 10800-16320 sub-rows per decode.
         if self.any_t8 {
+            // Every row is copied in before it is read, so the contents do not matter.
+            self.nnz_dbr.resize(self.nnz_y.len(), 0);
             for br in r * 4..r * 4 + 4 {
                 let a = br * w4;
                 self.nnz_dbr[a..a + w4].copy_from_slice(&self.nnz_y[a..a + w4]);
@@ -1865,28 +1983,31 @@ impl FrameDecoder {
                 }
             }
         }
-        // disable_deblocking_filter_idc == 2 (spec §7.4.3): a slice may forbid
-        // filtering ITS macroblocks' edges against OTHER slices. bS = 0 on the
-        // crossing MB edges kills exactly those filters; interior edges keep
-        // their derived strengths. Guarded so single-slice / idc 0-1 pictures
-        // pay one branch per row.
-        if self.any_idc2 && self.slice_bounds.len() > 1 {
-            edcstat::bump(&edcstat::DBS_IDC2ROW, 1);
-            for mb_x in 0..mb_w {
-                let slot = r * mb_w + mb_x;
-                let si = self.slice_of(slot);
-                if !self.slice_bounds.get(si).is_some_and(|s| s.idc2) {
-                    continue;
+    }
+
+    /// disable_deblocking_filter_idc == 2 (spec §7.4.3): a slice may forbid
+    /// filtering ITS macroblocks' edges against OTHER slices. bS = 0 on the
+    /// crossing MB edges kills exactly those filters; interior edges keep
+    /// their derived strengths. The caller guards it, so single-slice / idc 0-1
+    /// pictures pay one branch per row.
+    #[cold]
+    fn cut_slice_edges(&mut self, r: usize) {
+        let mb_w = self.mb_w;
+        edcstat::bump(&edcstat::DBS_IDC2ROW, 1);
+        for mb_x in 0..mb_w {
+            let slot = r * mb_w + mb_x;
+            let si = self.slice_of(slot);
+            if !self.slice_bounds.get(si).is_some_and(|s| s.idc2) {
+                continue;
+            }
+            if mb_x > 0 && self.slice_of(slot - 1) != si {
+                if let Some(b) = self.bs_frame.get_mut(slot) {
+                    b.v[0] = [0; 4];
                 }
-                if mb_x > 0 && self.slice_of(slot - 1) != si {
-                    if let Some(b) = self.bs_frame.get_mut(slot) {
-                        b.v[0] = [0; 4];
-                    }
-                }
-                if r > 0 && self.slice_of(slot - mb_w) != si {
-                    if let Some(b) = self.bs_frame.get_mut(slot) {
-                        b.h[0] = [0; 4];
-                    }
+            }
+            if r > 0 && self.slice_of(slot - mb_w) != si {
+                if let Some(b) = self.bs_frame.get_mut(slot) {
+                    b.h[0] = [0; 4];
                 }
             }
         }
@@ -2003,7 +2124,7 @@ impl FrameDecoder {
     /// intra reads exactly the bottom ONE (+ the corner) — so one backup row
     /// per plane suffices, overwritten per row.
     fn save_bak(&mut self, r: usize) {
-        let y0 = (r * 16 + 15) * self.cw;
+        let y0 = ((Ix(r) * 16 + 15) * self.cw).0;
         self.bak_y.copy_from_slice(&self.rec_y[y0..y0 + self.cw]);
         let c0 = (r * 8 + 7) * self.ccw;
         self.bak_u.copy_from_slice(&self.rec_u[c0..c0 + self.ccw]);
@@ -2064,19 +2185,19 @@ impl FrameDecoder {
             self.bak_y.get(x).copied().unwrap_or(128)
         } else {
             self.rec_y
-                .get((py - 1) * self.cw + x)
+                .get(((Ix(py) - 1) * self.cw + x).0)
                 .copied()
                 .unwrap_or(128)
         }
     }
 
     /// Slice form of [`Self::top_y_px`] for the contiguous 16-wide I16 gather.
-    #[inline]
+    #[inline(always)]
     fn top_y_row(&self, py: usize, x: usize, n: usize) -> &[u8] {
         if py % 16 == 0 && self.flt_rows * 16 >= py {
-            &self.bak_y[x..x + n]
+            &self.bak_y[x..][..n]
         } else {
-            &self.rec_y[(py - 1) * self.cw + x..][..n]
+            &self.rec_y[((Ix(py) - 1) * self.cw + x).0..][..n]
         }
     }
 
@@ -2098,9 +2219,9 @@ impl FrameDecoder {
     fn top_c_row(&self, c: usize, cy: usize, x: usize, n: usize) -> &[u8] {
         if cy % 8 == 0 && self.flt_rows * 8 >= cy {
             if c == 0 {
-                &self.bak_u[x..x + n]
+                &self.bak_u[x..][..n]
             } else {
-                &self.bak_v[x..x + n]
+                &self.bak_v[x..][..n]
             }
         } else {
             let rec = if c == 0 { &self.rec_u } else { &self.rec_v };
@@ -2114,7 +2235,7 @@ impl FrameDecoder {
     /// fresh allocation per reference picture otherwise (`dpb-clone` stage, 3-4%
     /// of decode, mostly first-touch page faults).
     pub fn as_reference_pooled(
-        &self,
+        &mut self,
         pool: &mut Vec<Vec<u8>>,
         mv_pool: &mut Vec<Vec<(i16, i16)>>,
         ref_pool: &mut Vec<Vec<i8>>,
@@ -2124,6 +2245,10 @@ impl FrameDecoder {
         // the parser. Diagnostic only; inert unless the env var is set.
         #[cfg(feature = "std")]
         if mv_dump_on() {
+            if !self.motion_live[0] {
+                self.mv_y.fill((0, 0));
+                self.ref_idx_y.fill(-1);
+            }
             MV_DUMP.lock_pf().push(MvField {
                 mb_w: self.mb_w,
                 mb_h: self.mb_h,
@@ -2140,49 +2265,33 @@ impl FrameDecoder {
         // The per-block motion (mv/ref_idx/ref_poc) is read ONLY by B temporal/spatial
         // direct (`col.mv/ref_idx/ref_poc`, guarded on `w4 != 0` + `idx < len`). On
         // Baseline/Constrained-Baseline streams (no B) it's pure waste — skip the two
-        // grid clones + the per-block ref_poc resolve/alloc. `w4 = 0` makes the B
+        // grids + the per-block ref_poc resolve/alloc. `w4 = 0` makes the B
         // readers no-op even on malformed input.
-        // PRICED: the four grid clones plus the ref_poc expansion, per REFERENCE
-        // picture. `refill` (the pool-clear counter) never saw any of it -- this
-        // is frame-scale copying that happens outside the per-picture re-arm.
-        cpystat::note(
-            &cpystat::REF_BUILD,
-            if self.b_possible {
-                // `size_of_val` on the SLICE, never `len() * size_of::<T>()`
-                // with the width written out: this counter shipped hardcoding
-                // `(i32, i32)` and would have reported double the moment the
-                // grids narrowed to `(i16, i16)`. The compiler now supplies the
-                // width, so the instrument cannot drift from the code it prices.
-                core::mem::size_of_val(&self.mv_y[..])
-                    + core::mem::size_of_val(&self.ref_idx_y[..])
-                    + core::mem::size_of_val(&self.mv1[..])
-                    + core::mem::size_of_val(&self.ref_idx1[..])
+        // The grids MOVE into the reference. This picture has no further use for them,
+        // and the next one takes over those of a retired reference as they are (see
+        // `open_slice`). A list the picture never used leaves empty grids behind, which
+        // read as intra.
+        let [l0, l1] = self.motion_live;
+        let mut take_mv = |live: bool, grid: &mut Vec<(i16, i16)>| -> Vec<(i16, i16)> {
+            if live {
+                core::mem::replace(grid, mv_pool.pop().unwrap_or_default())
             } else {
-                0
-            },
-        );
-        // RECYCLE, DON'T CLONE. The snapshot has to be a copy -- the live grid
-        // is refilled next picture -- but `clone()` also ALLOCATES, and the
-        // previous reference's grids come back through `reclaim_retired`. Same
-        // mechanism as the padded planes, one field over.
-        let mut take_mv = |src: &[(i16, i16)]| -> Vec<(i16, i16)> {
-            let mut v = mv_pool.pop().unwrap_or_default();
-            v.clear();
-            v.extend_from_slice(src);
-            v
+                Vec::new()
+            }
         };
-        let mut take_ref = |src: &[i8]| -> Vec<i8> {
-            let mut v = ref_pool.pop().unwrap_or_default();
-            v.clear();
-            v.extend_from_slice(src);
-            v
+        let mut take_ref = |live: bool, grid: &mut Vec<i8>| -> Vec<i8> {
+            if live {
+                core::mem::replace(grid, ref_pool.pop().unwrap_or_default())
+            } else {
+                Vec::new()
+            }
         };
         let (mv, ref_idx, mv1, ref_idx1, poc_luts, w4) = if self.b_possible {
             (
-                take_mv(&self.mv_y),
-                take_ref(&self.ref_idx_y),
-                take_mv(&self.mv1),
-                take_ref(&self.ref_idx1),
+                take_mv(l0, &mut self.mv_y),
+                take_ref(l0, &mut self.ref_idx_y),
+                take_mv(l1, &mut self.mv1),
+                take_ref(l1, &mut self.ref_idx1),
                 // CARRY THE LUT, NOT ITS EXPANSION. This used to build the table
                 // and then immediately spread it over all 57,600 blocks with a
                 // `.collect()` -- a 230 KB Vec, per reference picture, cloned
@@ -2218,16 +2327,11 @@ impl FrameDecoder {
             // THE BIGGEST COPY IN THE DECODER AND IT WAS NOT ON THE BOOKS. A
             // padded 720p luma plane is 1,053,696 B and the two chroma planes
             // 263,424 B each -- per REFERENCE picture, i.e. a larger unit again
-            // than the per-picture re-arm `refill` prices. `REF_BUILD`'s own doc
-            // said it excluded these; nothing counted them.
+            // than the per-picture re-arm `refill` prices.
             cpystat::note(&cpystat::PLANE_PAD, len);
             match pool.iter().position(|v| v.len() == len) {
                 Some(i) => pool.swap_remove(i),
                 None => {
-                    // A miss is not merely an allocation. `pad_plane_into`
-                    // resizes the empty Vec, so the whole plane is ZEROED, and
-                    // its loop then writes every byte of every row -- the zero
-                    // fill is pure waste, one padded plane's worth of it.
                     cpystat::note(&cpystat::PLANE_MISS, len);
                     Vec::new()
                 }
@@ -2280,7 +2384,7 @@ impl FrameDecoder {
     // (Inlined with the left column read through one window: MEASURED +634k Ir,
     // the inlined copies cost the callers more than the frame. Left out of line.)
     fn nnz_cache_load(&mut self, mb_x: usize, mb_y: usize) {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let top_unavail = mb_y == 0 || !self.nbr_in_slice(mb_x, mb_y - 1);
         let left_unavail = mb_x == 0 || !self.nbr_in_slice(mb_x - 1, mb_y);
         // The four TOP neighbours are one contiguous run of the nnz grid; only
@@ -2289,7 +2393,7 @@ impl FrameDecoder {
         if top_unavail {
             self.nnz_l_cache[1..5].fill(0x80);
         } else {
-            let src = &self.nnz_y[(mb_y * 4 - 1) * w4 + mb_x * 4..][..4];
+            let src = &self.nnz_y[((Ix(mb_y) * 4 - 1) * w4 + Ix(mb_x) * 4).0..][..4];
             self.nnz_l_cache[1..5].copy_from_slice(src);
         }
         for lby in 0..4 {
@@ -2297,7 +2401,7 @@ impl FrameDecoder {
                 0x80
             } else {
                 self.nnz_y
-                    .get((mb_y * 4 + lby) * w4 + (mb_x * 4 - 1))
+                    .get(((Ix(mb_y) * 4 + lby) * w4 + (Ix(mb_x) * 4 - 1)).0)
                     .copied()
                     .unwrap_or(0)
             };
@@ -2333,7 +2437,7 @@ impl FrameDecoder {
             if top_unavail {
                 self.nnz_c_cache[c][1..3].fill(0x80);
             } else {
-                let src = &self.nnz_c[c][(mb_y * 2 - 1) * w2 + mb_x * 2..][..2];
+                let src = &self.nnz_c[c][((Ix(mb_y) * 2 - 1) * w2 + Ix(mb_x) * 2).0..][..2];
                 self.nnz_c_cache[c][1..3].copy_from_slice(src);
             }
             for by in 0..2 {
@@ -2341,7 +2445,7 @@ impl FrameDecoder {
                     0x80
                 } else {
                     self.nnz_c[c & 1]
-                        .get((mb_y * 2 + by) * w2 + (mb_x * 2 - 1))
+                        .get(((Ix(mb_y) * 2 + by) * w2 + (Ix(mb_x) * 2 - 1)).0)
                         .copied()
                         .unwrap_or(0)
                 };
@@ -2508,7 +2612,7 @@ impl FrameDecoder {
         debug_assert_eq!(range, 510, "CABAC init range must be 510");
 
         let mbw = self.mb_w;
-        let total = self.mb_w * self.mb_h;
+        let total = (Ix(self.mb_w) * self.mb_h).0;
         // Per-MB neighbour state (single-slice assumption: avail == in-bounds).
         // SCOPED: zero-initialised allocations sized by MB count, once per slice.
         // D13: B-only grids (List-1 ref/mvd + direct flags) are ~292 KB at 720p and
@@ -2578,12 +2682,10 @@ impl FrameDecoder {
         let b_records = self.edc_tx.is_some();
         let b_refs_ok = !self.refs.is_empty() && !self.refs1.is_empty();
         // Loop-invariant: the lowest `addr` whose top neighbour is in this slice.
-        let top_lim = first_mb + mbw;
+        let top_lim = (Ix(first_mb) + mbw).0;
         // Reused across macroblocks: MC overwrites every byte it reads back (all
         // B layouts cover the full macroblock), so the per-MB 384-byte zero-init
         // these used to pay was dead. Byte-identity is the guard.
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
         // The loop wraps mbx at entry; bias so the first iteration is exact.
         // BOUND the entropy-coded loop (fuzzer-surfaced): a mutated stream can
         // never produce decode_terminate and the engine zero-fills forever. The
@@ -2664,7 +2766,7 @@ impl FrameDecoder {
                         let eos = e.decode_terminate(data);
                         cab.commit(e);
                         addr += 1;
-                        mbx += 1;
+                        mbx = (Ix(mbx) + 1).0;
                         if eos || addr >= total {
                             break;
                         }
@@ -2712,14 +2814,14 @@ impl FrameDecoder {
                             }
                         }
                         if mbx > 0 && mby > 0 {
-                            let a = addr - mbw - 1;
+                            let a = (Ix(addr) - mbw - 1).0;
                             if let (Some(r), Some(m)) = (mb_ref.get(a), mb_mvd.get(a)) {
                                 (refc[0], mvdc[0]) =
                                     (r[15], [m[15][0] as i16, m[15][1] as i16]);
                             }
                         }
-                        if mby > 0 && mbx + 1 < mbw {
-                            let a = addr - mbw + 1;
+                        if mby > 0 && (Ix(mbx) + 1).0 < mbw {
+                            let a = (Ix(addr) - mbw + 1).0;
                             if let (Some(r), Some(m)) = (mb_ref.get(a), mb_mvd.get(a)) {
                                 (refc[5], mvdc[5]) =
                                     (r[12], [m[12][0] as i16, m[12][1] as i16]);
@@ -2755,8 +2857,8 @@ impl FrameDecoder {
                                     $refi,
                                 );
                                 let [na, nb, nc] = self.mv_neighbors_block(
-                                    (mbx * 4 + $rx / 4) as isize,
-                                    (mby * 4 + $ry / 4) as isize,
+                                    (Ix(mbx) * 4 + $rx / 4).0 as isize,
+                                    (Ix(mby) * 4 + $ry / 4).0 as isize,
                                     ($rw / 4) as isize,
                                 );
                                 let pmv = $pred(na, nb, nc);
@@ -2767,7 +2869,7 @@ impl FrameDecoder {
                                     $ry,
                                     $rw,
                                     $rh,
-                                    (pmv.0 + mvx, pmv.1 + mvy),
+                                    mv_sum(pmv, (mvx, mvy)),
                                     $refi,
                                 );
                             }};
@@ -2778,7 +2880,7 @@ impl FrameDecoder {
                                 // blocks → every internal edge is strength 0 (§8.7.2.1).
                                 // Without this, CABAC Main/High P_16x16 stayed UNSET and
                                 // paid the blind 24-block bS gather.
-                                if let Some(k) = self.mb_kind.get_mut(mby * self.mb_w + mbx) {
+                                if let Some(k) = self.mb_kind.get_mut((Ix(mby) * self.mb_w + mbx).0) {
                                     *k = rusty_h264_common::deblock::MB_KIND_INTER_UNIFORM;
                                 }
                                 let r0 = refidx!(
@@ -2984,15 +3086,15 @@ impl FrameDecoder {
                             }
                             let (mut jgmv, mut jgref) = ([(0i16, 0i16); 16], [0u8; 16]);
                             {
-                                let w4r = self.mb_w * 4;
+                                let w4r = (Ix(self.mb_w) * 4).0;
                                 for by in 0..4usize {
                                     // Row-contiguous — see the coded-inter gather.
-                                    let row = (mby * 4 + by) * w4r + mbx * 4;
+                                    let row = ((Ix(mby) * 4 + by) * w4r + Ix(mbx) * 4).0;
                                     jgmv[by * 4..by * 4 + 4]
-                                        .copy_from_slice(&self.mv_y[row..row + 4]);
+                                        .copy_from_slice(&self.mv_y[row..][..4]);
                                     // Row-slice the ref grid too - it was the only
                                     // one still indexed per block.
-                                    let ridx = &self.ref_idx_y[row..row + 4];
+                                    let ridx = &self.ref_idx_y[row..][..4];
                                     for bx in 0..4usize {
                                         jgref[by * 4 + bx] = ridx[bx].clamp(0, 15) as u8;
                                     }
@@ -3007,7 +3109,7 @@ impl FrameDecoder {
                             };
                             if self.edc_tx.is_some() {
                                 self.edc_giveback();
-                                self.edc_commit_nnz(mbx, mby, t8, &[0u8; 24], 0);
+                                self.commit_nnz(mbx, mby, &[0u8; 24], 0);
                                 if edcstat::on() {
                                     edcstat::bump(&edcstat::J_INTER, 1);
                                     edcstat::bump(&edcstat::J_INTER_NORES, 1);
@@ -3033,7 +3135,7 @@ impl FrameDecoder {
                             }
                             let eos = cab.decode_terminate();
                             addr += 1;
-                            mbx += 1;
+                            mbx = (Ix(mbx) + 1).0;
                             if eos || addr >= total {
                                 break;
                             }
@@ -3117,15 +3219,15 @@ impl FrameDecoder {
                         // and was removed.
                         let (mut jgmv, mut jgref) = ([(0i16, 0i16); 16], [0u8; 16]);
                         {
-                            let w4r = self.mb_w * 4;
+                            let w4r = (Ix(self.mb_w) * 4).0;
                             for by in 0..4usize {
                                 // Row-contiguous: one slice copy for the MVs
                                 // instead of four bounds-checked strided loads.
-                                let row = (mby * 4 + by) * w4r + mbx * 4;
-                                jgmv[by * 4..by * 4 + 4].copy_from_slice(&self.mv_y[row..row + 4]);
+                                let row = ((Ix(mby) * 4 + by) * w4r + Ix(mbx) * 4).0;
+                                jgmv[(Ix(by) * 4).0..(Ix(by) * 4 + 4).0].copy_from_slice(&self.mv_y[row..][..4]);
                                 // Row-slice the ref grid too - it was the only one
                                 // still indexed per block.
-                                let ridx = &self.ref_idx_y[row..row + 4];
+                                let ridx = &self.ref_idx_y[row..][..4];
                                 for bx in 0..4usize {
                                     jgref[by * 4 + bx] = ridx[bx].clamp(0, 15) as u8;
                                 }
@@ -3146,7 +3248,7 @@ impl FrameDecoder {
                             };
                             if self.edc_tx.is_some() {
                                 self.edc_giveback();
-                                self.edc_commit_nnz(mbx, mby, t8, &[0u8; 24], 0);
+                                self.commit_nnz(mbx, mby, &[0u8; 24], 0);
                                 if edcstat::on() {
                                     edcstat::bump(&edcstat::J_INTER, 1);
                                     edcstat::bump(&edcstat::J_INTER_NORES, 1);
@@ -3180,7 +3282,7 @@ impl FrameDecoder {
                         job.gref = jgref;
                         if self.edc_tx.is_some() {
                             self.edc_giveback();
-                            self.edc_commit_nnz(mbx, mby, t8, &job.nnzs, cbp_chroma);
+                            self.commit_nnz(mbx, mby, &nnz_raster_from_z(&job.nnzs), cbp_chroma);
                             if edcstat::on() {
                                 edcstat::bump(&edcstat::J_INTER, 1);
                             }
@@ -3288,8 +3390,8 @@ impl FrameDecoder {
                         // properties, resolved ONCE here rather than rebuilt inside
                         // each list expansion; each neighbour grid row is borrowed
                         // once instead of re-indexed per entry.
-                        let tl = (mbx > 0 && mby > 0).then(|| addr - mbw - 1);
-                        let tr = (mby > 0 && mbx + 1 < mbw).then(|| addr - mbw + 1);
+                        let tl = (mbx > 0 && mby > 0).then(|| (Ix(addr) - mbw - 1).0);
+                        let tr = (mby > 0 && (Ix(mbx) + 1).0 < mbw).then(|| (Ix(addr) - mbw + 1).0);
                         macro_rules! fill {
                             ($mrf:expr, $mmv:expr, $rc:expr, $mc:expr) => {{
                                 // `.get` PER PARALLEL GRID. The ref and mvd grids are
@@ -3374,7 +3476,6 @@ impl FrameDecoder {
                         // MV off the committed grid + the CABAC-parsed mvd, commit, MC (bi-pred
                         // blend), then add the residual. Prediction reads mmvd0/mmvd1 (the mvd
                         // per raster block, splatted during the parse above).
-                        // pred_y / c_pred are slice-scope scratch (see the loop head).
                         // Recording is a per-macroblock property — ask once, not per
                         // partition, so the 1T path calls b_mc straight through.
                         let rec_mode = self.edc_regions.is_some();
@@ -3399,7 +3500,7 @@ impl FrameDecoder {
                             let forced = !b_records
                                 && mbx > 0
                                 && mby > 0
-                                && mbx + 1 < mbw
+                                && (Ix(mbx) + 1).0 < mbw
                                 && up >= self.slice_first_mb
                                 && match self.bzero.get(..=addr) {
                                     // A slice ENDING at `addr` proves all three
@@ -3421,8 +3522,6 @@ impl FrameDecoder {
                                     0,
                                     16,
                                     16,
-                                    &mut pred_y,
-                                    &mut c_pred,
                                     (0, 0, (0, 0), (0, 0), false),
                                 );
                                 if let Some(b) = self.bzero.get_mut(addr) {
@@ -3436,8 +3535,6 @@ impl FrameDecoder {
                                     0,
                                     16,
                                     16,
-                                    &mut pred_y,
-                                    &mut c_pred,
                                 );
                             }
                         } else if bmt == 22 {
@@ -3525,7 +3622,7 @@ impl FrameDecoder {
                                         let base = b + (sy / 4) * 2 + sx / 4;
                                         let step = if w4b == 2 { 1 } else { 2 };
                                         let zb = [base, base + step, base + 2, base + 3];
-                                        let n = w4b * h4b;
+                                        let n = (Ix(w4b) * h4b).0;
                                         parse_mvd_partition(
                                             &mut cab,
                                             zb[0],
@@ -3566,8 +3663,6 @@ impl FrameDecoder {
                                             b8y,
                                             8,
                                             8,
-                                            &mut pred_y,
-                                            &mut c_pred,
                                             derived,
                                         ),
                                         None => self.decode_b_direct(
@@ -3577,8 +3672,6 @@ impl FrameDecoder {
                                             b8y,
                                             8,
                                             8,
-                                            &mut pred_y,
-                                            &mut c_pred,
                                         ),
                                     }
                                     continue;
@@ -3586,11 +3679,11 @@ impl FrameDecoder {
                                 // From the table built at the top of this arm.
                                 let (u0, u1) = (su[p & 3][0], su[p & 3][1]);
                                 for &(sx, sy, sw, sh) in b_sub_parts(st) {
-                                    let (px, py) = (b8x + sx, b8y + sy);
+                                    let (px, py) = ((Ix(b8x) + sx).0, (Ix(b8y) + sy).0);
                                     let mut mv = [(0i32, 0i32); 2];
                                     let (bx4, by4) =
-                                        ((mbx * 4 + px / 4) as isize, (mby * 4 + py / 4) as isize);
-                                    let didx = (py / 4) * 4 + px / 4;
+                                        ((Ix(mbx) * 4 + px / 4).0 as isize, (Ix(mby) * 4 + py / 4).0 as isize);
+                                    let didx = (Ix(py / 4) * 4 + px / 4).0;
                                     // A BI sub-part gathers both lists at ONE position, so the
                                     // availability work (bounds + coded + slice) is shared —
                                     // the fusion the 16x16 layout path already had.
@@ -3607,7 +3700,7 @@ impl FrameDecoder {
                                                 sref[p & 3][list & 1] as i32,
                                             );
                                             mv[list & 1] =
-                                                (pmv.0 + d[0] as i32, pmv.1 + d[1] as i32);
+                                                mv_sum(pmv, (d[0] as i32, d[1] as i32));
                                         }
                                     } else {
                                         for list in 0..2usize {
@@ -3627,7 +3720,7 @@ impl FrameDecoder {
                                                     sref[p & 3][list & 1] as i32,
                                                 );
                                                 mv[list & 1] =
-                                                    (pmv.0 + d[0] as i32, pmv.1 + d[1] as i32);
+                                                    mv_sum(pmv, (d[0] as i32, d[1] as i32));
                                             }
                                         }
                                     }
@@ -3648,8 +3741,6 @@ impl FrameDecoder {
                                             mv[0],
                                             refi1,
                                             mv[1],
-                                            &mut pred_y,
-                                            &mut c_pred,
                                         );
                                     } else {
                                         self.b_mc(
@@ -3663,8 +3754,6 @@ impl FrameDecoder {
                                             mv[0],
                                             refi1,
                                             mv[1],
-                                            &mut pred_y,
-                                            &mut c_pred,
                                         );
                                     }
                                 }
@@ -3680,7 +3769,7 @@ impl FrameDecoder {
                             // source had declared.
                             let (layout, mvmode, preds) = b_inter_layout(bmt);
                             if mvmode == 0 {
-                                if let Some(p) = self.mb_umot.get_mut(mby * self.mb_w + mbx) {
+                                if let Some(p) = self.mb_umot.get_mut((Ix(mby) * self.mb_w + mbx).0) {
                                     *p = true;
                                 }
                             }
@@ -3753,7 +3842,7 @@ impl FrameDecoder {
                                 }
                             }
                             // Per-partition recon: predict each list's MV, commit, MC.
-                            let (mbb_x, mbb_y) = (mbx * 4, mby * 4);
+                            let (mbb_x, mbb_y) = ((Ix(mbx) * 4).0, (Ix(mby) * 4).0);
                             for (p, &(rx, ry, rw, rh)) in layout.iter().enumerate() {
                                 let mut mv = [(0i32, 0i32); 2];
                                 // uses(list) is a property of the layout — resolve both
@@ -3761,8 +3850,8 @@ impl FrameDecoder {
                                 // the neighbour coordinates once instead of per list.
                                 let (u0, u1) = (preds[p & 1].uses(0), preds[p & 1].uses(1));
                                 let (nx, ny) =
-                                    ((mbb_x + rx / 4) as isize, (mbb_y + ry / 4) as isize);
-                                let (nw, didx) = ((rw / 4) as isize, (ry / 4) * 4 + rx / 4);
+                                    ((Ix(mbb_x) + rx / 4).0 as isize, (Ix(mbb_y) + ry / 4).0 as isize);
+                                let (nw, didx) = ((rw / 4) as isize, (Ix(ry / 4) * 4 + rx / 4).0);
                                 // Bi partitions gather both lists at ONE position —
                                 // fuse the availability work (same trick as
                                 // b_direct_nbrs); uni partitions keep the single
@@ -3780,7 +3869,7 @@ impl FrameDecoder {
                                             n[2],
                                             pref[p & 1][list & 1] as i32,
                                         );
-                                        mv[list & 1] = (pmv.0 + d[0] as i32, pmv.1 + d[1] as i32);
+                                        mv[list & 1] = mv_sum(pmv, (d[0] as i32, d[1] as i32));
                                     }
                                 } else {
                                     for list in 0..2usize {
@@ -3797,7 +3886,7 @@ impl FrameDecoder {
                                                 pref[p & 1][list & 1] as i32,
                                             );
                                             mv[list & 1] =
-                                                (pmv.0 + d[0] as i32, pmv.1 + d[1] as i32);
+                                                mv_sum(pmv, (d[0] as i32, d[1] as i32));
                                         }
                                     }
                                 }
@@ -3821,8 +3910,6 @@ impl FrameDecoder {
                                         mv[0],
                                         refi1,
                                         mv[1],
-                                        &mut pred_y,
-                                        &mut c_pred,
                                     );
                                 } else {
                                     self.b_mc(
@@ -3836,8 +3923,6 @@ impl FrameDecoder {
                                         mv[0],
                                         refi1,
                                         mv[1],
-                                        &mut pred_y,
-                                        &mut c_pred,
                                     );
                                 }
                             }
@@ -3881,7 +3966,7 @@ impl FrameDecoder {
                         self.any_t8 |= t8;
                         // D9c-B: coded B with cbp==0 never parses residuals — skip the
                         // ~2.5 KB coeff zero-init + fat BJob when NORES is on (default).
-                        // MC already filled pred_y / edc_regions; recon == pred (same as
+                        // MC already predicted into the picture (or edc_regions); recon == pred (same as
                         // B_Skip / P InterNoRes). t8 is always false here ((cbp&15)==0).
                         if cbp == 0 && nores_on() {
                             last_delta_qp = 0;
@@ -3896,34 +3981,14 @@ impl FrameDecoder {
                             }
                             if let Some(regions) = self.edc_regions.take() {
                                 self.edc_giveback();
-                                self.edc_commit_nnz(mbx, mby, false, &[0u8; 24], 0);
+                                self.commit_nnz(mbx, mby, &[0u8; 24], 0);
                                 edcstat::bump(&edcstat::J_NORES_SENT, 1);
                                 self.edc_send_job(EdcJob::BSkip { mbx, mby, regions });
                             } else {
-                                // Inline twin of decode_b_skip's plane copy (MC already done).
-                                // STRIDES AND PLANES BOUND ONCE (WIN, callgrind): a store
-                                // through a plane's heap buffer may alias `self.cw` as far
-                                // as LLVM knows, so the field, the plane pointer and its
-                                // length were reloaded and the row offset re-multiplied on
-                                // every one of the 32 rows. Same rows, same bytes.
-                                let (cw, ccw) = (self.cw, self.ccw);
-                                let ry = &mut self.rec_y[..];
-                                let mut d = (mby * 16) * cw + mbx * 16;
-                                for row in pred_y.chunks_exact(16) {
-                                    ry[d..d + 16].copy_from_slice(row);
-                                    d += cw;
-                                }
-                                for (plane, cp) in [&mut self.rec_u, &mut self.rec_v].into_iter().zip(c_pred.iter()) {
-                                    let plane = &mut plane[..];
-                                    let mut d = (mby * 8) * ccw + mbx * 8;
-                                    for row in cp.chunks_exact(8) {
-                                        plane[d..d + 8].copy_from_slice(row);
-                                        d += ccw;
-                                    }
-                                }
-                                let w4 = self.mb_w * 4;
+                                // The prediction in the picture is the reconstruction.
+                                let w4 = (Ix(self.mb_w) * 4).0;
                                 for dy in 0..4 {
-                                    self.nnz_y[(mby * 4 + dy) * w4 + mbx * 4..][..4].fill(0);
+                                    self.nnz_y[((Ix(mby) * 4 + dy) * w4 + Ix(mbx) * 4).0..][..4].fill(0);
                                 }
                             }
                             let eos = cab.decode_terminate();
@@ -4007,9 +4072,9 @@ impl FrameDecoder {
                             *p = mn;
                         }
                         drop(_sc);
+                        self.commit_nnz(mbx, mby, &mn, cbp_chroma);
                         if let Some(regions) = self.edc_regions.take() {
                             self.edc_giveback();
-                            self.edc_commit_nnz(mbx, mby, t8, &nnzs, cbp_chroma);
                             let job = BJob {
                                 mbx,
                                 mby,
@@ -4029,8 +4094,6 @@ impl FrameDecoder {
                             self.add_inter_residual(
                                 mbx,
                                 mby,
-                                &pred_y,
-                                &c_pred,
                                 Some(&*luma_scan),
                                 t8.then_some(&*luma8),
                                 &cdc,
@@ -4070,9 +4133,10 @@ impl FrameDecoder {
                 let _gi = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMbI);
                 // Intra bS is a constant pattern (4 on MB edges, 3 internal) — written
                 // here because CABAC inlines I recon and never calls decode_intra_mb.
-                if let Some(p) = self.mb_kind.get_mut(mby * self.mb_w + mbx) {
+                if let Some(p) = self.mb_kind.get_mut((Ix(mby) * self.mb_w + mbx).0) {
                     *p = rusty_h264_common::deblock::MB_KIND_INTRA;
                 }
+                self.mark_intra(mbx, mby);
                 if mb_type == 25 {
                     // ---- I_PCM (spec §7.3.5): 384 raw byte-aligned sample bytes inside
                     // the CABAC stream. The PCM marker was a terminate bin, so the engine
@@ -4148,7 +4212,7 @@ impl FrameDecoder {
                     if let Some(p) = mb_cbp.get_mut(addr) {
                         *p = ((cbp_chroma as u8) << 4) | if cbp_luma_15 { 15 } else { 0 };
                     }
-                    let w4 = self.mb_w * 4;
+                    let w4 = (Ix(self.mb_w) * 4).0;
 
                     let mut nzc = [0xffu8; 48];
                     if let Some(t) = top {
@@ -4215,7 +4279,7 @@ impl FrameDecoder {
                             0
                         };
                         coded16 |= ((total != 0) as u16) << ((lby & 3) * 4 + (lbx & 3));
-                        if let Some(p) = self.nnz_y.get_mut((mby * 4 + lby) * w4 + (mbx * 4 + lbx))
+                        if let Some(p) = self.nnz_y.get_mut(((Ix(mby) * 4 + lby) * w4 + (Ix(mbx) * 4 + lbx)).0)
                         {
                             *p = total;
                         }
@@ -4264,10 +4328,10 @@ impl FrameDecoder {
                     // Luma recon: 16×16 intra prediction, then per-4×4 (dequant AC + injected DC).
                     let top_ok = mby > 0
                         && self.nbr_in_slice(mbx, mby - 1)
-                        && self.intra_nbr_ok(mbx * 4, mby * 4 - 1);
+                        && self.intra_nbr_ok((Ix(mbx) * 4).0, (Ix(mby) * 4 - 1).0);
                     let left_ok = mbx > 0
                         && self.nbr_in_slice(mbx - 1, mby)
-                        && self.intra_nbr_ok(mbx * 4 - 1, mby * 4);
+                        && self.intra_nbr_ok((Ix(mbx) * 4 - 1).0, (Ix(mby) * 4).0);
                     self.recon_i16_luma(
                         mbx,
                         mby,
@@ -4317,7 +4381,7 @@ impl FrameDecoder {
 
                     let eos = cab.decode_terminate();
                     addr += 1;
-                    mbx += 1;
+                    mbx = (Ix(mbx) + 1).0;
                     if eos || addr >= total {
                         break;
                     }
@@ -4326,7 +4390,7 @@ impl FrameDecoder {
                 if let Some(p) = cat.get_mut(addr) {
                     *p = 0;
                 }
-                let w4 = self.mb_w * 4;
+                let w4 = (Ix(self.mb_w) * 4).0;
                 // H-49: transform_size_8x8_flag. For I_NxN it precedes the intra pred
                 // modes (spec §7.3.5); ctxIdx = 399 + condTermFlagA + condTermFlagB,
                 // each 1 when that neighbour MB carries the flag. Omitting this read is
@@ -4344,10 +4408,10 @@ impl FrameDecoder {
                 // per-block mode prediction can use it - see `predict_i4_mode_fast`.
                 let top_ok = mby > 0
                     && self.nbr_in_slice(mbx, mby - 1)
-                    && self.intra_nbr_ok(mbx * 4, mby * 4 - 1);
+                    && self.intra_nbr_ok((Ix(mbx) * 4).0, (Ix(mby) * 4 - 1).0);
                 let left_ok = mbx > 0
                     && self.nbr_in_slice(mbx - 1, mby)
-                    && self.intra_nbr_ok(mbx * 4 - 1, mby * 4);
+                    && self.intra_nbr_ok((Ix(mbx) * 4 - 1).0, (Ix(mby) * 4).0);
                 // Brick 2.4 + recon: derive & store each intra mode (prev-flag → the
                 // neighbour-predicted mode, else rem), exactly as the CAVLC path.
                 let mut modes = [2u8; 16]; // raster [lby*4+lbx]
@@ -4359,7 +4423,7 @@ impl FrameDecoder {
                     // mode prediction keeps working unchanged.
                     for b8 in 0..4usize {
                         let (b8x, b8y) = (b8 % 2, b8 / 2);
-                        let (bx, by) = (mbx * 4 + b8x * 2, mby * 4 + b8y * 2);
+                        let (bx, by) = ((Ix(mbx) * 4 + Ix(b8x) * 2).0, (Ix(mby) * 4 + Ix(b8y) * 2).0);
                         let predicted =
                             self.predict_i4_mode_fast(bx, by, b8x * 2, b8y * 2, top_ok, left_ok);
                         let rr = intra4x4_pred_mode_eng(&mut e, data, ctx);
@@ -4376,7 +4440,7 @@ impl FrameDecoder {
                         modes8[b8] = actual;
                         for dy in 0..2 {
                             for dx in 0..2 {
-                                if let Some(p) = self.modes_y.get_mut((by + dy) * w4 + (bx + dx)) {
+                                if let Some(p) = self.modes_y.get_mut(((Ix(by) + dy) * w4 + (Ix(bx) + dx)).0) {
                                     *p = actual;
                                 }
                                 modes[(b8y * 2 + dy) * 4 + (b8x * 2 + dx)] = actual;
@@ -4385,7 +4449,7 @@ impl FrameDecoder {
                     }
                 } else {
                     for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-                        let (bx, by) = (mbx * 4 + lbx, mby * 4 + lby);
+                        let (bx, by) = ((Ix(mbx) * 4 + lbx).0, (Ix(mby) * 4 + lby).0);
                         let predicted =
                             self.predict_i4_mode_fast(bx, by, lbx, lby, top_ok, left_ok);
                         let rr = intra4x4_pred_mode_eng(&mut e, data, ctx);
@@ -4399,7 +4463,7 @@ impl FrameDecoder {
                                 rem + 1
                             }
                         };
-                        if let Some(m) = self.modes_y.get_mut(by * w4 + bx) {
+                        if let Some(m) = self.modes_y.get_mut((Ix(by) * w4 + bx).0) {
                             *m = actual;
                         }
                         modes[(lby & 3) * 4 + (lbx & 3)] = actual;
@@ -4491,7 +4555,7 @@ impl FrameDecoder {
                             for sy in 0..2 {
                                 for sx in 0..2 {
                                     if let Some(p) = self.nnz_y.get_mut(
-                                        (mby * 4 + b8y * 2 + sy) * w4 + (mbx * 4 + b8x * 2 + sx),
+                                        ((Ix(mby) * 4 + Ix(b8y) * 2 + sy) * w4 + (Ix(mbx) * 4 + Ix(b8x) * 2 + sx)).0,
                                     ) {
                                         *p = n;
                                     }
@@ -4521,7 +4585,7 @@ impl FrameDecoder {
                     // reconstruct_8x8_into). Only the ENTROPY half differed.
                     for b8 in 0..4usize {
                         let (b8x, b8y) = (b8 % 2, b8 / 2);
-                        let (bx, by) = (mbx * 4 + b8x * 2, mby * 4 + b8y * 2);
+                        let (bx, by) = ((Ix(mbx) * 4 + Ix(b8x) * 2).0, (Ix(mby) * 4 + Ix(b8y) * 2).0);
                         let coded = cbp_luma & (1 << b8) != 0;
                         let avail_top = b8y > 0 || top_ok;
                         let avail_left = b8x > 0 || left_ok;
@@ -4536,7 +4600,7 @@ impl FrameDecoder {
                         );
                         for sy in 0..2 {
                             // Row fill: the 2x2 cell block is two contiguous PAIRS.
-                            self.coded_y[(by + sy) * w4 + bx..][..2].fill(true);
+                            self.coded_y[((Ix(by) + sy) * w4 + bx).0..][..2].fill(true);
                         }
                     }
                 }
@@ -4544,36 +4608,17 @@ impl FrameDecoder {
                 // iteration) and the `luma_scan` Option was re-resolved on EVERY one
                 // of the sixteen blocks. Both are macroblock-invariant.
                 if !t8 {
-                    let scans = &*luma_scan;
-                    // Residual ladders decided up front (`i4_prepare`), then the serial
-                    // predict+add walk with the SIMD IDCT+add kernel per coded block.
                     let lnnz: [u8; 16] = core::array::from_fn(|i| nnzs[i]);
-                    let kinds = self.i4_prepare(scans, &lnnz, qp);
-                    let dq0 = self.dq_const(qp, 0);
-                    for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-                        let (bx, by) = (mbx * 4 + lbx, mby * 4 + lby);
-                        let at = lby > 0 || top_ok;
-                        let al = lbx > 0 || left_ok;
-                        self.recon_i4_block_res(
-                            bx,
-                            by,
-                            modes[(lby & 3) * 4 + (lbx & 3)],
-                            at,
-                            al,
-                            kinds[blk & 15],
-                            scans,
-                            &dq0,
-                        );
-                    }
+                    self.recon_i4_mb((mbx, mby), &modes, (top_ok, left_ok), &luma_scan, &lnnz, qp);
                     // Per-MB ROW COPIES for nnz_y (from the raster `mn` already built) and
                     // coded_y (routing round): sixteen + sixteen checked scattered stores
                     // per macroblock -> four + four row operations. Nothing inside this
                     // macroblock reads either grid for its own blocks (interior top-right
                     // availability is the z-order constant now).
                     for ry in 0..4usize {
-                        let a = (mby * 4 + ry) * w4 + mbx * 4;
-                        self.nnz_y[a..a + 4].copy_from_slice(&mn[ry * 4..ry * 4 + 4]);
-                        self.coded_y[a..a + 4].fill(true);
+                        let a = ((Ix(mby) * 4 + ry) * w4 + Ix(mbx) * 4).0;
+                        self.nnz_y[a..][..4].copy_from_slice(&mn[(Ix(ry) * 4).0..(Ix(ry) * 4 + 4).0]);
+                        self.coded_y[a..][..4].fill(true);
                     }
                 }
                 // `nnzs` is a fixed `[u8; 24]`, so its last eight ARE a sub-array:
@@ -4626,287 +4671,33 @@ impl FrameDecoder {
         Ok(addr)
     }
 
-    /// CABAC chroma recon (mirrors `decode_chroma`'s reconstruction, driven by the
-    /// CABAC-parsed DC/AC coefficients). `cdc[c]` = 2×2 DC (scan order); `cac[c][blk]`
-    /// = 15 AC per 4×4 block (scan order).
-    /// Add a CABAC-parsed inter residual to an already-built motion-comp prediction
-    /// (`pred_y`/`c_pred`), writing the reconstruction. Shared by the P and B inter
-    /// paths — same `reconstruct_4x4` as intra, MC output as the prediction, inter
-    /// scaling lists (luma 3 / chroma 4+c). `luma_scan[z]`/`cdc`/`cac` are the
-    /// scan-order coefficients; uncoded blocks are zero so recon == prediction.
+    /// Adds a macroblock's parsed residual to the prediction in the picture
+    /// (see [`into_picture::add_residual`]) at the current QP.
     fn add_inter_residual(
         &mut self,
         mb_x: usize,
         mb_y: usize,
-        pred_y: &[u8; 256],
-        c_pred: &[[u8; 64]; 2],
         luma_scan: Option<&[[i32; 16]; 16]>,
-        // `Some` when the macroblock carries transform_size_8x8_flag: four 8x8
-        // blocks in 8x8 scan order, replacing the sixteen 4x4 luma blocks.
         luma8: Option<&[[i32; 64]; 4]>,
         cdc: &[[i32; 4]; 2],
         cac: Option<&[[[i32; 16]; 4]; 2]>,
         cbp_chroma: u32,
-        // Parsed totalCoeff per block, indexed exactly as the parse's `iz`:
-        // [0..16] luma 4x4 z-order (for t8, the 8x8 count sits at `id8*4`),
-        // [16..24] chroma AC as `16 + c*4 + id4`. The parser already counted
-        // every significant coefficient; re-deriving the counts here scanned
-        // 16-64 array elements per block (~400 loads/MB) for information the
-        // caller was holding — the diagnosis's stage-boundary re-derivation tax.
         nnzs: &[u8; 24],
     ) {
-        // A `None` field means the parse wrote nothing there; every read below
-        // is guarded by a zero-count test, so the shared zero plane is
-        // read-equivalent to the per-macroblock zeroed stack array it replaces.
-        let luma_scan = luma_scan.unwrap_or(&ZERO_LUMA_SCAN);
-        let cac = cac.unwrap_or(&ZERO_CAC);
-        let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecResidAdd);
-        let qp = self.cur_qp;
-        let qpc = self.chroma_qp_for(qp);
-        let (w4r, w2r) = (self.mb_w * 4, self.mb_w * 2);
-        if let Some(l8) = luma8 {
-            // INTER 8x8 luma: same primitives the I_8x8 and CAVLC paths use.
-            for b8 in 0..4usize {
-                let (b8x, b8y) = (b8 % 2, b8 / 2);
-                // PER-CELL, not one aggregate broadcast over all four cells. CAVLC
-                // codes an 8x8 block as four 4x4 sub-blocks and its nC predictor
-                // reads these per-4x4 counts from `nnz_y`, so the broadcast
-                // corrupted the NEXT macroblock's nC and desynced the parse -- which
-                // is why CAVLC 8x8 streams ffmpeg accepts would not decode here. The
-                // worker copy of this function never wrote `nnz_y` at all, so the
-                // threaded path was unaffected and hid the defect. CABAC has no
-                // per-4x4 counts, so its callers put the 8x8 total in all four slots.
-                let nnz: u32 = (0..4).map(|k| nnzs[b8 * 4 + k] as u32).sum();
-                // Two row slices, not four whole-grid indexed stores. The pair
-                // written per row is contiguous and `nnzs` is a fixed 24-entry
-                // array, so both sides become provable.
-                for sy in 0..2 {
-                    let base = (mb_y * 4 + b8y * 2 + sy) * w4r + mb_x * 4 + b8x * 2;
-                    self.nnz_y[base..][..2].copy_from_slice(&nnzs[b8 * 4 + sy * 2..][..2]);
-                }
-                // The 4x4 inter path marks coded_y per block; the 8x8 branch must too,
-                // or a later intra macroblock's neighbour availability is wrong.
-                for sy in 0..2 {
-                    let base = (mb_y * 4 + b8y * 2 + sy) * w4r + mb_x * 4 + b8x * 2;
-                    self.coded_y[base..][..2].fill(true);
-                }
-                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
-                if nnz == 0 {
-                    // Zero residual: recon == pred — the 4x4 arm zero shortcut,
-                    // ported to the 8x8 branch.
-                    edcstat::bump(&edcstat::T8_ZERO, 1);
-                    for dy in 0..8 {
-                        let d = (py + dy) * self.cw + px;
-                        let po = (b8y * 8 + dy) * 16 + b8x * 8;
-                        self.rec_y[d..d + 8].copy_from_slice(&pred_y[po..po + 8]);
-                    }
-                } else {
-                    // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
-                    // The parse stored the levels in RASTER order (`ZZ8_RASTER`).
-                    let deq = self.deq8(&l8[b8], qp, 1);
-                    // FUSED 8x8 IDCT + add straight from the macroblock prediction
-                    // into the plane (`reconstruct_8x8_into`): no 64-sample i32
-                    // prediction gather, no [u8; 64] staging block, no row copies.
-                    // Present in BOTH the main path and the EDC worker twin.
-                    reconstruct_8x8_into(
-                        &deq,
-                        &pred_y[..],
-                        (b8y * 8) * 16 + b8x * 8,
-                        16,
-                        &mut self.rec_y,
-                        py * self.cw + px,
-                        self.cw,
-                    );
-                }
-            }
-        }
-        // RESIDUAL LADDER, then the SIMD IDCT+add kernel per parked block (SIMD census
-        // 2026-09-05). The zero and DC-only ladders write the plane in the loop;
-        // every other coded block parks its dequantised coefficients here and is
-        // reconstructed by `reconstruct_4x4_into` = accel `idct4x4_add` (in-register
-        // transposes, exact on i32). A lane-per-block BATCHED form was tried first
-        // and lost on all-intra content: its scalar gathers cost more than the
-        // butterflies they vectorised.
-        let dq3 = self.dq_const(qp, 3);
-        // QUADRANT FIRST (Ir vein V7, 2026-11-08). The luma blocks come in z-order,
-        // four per 8x8 quadrant. The block loop wrote each block's count with its
-        // own fallible store and copied each uncoded block as four 4-byte rows,
-        // two bounds checks apiece: ~20M Ir on the 720p CAVLC corpus stream, most
-        // of it on quadrants with nothing coded at all. Per quadrant, the four
-        // counts are now two 2-cell row writes (same cells, same values), and an
-        // all-zero quadrant is copied as eight 8-byte rows and skipped by the loop.
-        // Blocks are independent here (inter residual onto a finished prediction),
-        // so the order of the writes cannot change a byte.
-        let mut q_zero = [false; 4];
-        // (A whole-macroblock zero-luma arm in front of this, one 16x16 copy, was
-        // MEASURED a wash, +240k Ir: its 16-byte test runs on every macroblock and
-        // the CAVLC streams lost more than the High streams gained.)
-        if luma8.is_none() {
-            let cw = self.cw;
-            for q in 0..4usize {
-                let qn = [nnzs[q * 4], nnzs[q * 4 + 1], nnzs[q * 4 + 2], nnzs[q * 4 + 3]];
-                let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
-                let g = (mb_y * 4 + qy) * w4r + mb_x * 4 + qx;
-                if let Some(s) = self.nnz_y.get_mut(g..g + 2) {
-                    s.copy_from_slice(&qn[..2]);
-                }
-                if let Some(s) = self.nnz_y.get_mut(g + w4r..g + w4r + 2) {
-                    s.copy_from_slice(&qn[2..]);
-                }
-                if qn == [0; 4] {
-                    q_zero[q] = true;
-                    let p_off = (qy * 4) * 16 + qx * 4;
-                    let r_off = (mb_y * 16 + qy * 4) * cw + mb_x * 16 + qx * 4;
-                    for r in 0..8 {
-                        self.rec_y[r_off + r * cw..][..8]
-                            .copy_from_slice(&pred_y[p_off + r * 16..][..8]);
-                    }
-                }
-            }
-        }
-        // BY QUADRANT (Ir vein V7): one `q_zero` test per quadrant and the `luma8`
-        // test hoisted, instead of both tested on all sixteen block iterations
-        // (9.1M Ir of loop overhead on the 720p CAVLC corpus stream once most
-        // quadrants were being skipped).
-        let luma_quads = if luma8.is_none() { 4 } else { 0 };
-        for q in 0..luma_quads {
-            if q_zero[q] {
-                continue;
-            }
-            for blk in q * 4..q * 4 + 4 {
-            let (lbx, lby) = LUMA_4X4_SCAN_XY[blk];
-            let nnz = nnzs[blk];
-            let cw = self.cw;
-            let p_off = (lby * 4) * 16 + lbx * 4;
-            let r_off = (mb_y * 4 + lby) * 4 * cw + (mb_x * 4 + lbx) * 4;
-            if nnz == 0 {
-                // Zero residual → recon == prediction EXACTLY (the integer IDCT is
-                // linear so zeros map to zeros, and pred is already 0..=255) — copy
-                // the pred rows straight into the plane. On real (sparse-cbp)
-                // streams this is MOST of the 4×4 blocks.
-                for r in 0..4 {
-                    self.rec_y[r_off + r * cw..r_off + r * cw + 4]
-                        .copy_from_slice(&pred_y[p_off + r * 16..p_off + r * 16 + 4]);
-                }
-                continue;
-            }
-            // DC-ONLY: the sole significant coefficient is scan position 0 (the
-            // zig-zag starts at DC, and un_scan keeps it at raster 0), so the
-            // whole dequant + IDCT collapses to one multiply and a flat add.
-            if nnz == 1 && luma_scan[blk][0] != 0 {
-                let f = self.dequant_dc4(luma_scan[blk][0], qp, 3);
-                reconstruct_4x4_dc_into(
-                    (f + 32) >> 6,
-                    pred_y,
-                    p_off,
-                    16,
-                    &mut self.rec_y,
-                    r_off,
-                    cw,
-                );
-            } else {
-                // Fused un-scan + dequant over ONLY the significant coefficients,
-                // then IDCT + add + clip straight into the plane — no `qb`, no
-                // `deq`-from-dense, no `predb` gather, no `s`, no `store` call.
-                //
-                // HYBRID: the scatter walks scan positions with a data-dependent
-                // branch per slot, which beats the branchless dense 16-multiply
-                // loop only while the block is SPARSE. The DC/zero fast paths
-                // already removed the sparsest blocks, so the population here
-                // skews denser — above ~6 coefficients the dense loop wins.
-                // FUSED: un-scan + dequant + IDCT + add in one kernel call (dense-over-scatter round).
-                reconstruct_4x4_scan_into::<false>(
-                    &luma_scan[blk],
-                    &dq3,
-                    0,
-                    pred_y,
-                    p_off,
-                    16,
-                    &mut self.rec_y,
-                    r_off,
-                    cw,
-                );
-            }
-            }
-        }
-        let ccw = self.ccw;
-        // NO CHROMA RESIDUAL AT ALL (Ir vein V7, 2026-11-08): with `cbp_chroma == 0`
-        // every chroma block takes the zero arm below (DC dequantises to 0, no AC,
-        // no count is written), i.e. the reconstruction IS the prediction. Copy each
-        // 8x8 plane as eight 8-byte rows and skip the per-block ladder and its
-        // dequant setup. (The chroma loop is the end of this function.)
-        if cbp_chroma == 0 {
-            let r0 = (mb_y * 8) * ccw + mb_x * 8;
-            for (plane, pc) in [(&mut self.rec_u, &c_pred[0]), (&mut self.rec_v, &c_pred[1])] {
-                for r in 0..8 {
-                    plane[r0 + r * ccw..][..8].copy_from_slice(&pc[r * 8..][..8]);
-                }
-            }
-            return;
-        }
-        let mut c_dc = [[0i32; 4]; 2];
-        for c in 0..2 {
-            c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
-        }
-        let dqc = [self.dq_const(qpc, 4), self.dq_const(qpc, 5)];
-        for c in 0..2 {
-            for &(bx, by) in &CHROMA_4X4_SCAN_XY {
-                let mut ac_nz = false;
-                if cbp_chroma == 2 {
-                    let n = nnzs[(16 + c * 4 + by * 2 + bx).min(23)];
-                    if let Some(p) =
-                        self.nnz_c[c & 1].get_mut((mb_y * 2 + by) * w2r + (mb_x * 2 + bx))
-                    {
-                        *p = n;
-                    }
-                    ac_nz = n != 0;
-                }
-                let dc = c_dc[c & 1][(by * 2 + bx) & 3];
-                let p_off = (by * 4) * 8 + bx * 4;
-                let r_off = (mb_y * 2 + by) * 4 * ccw + (mb_x * 2 + bx) * 4;
-                let plane = if c == 0 {
-                    &mut self.rec_u
-                } else {
-                    &mut self.rec_v
-                };
-                if dc == 0 && !ac_nz {
-                    // Zero residual (no AC, zero DC) → recon == prediction exactly.
-                    for r in 0..4 {
-                        plane[r_off + r * ccw..r_off + r * ccw + 4]
-                            .copy_from_slice(&c_pred[c][p_off + r * 8..p_off + r * 8 + 4]);
-                    }
-                    continue;
-                }
-                // DC-ONLY (no coded AC — covers every cbp_chroma==1 block and the
-                // AC-empty blocks of cbp_chroma==2): the chroma DC arrives ALREADY
-                // dequantized, so the residual is `(dc + 32) >> 6` flat.
-                if !ac_nz {
-                    reconstruct_4x4_dc_into(
-                        (dc + 32) >> 6,
-                        &c_pred[c],
-                        p_off,
-                        8,
-                        plane,
-                        r_off,
-                        ccw,
-                    );
-                    continue;
-                }
-                // AC-only scan: index i is overall scan position i+1 (ac_shift=1).
-                // Same sparse/dense hybrid as luma.
-                reconstruct_4x4_scan_into::<true>(
-                    &cac[c & 1][(by * 2 + bx) & 3],
-                    &dqc[c & 1],
-                    dc,
-                    &c_pred[c],
-                    p_off,
-                    8,
-                    plane,
-                    r_off,
-                    ccw,
-                );
-            }
-        }
+        let qps = (self.cur_qp, self.chroma_qp_for(self.cur_qp));
+        add_residual(
+            &mut picture!(self),
+            self.scaling.as_ref(),
+            self.scaling8.as_ref(),
+            qps,
+            (mb_x, mb_y),
+            luma_scan,
+            luma8,
+            cdc,
+            cac,
+            cbp_chroma,
+            nnzs,
+        );
     }
 
     // ── SHARED INTRA RECON PRIMITIVES ──────────────────────────────────
@@ -4917,58 +4708,107 @@ impl FrameDecoder {
     // difference between the coders); the pixel halves live here — the
     // same convergence D14 gave the inter path via add_inter_residual.
 
-    /// The residual ladder of an intra 4x4 block, decided BEFORE the serial
-    /// predict+add walk (SIMD census 2026-09-05); each coded block is then
-    /// reconstructed by the SIMD IDCT+add kernel.
-    /// Zero -> recon == pred; Flat -> DC-only, one value; Idx -> a slot in the
-    /// batched residual array.
-    fn i4_prepare(&self, scans: &[[i32; 16]; 16], nnzs: &[u8; 16], qp: u8) -> [I4Res; 16] {
-        let mut kinds = [I4Res::Zero; 16];
-        for blk in 0..16 {
-            let (nnz, scan) = (nnzs[blk], &scans[blk]);
-            kinds[blk] = if nnz == 0 {
+    /// The luma of an intra 4x4 macroblock: sixteen blocks in decoding order, each
+    /// predicted from the ones before it and completed with its residual.
+    ///
+    /// `modes` is in raster order, `scans` and `nnzs` in decoding order; `avail` says
+    /// whether the macroblocks above and to the left may be predicted from. Which
+    /// neighbours a block has is settled once for the macroblock, as bit masks over the
+    /// decoding order, so a block is one call of the kernel. Blocks at the edge of the
+    /// slice, and all of them under constrained intra prediction, where every neighbour
+    /// has to be looked up, take [`Self::recon_i4_block`].
+    #[allow(clippy::too_many_arguments)]
+    fn recon_i4_mb(
+        &mut self,
+        (mbx, mby): (usize, usize),
+        modes: &[u8; 16],
+        avail: (bool, bool),
+        scans: &[[i32; 16]; 16],
+        nnzs: &[u8; 16],
+        qp: u8,
+    ) {
+        /// Blocks of the top row and of the left column of the macroblock.
+        const TOP: u16 = 0x0033;
+        const LEFT: u16 = 0x0505;
+        /// The top row's last block; its right-hand neighbour is another macroblock's.
+        const TOP_LAST: u16 = 1 << 5;
+        let mut own = None;
+        let dq = dequant_scan(self.scaling.as_ref(), qp, 0, &mut own);
+        let mut raster = None;
+        let (cw, w4) = (self.cw, (Ix(self.mb_w) * 4).0);
+        let origin = ((Ix(mby) * cw + mbx) * 16).0;
+        let general = if self.constrained_intra {
+            !0
+        } else {
+            (if avail.0 { 0 } else { TOP }) | (if avail.1 { 0 } else { LEFT })
+        };
+        let mut right = I4_TR_IN_MB;
+        if avail.0 {
+            right |= TOP & !TOP_LAST;
+            if (Ix(mbx) + 1).0 < self.mb_w
+                && self.coded_y.get(((Ix(mby) * 4 - 1) * w4 + Ix(mbx) * 4 + 4).0).copied().unwrap_or(false)
+                && self.nbr_in_slice(mbx + 1, mby - 1)
+            {
+                right |= TOP_LAST;
+            }
+        }
+        // The loop filter has been over the row above: its samples are in the backup.
+        let backed_up = if self.flt_rows >= mby { TOP } else { 0 };
+        for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
+            let (scan, mode) = (&scans[blk], modes[(lby & 3) * 4 + (lbx & 3)]);
+            let add = if nnzs[blk] == 0 {
                 edcstat::bump(&edcstat::I4_ZERO, 1);
-                I4Res::Zero
-            } else if nnz == 1 && scan[0] != 0 {
+                I4Add::None
+            } else if nnzs[blk] == 1 && scan[0] != 0 {
                 edcstat::bump(&edcstat::I4_DC, 1);
-                let f = self.dequant_dc4(scan[0], qp, 0);
-                I4Res::Flat((f + 32) >> 6)
+                I4Add::Flat(dequant_first(scan[0], dq).wrapping_add(32) >> 6)
             } else {
                 edcstat::bump(&edcstat::I4_DENSE, 1);
-                I4Res::Idx(blk as u8) // dense: the fused kernel takes the scan block
+                I4Add::Scan { scan, ls: &dq.ls, add: dq.add, sr: dq.sr }
             };
+            if general >> blk & 1 == 0 {
+                let above = (backed_up >> blk & 1 != 0).then(|| self.bak_y.get(((Ix(mbx) * 4 + lbx) * 4 - 1).0..).unwrap_or(&[]));
+                let o = (Ix(origin) + (Ix(lby) * cw + lbx) * 4).0;
+                if intra4x4_block(mode, &mut self.rec_y, o, cw, above, right >> blk & 1 != 0, add) {
+                    continue;
+                }
+            }
+            let dq = &*raster.get_or_insert_with(|| self.dq_const(qp, 0));
+            let (at, al) = (lby > 0 || avail.0, lbx > 0 || avail.1);
+            self.recon_i4_block((Ix(mbx) * 4 + lbx).0, (Ix(mby) * 4 + lby).0, mode, at, al, add, dq);
         }
-        kinds
     }
 
-    /// Intra 4x4 luma block with its residual PRE-TRANSFORMED by [`Self::i4_prepare`]:
-    /// gather + predict (serial, depends on the previous block's recon) + add.
-    fn recon_i4_block_res(
+    /// One block of [`Self::recon_i4_mb`], any neighbours: gather, predict, add. `dq` is
+    /// in raster order.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn recon_i4_block(
         &mut self,
         bx: usize,
         by: usize,
         mode: u8,
         at: bool,
         al: bool,
-        kind: I4Res,
-        scans: &[[i32; 16]; 16],
+        add: I4Add,
         dq: &DequantQp,
     ) {
         let (px, py) = (bx * 4, by * 4);
         let (t, l, corner) = self.gather_i4(px, py, at, al, bx, by);
-        let pred = intra4x4_pred(mode, at, al, &t, &l, corner);
+        let left_up = u32::from_be_bytes(l);
+        let pred = intra4x4_pred_edges(mode, at, al, &i4_edges(u64::from_le_bytes(t), left_up, corner));
         let r_off = py * self.cw + px;
         let cw = self.cw;
-        match kind {
-            I4Res::Zero => {
+        match add {
+            I4Add::None => {
                 let win = &mut self.rec_y[r_off..r_off + 3 * cw + 4];
                 for r in 0..4 {
                     win[r * cw..r * cw + 4].copy_from_slice(&pred[r * 4..r * 4 + 4]);
                 }
             }
-            I4Res::Flat(v) => reconstruct_4x4_dc_into(v, &pred, 0, 4, &mut self.rec_y, r_off, cw),
-            I4Res::Idx(i) => reconstruct_4x4_scan_into::<false>(
-                &scans[i as usize & 15],
+            I4Add::Flat(v) => reconstruct_4x4_dc_into(v, &pred, 0, 4, &mut self.rec_y, r_off, cw),
+            I4Add::Scan { scan, .. } => reconstruct_4x4_scan_into::<false>(
+                scan,
                 dq,
                 0,
                 &pred,
@@ -4995,18 +4835,14 @@ impl FrameDecoder {
         coeffs: Option<&[i32; 64]>,
         qp: u8,
     ) {
-        let (px, py) = (bx * 4, by * 4);
+        let (px, py) = ((Ix(bx) * 4).0, (Ix(by) * 4).0);
         let (t, l, corner, avail_corner) = self.gather_i8(px, py, avail_top, avail_left, bx, by);
         let pred = intra8x8_pred(mode, avail_top, avail_left, avail_corner, &t, &l, corner);
         match coeffs {
             None => {
                 // Zero residual: recon == pred exactly.
                 edcstat::bump(&edcstat::T8_ZERO, 1);
-                let (cw, base) = (self.cw, py * self.cw + px);
-                let win = &mut self.rec_y[base..base + 7 * cw + 8];
-                for dy in 0..8 {
-                    win[dy * cw..dy * cw + 8].copy_from_slice(&pred[dy * 8..dy * 8 + 8]);
-                }
+                put_block::<8>(&pred, &mut self.rec_y, py * self.cw + px, self.cw);
             }
             Some(raster8) => {
                 // Levels arrive in RASTER order (`ZZ8_RASTER`).
@@ -5014,7 +4850,7 @@ impl FrameDecoder {
                 // FUSED 8x8 IDCT + add into the plane (`reconstruct_8x8_into`):
                 // replaces the i32 prediction copy, the add-and-clip block and the
                 // eight row copies (whose window-vs-slices refutation is moot now).
-                reconstruct_8x8_into(&deq, &pred, 0, 8, &mut self.rec_y, py * self.cw + px, self.cw);
+                reconstruct_8x8_into(&deq, &pred, 0, 8, &mut self.rec_y, (Ix(py) * self.cw + px).0, self.cw);
             }
         }
     }
@@ -5039,71 +4875,42 @@ impl FrameDecoder {
         // no AC was parsed, so the shared zero plane is read-equivalent to the
         // 1 KB of stack this used to zero per macroblock.
         let q_blocks = q_blocks.unwrap_or(&ZERO_LUMA_SCAN);
-        let w4 = self.mb_w * 4;
-        let (lx, ly) = (mbx * 16, mby * 16);
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let (lx, ly) = ((Ix(mbx) * 16).0, (Ix(mby) * 16).0);
         let mut t16 = [0u8; 16];
         let mut l16 = [0u8; 16];
         if top_ok {
             t16.copy_from_slice(self.top_y_row(ly, lx, 16));
         }
         if left_ok {
-            // ONE check for the 16-sample column (see `gather_i4`).
-            // `step_by` walk rather than a span + `col[i * cw]` (see `gather_i8`):
-            // the span form's inner index stayed checked on all sixteen samples.
-            let (cw, base) = (self.cw, ly * self.cw + lx - 1);
-            for (s, &v) in l16.iter_mut().zip(self.rec_y[base..].iter().step_by(cw)) {
-                *s = v;
-            }
+            l16 = column(&self.rec_y, (Ix(ly) * self.cw + lx - 1).0, self.cw);
         }
         let corner = if top_ok && left_ok {
-            self.top_y_px(ly, lx - 1)
+            self.top_y_px(ly, (Ix(lx) - 1).0)
         } else {
             0
         };
+        // The prediction goes straight into the picture and the residual onto it, a
+        // quarter at a time: most quarters have no AC levels, and their four flat
+        // residuals are one pass.
         let pred_l = luma16x16_pred(pred_mode, top_ok, left_ok, &t16, &l16, corner);
-        // AC blocks parked, then the SIMD IDCT+add kernel per block (the pred is whole).
-        let dq0 = self.dq_const(qp, 0);
-        for by in 0..4 {
-            for bx in 0..4 {
-                let p_off = (by * 4) * 16 + bx * 4;
-                let r_off = (ly + by * 4) * self.cw + lx + bx * 4;
-                // ROUTED ON THE PARSE`S CODED MASK (routing round): was a 16-word compare.
-                if coded & (1u16 << ((by & 3) * 4 + (bx & 3))) == 0 {
-                    // Zero AC: the residual is the Hadamard DC alone.
-                    edcstat::bump(&edcstat::I16_DCONLY, 1);
-                    reconstruct_4x4_dc_into(
-                        (recon_dc[by * 4 + bx] + 32) >> 6,
-                        &pred_l,
-                        p_off,
-                        16,
-                        &mut self.rec_y,
-                        r_off,
-                        self.cw,
-                    );
-                } else {
-                    // q_blocks holds the SCAN-order AC; the fused kernel un-scans, dequantises
-                    // and inserts the Hadamard DC.
-                    reconstruct_4x4_scan_into::<true>(
-                        &q_blocks[(by & 3) * 4 + (bx & 3)],
-                        &dq0,
-                        recon_dc[by * 4 + bx],
-                        &pred_l,
-                        p_off,
-                        16,
-                        &mut self.rec_y,
-                        r_off,
-                        self.cw,
-                    );
-                }
-            }
+        let (at, cw) = ((Ix(ly) * self.cw + lx).0, self.cw);
+        put_block::<16>(&pred_l, &mut self.rec_y, at, cw);
+        let mut own = None;
+        let dq = dequant_scan(self.scaling.as_ref(), qp, 0, &mut own);
+        for (qx, qy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let blk = |k: usize| ((Ix(qy) * 2 + (k >> 1)) * 4 + Ix(qx) * 2 + (k & 1)).0;
+            let n: [u8; 4] = core::array::from_fn(|k| (coded >> blk(k) & 1) as u8);
+            let dc: [i32; 4] = core::array::from_fn(|k| recon_dc[blk(k) & 15]);
+            let off = (Ix(at) + (Ix(qy) * cw + qx) * 8).0;
+            add_8x8_of_4x4(&mut self.rec_y, off, cw, n, |k| &q_blocks[blk(k) & 15], &dc, dq);
         }
         // ROW FILLS. The mode/coded grids were written one 4x4 cell at a time
         // inside the recon loop; each macroblock row is four CONTIGUOUS cells,
         // so four fills replace sixteen indexed stores.
         for by in 0..4 {
-            let r = (mby * 4 + by) * w4 + mbx * 4;
-            self.modes_y[r..r + 4].fill(2);
-            self.coded_y[r..r + 4].fill(true);
+            let r = ((Ix(mby) * 4 + by) * w4 + Ix(mbx) * 4).0;
+            self.coded_y[r..][..4].fill(true);
         }
     }
 
@@ -5122,73 +4929,28 @@ impl FrameDecoder {
         dc: &[[i32; 4]; 2],
         qpc: u8,
     ) {
-        let (cx, cy) = (mb_x * 8, mb_y * 8);
-        let dqc = [self.dq_const(qpc, 1), self.dq_const(qpc, 2)];
+        let (cx, cy) = ((Ix(mb_x) * 8).0, (Ix(mb_y) * 8).0);
+        let (at, cs) = ((Ix(cy) * self.ccw + cx).0, self.ccw);
         for c in 0..2 {
             let mut ctop = [0u8; 8];
             let mut cleft = [0u8; 8];
             let mut ccorner = 0u8;
-            {
-                let rec_c = if c == 0 { &self.rec_u } else { &self.rec_v };
-                if avail_top {
-                    ctop.copy_from_slice(self.top_c_row(c, cy, cx, 8));
-                }
-                if avail_left {
-                    // Strided WALK, as in `gather_i4`/`gather_i8`.
-                    let cbase = cy * self.ccw + cx - 1;
-                    for (o, &v) in cleft
-                        .iter_mut()
-                        .zip(rec_c[cbase..].iter().step_by(self.ccw))
-                    {
-                        *o = v;
-                    }
-                }
-                if avail_top && avail_left {
-                    ccorner = self.top_c_px(c, cy, cx - 1);
-                }
+            if avail_top {
+                ctop.copy_from_slice(self.top_c_row(c, cy, cx, 8));
+            }
+            if avail_left {
+                cleft = column(if c == 0 { &self.rec_u } else { &self.rec_v }, (Ix(at) - 1).0, cs);
+            }
+            if avail_top && avail_left {
+                ccorner = self.top_c_px(c, cy, (Ix(cx) - 1).0);
             }
             let pred8 = chroma8x8_pred(chroma_mode, avail_top, avail_left, &ctop, &cleft, ccorner);
-            // Coded AC blocks parked (up to 4), then the SIMD IDCT+add kernel per block.
-            for &(bx, by) in &CHROMA_4X4_SCAN_XY {
-                let p_off = (by * 4) * 8 + bx * 4;
-                let ccw = self.ccw;
-                let r_off = (cy + by * 4) * ccw + cx + bx * 4;
-                if coded[c & 1] & (1u8 << ((by * 2 + bx) & 3)) == 0 {
-                    // Zero AC (cbp_chroma <= 1, the common case): DC-alone flat add.
-                    edcstat::bump(&edcstat::I16_DCONLY, 1);
-                    let plane = if c == 0 {
-                        &mut self.rec_u
-                    } else {
-                        &mut self.rec_v
-                    };
-                    reconstruct_4x4_dc_into(
-                        (dc[c & 1][(by * 2 + bx) & 3] + 32) >> 6,
-                        &pred8,
-                        p_off,
-                        8,
-                        plane,
-                        r_off,
-                        ccw,
-                    );
-                } else {
-                    let plane = if c == 0 {
-                        &mut self.rec_u
-                    } else {
-                        &mut self.rec_v
-                    };
-                    reconstruct_4x4_scan_into::<true>(
-                        &qac[c & 1][(by * 2 + bx) & 3],
-                        &dqc[c & 1],
-                        dc[c & 1][(by * 2 + bx) & 3],
-                        &pred8,
-                        p_off,
-                        8,
-                        plane,
-                        r_off,
-                        ccw,
-                    );
-                }
-            }
+            let mut own = None;
+            let dq = dequant_scan(self.scaling.as_ref(), qpc, 1 + c, &mut own);
+            let plane = if c == 0 { &mut self.rec_u } else { &mut self.rec_v };
+            put_block::<8>(&pred8, plane, at, cs);
+            let n = core::array::from_fn(|k| coded[c] >> k & 1);
+            add_8x8_of_4x4(plane, at, cs, n, |k| &qac[c][k & 3], &dc[c], dq);
         }
     }
 
@@ -5216,7 +4978,7 @@ impl FrameDecoder {
         }
         // ENTROPY-SIDE half: un-scan the AC into raster + commit nnz_c; the
         // pixel half is the SHARED recon_chroma_blocks.
-        let w2 = self.mb_w * 2;
+        let w2 = (Ix(self.mb_w) * 2).0;
         let mut ccoded = [0u8; 2];
         if cbp_chroma == 2 {
             for c in 0..2 {
@@ -5224,7 +4986,7 @@ impl FrameDecoder {
                     let cnt = cnnz[(c * 4 + by * 2 + bx) & 7];
                     ccoded[c & 1] |= ((cnt != 0) as u8) << ((by * 2 + bx) & 3);
                     if let Some(p) =
-                        self.nnz_c[c & 1].get_mut((mb_y * 2 + by) * w2 + (mb_x * 2 + bx))
+                        self.nnz_c[c & 1].get_mut(((Ix(mb_y) * 2 + by) * w2 + (Ix(mb_x) * 2 + bx)).0)
                     {
                         *p = cnt;
                     }
@@ -5316,7 +5078,7 @@ impl FrameDecoder {
         is_p: bool,
         first_mb: usize,
     ) -> Result<usize, MbError> {
-        let total = self.mb_w * self.mb_h;
+        let total = (Ix(self.mb_w) * self.mb_h).0;
         self.slice_first_mb = first_mb;
         self.note_slice(first_mb);
         self.edc_active = edc_on();
@@ -5328,7 +5090,7 @@ impl FrameDecoder {
         while addr < total {
             if mbx == mbw_c {
                 mbx = 0;
-                mby += 1;
+                mby = (Ix(mby) + 1).0;
             }
             self.row_hook_at(addr, mby);
             if is_p || self.is_b {
@@ -5355,7 +5117,7 @@ impl FrameDecoder {
                     debug_assert!(addr < total);
                     if mbx == mbw_c {
                         mbx = 0;
-                        mby += 1;
+                        mby = (Ix(mby) + 1).0;
                     }
                     if self.is_b {
                         if !self.b_skip_hot(mbx, mby) {
@@ -5364,8 +5126,8 @@ impl FrameDecoder {
                         if let Some(p) = self.mb_qp.get_mut(addr) {
                             *p = self.cur_qp;
                         } // skip inherits QPy
-                        addr += 1;
-                        mbx += 1;
+                        addr = (Ix(addr) + 1).0;
+                        mbx = (Ix(mbx) + 1).0;
                         remaining -= 1;
                         continue;
                     }
@@ -5373,8 +5135,8 @@ impl FrameDecoder {
                     if let Some(p) = self.mb_qp.get_mut(addr) {
                         *p = self.cur_qp;
                     }
-                    addr += 1;
-                    mbx += 1;
+                    addr = (Ix(addr) + 1).0;
+                    mbx = (Ix(mbx) + 1).0;
                     remaining -= 1;
                     // Segment-wise remainder: forced (0,0) continuation holds
                     // exactly while skip_zero_next tracks addr (decode_p_skip
@@ -5388,29 +5150,29 @@ impl FrameDecoder {
                     {
                         if mbx == mbw_c {
                             mbx = 0;
-                            mby += 1;
+                            mby = (Ix(mby) + 1).0;
                         }
                         // Row segment: run to row end or run end.
-                        let seg = remaining.min(mbw_c - mbx);
+                        let seg = remaining.min((Ix(mbw_c) - mbx).0);
                         let recon =
                             self.edc_tx.is_none() && (self.weights.is_none() || self.weights_id0);
                         for k in 0..seg {
-                            self.pz_push(mbx + k, mby, recon);
+                            self.pz_push((Ix(mbx) + k).0, mby, recon);
                         }
                         edcstat::bump(&edcstat::SKIPMV_FORCED, seg as u64);
-                        self.route_skip_mbs += seg as u32;
-                        self.mb_qp[addr..addr + seg].fill(self.cur_qp);
+                        self.route_skip_mbs = self.route_skip_mbs.wrapping_add(seg as u32);
+                        self.mb_qp[addr..][..seg].fill(self.cur_qp);
                         if !recon {
                             for k in 0..seg {
                                 self.edc_jobs.push(EdcJob::Skip {
-                                    mbx: mbx + k,
+                                    mbx: (Ix(mbx) + k).0,
                                     mby,
                                     mv: (0, 0),
                                 });
                             }
                         }
-                        addr += seg;
-                        mbx += seg;
+                        addr = (Ix(addr) + seg).0;
+                        mbx = (Ix(mbx) + seg).0;
                         remaining -= seg;
                         self.skip_zero_next = addr;
                     }
@@ -5427,7 +5189,7 @@ impl FrameDecoder {
             // iteration — wrap before the non-skip MB decodes.
             if mbx == mbw_c {
                 mbx = 0;
-                mby += 1;
+                mby = (Ix(mby) + 1).0;
             }
             if self.is_b {
                 // ORDER: B reconstructs inline (not seam-ready).
@@ -5444,8 +5206,8 @@ impl FrameDecoder {
             if let Some(p) = self.mb_qp.get_mut(addr) {
                 *p = if pcm { 0 } else { self.cur_qp };
             }
-            addr += 1;
-            mbx += 1;
+            addr = (Ix(addr) + 1).0;
+            mbx = (Ix(mbx) + 1).0;
             // CAVLC slice end: no more data after this macroblock.
             if !r.more_rbsp_data() {
                 break;
@@ -5497,9 +5259,10 @@ impl FrameDecoder {
         // stage table left 19.8% unaccounted — 66,120 of 475,200 macroblocks on the
         // reference stream are I-type and had no scope at all.
         let _gi = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMbI);
-        if let Some(p) = self.mb_kind.get_mut(mb_y * self.mb_w + mb_x) {
+        if let Some(p) = self.mb_kind.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
             *p = rusty_h264_common::deblock::MB_KIND_INTRA;
         }
+        self.mark_intra(mb_x, mb_y);
         if mb_type == 0 {
             // I_NxN: transform_size_8x8_flag (when enabled) selects I_8x8 vs I_4x4.
             if self.transform_8x8_mode && r.read_bit()? {
@@ -5521,10 +5284,10 @@ impl FrameDecoder {
         // Mark all luma blocks coded for the next macroblock's top-right.
         // Four contiguous cells per macroblock row - `fill`, not sixteen
         // separately bounds-checked indexed stores.
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         for lby in 0..4usize {
-            let a = (mb_y * 4 + lby) * w4 + mb_x * 4;
-            self.coded_y[a..a + 4].fill(true);
+            let a = ((Ix(mb_y) * 4 + lby) * w4 + Ix(mb_x) * 4).0;
+            self.coded_y[a..][..4].fill(true);
         }
         Ok(())
     }
@@ -5549,12 +5312,11 @@ impl FrameDecoder {
         // (P_16x8 / P_8x16) have two partitions with independent motion and stay
         // UNSET (blind path).
         if mode == 0 {
-            if let Some(k) = self.mb_kind.get_mut(mb_y * self.mb_w + mb_x) {
+            if let Some(k) = self.mb_kind.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
                 *k = rusty_h264_common::deblock::MB_KIND_INTER_UNIFORM;
             }
         }
         // QP (qp/qpc) is bound after mb_qp_delta is read below.
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
         let num_refs = self.refs.len();
         let layout = inter_partitions(mode);
 
@@ -5578,12 +5340,12 @@ impl FrameDecoder {
             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::MvGrid);
             for (part, &(rx, ry, rw, rh)) in layout.iter().enumerate() {
                 let refi = ref_idxs[part];
-                let (pbx, pby) = ((mb_x * 4 + rx / 4) as isize, (mb_y * 4 + ry / 4) as isize);
+                let (pbx, pby) = ((Ix(mb_x) * 4 + rx / 4).0 as isize, (Ix(mb_y) * 4 + ry / 4).0 as isize);
                 let [a, b, c] = self.mv_neighbors_block(pbx, pby, (rw / 4) as isize);
                 let pmv = predict_partition_mv(mode, part, a, b, c, refi);
                 let mvd_x = read_mvd(r)?;
                 let mvd_y = read_mvd(r)?;
-                let mv = (pmv.0 + mvd_x, pmv.1 + mvd_y);
+                let mv = mv_sum(pmv, (mvd_x, mvd_y));
                 part_mv[part] = (refi, mv);
                 // ROW FILLS, NOT A PER-CELL WALK (Ir vein V9, 2026-11-08): the same
                 // four grids, the same values, through the CABAC path's committer
@@ -5600,8 +5362,8 @@ impl FrameDecoder {
         // this path, so nothing replays through `edc_flush` and `doubled` read
         // 0) — yet CAVLC is exactly the population P3 item 5 targets, and its
         // cheaper parse should make the PIXEL share larger. Doubling the whole
-        // partition loop is idempotent: pass 2 overwrites `pred_y` with fresh MC
-        // BEFORE `weight_partition` runs, so weighting cannot apply twice.
+        // partition loop is idempotent: pass 2 overwrites the picture with fresh
+        // MC before its weight runs, so weighting cannot apply twice.
         // This doubles MC only (not the residual add inside `inter_finish`), so
         // it is a LOWER BOUND on the CAVLC pixel share.
         // D14 (CAVLC E-seam): when the seam is live the WORKER motion-compensates
@@ -5609,11 +5371,10 @@ impl FrameDecoder {
         // prediction that would be discarded.
         let defer = self.edc_tx.is_some() || self.edc_active;
         if defer {
-            // Deferred: no prediction buffers to build (see `ZERO_PRED_Y`).
-            return self.inter_finish(r, mb_x, mb_y, &ZERO_PRED_Y, &ZERO_C_PRED, true, defer);
+            // Deferred: the replay predicts from the committed grids.
+            return self.inter_finish(r, mb_x, mb_y, true, defer);
         }
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
+        let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
         let mc_passes = if double_recon() { 2 } else { 1 };
         for _pass in 0..mc_passes {
             if _pass > 0 {
@@ -5621,63 +5382,13 @@ impl FrameDecoder {
             }
             for (part, &(rx, ry, rw, rh)) in layout.iter().enumerate() {
                 let (refi, mv) = part_mv[part & 3];
-                let Some(reference) = self.refs.get(refi as usize) else {
-                    continue;
-                };
-                let mut tmp = [0u8; 256];
-                mc_luma_padded(
-                    &reference.luma_guard(reference.ch),
-                    reference.lstride(),
-                    crate::LPAD,
-                    self.cw,
-                    ch,
-                    mb_x * 16 + rx,
-                    mb_y * 16 + ry,
-                    rw,
-                    rh,
-                    mv.0,
-                    mv.1,
-                    &mut tmp,
-                );
-                {
-                    let _g =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                    restride(&mut pred_y, 16, rx, ry, &tmp, rw, rh);
-                }
-                let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
-                for cc in 0..2 {
-                    let rc = if cc == 0 {
-                        &*reference.chroma_guard(0, reference.ch)
-                    } else {
-                        &*reference.chroma_guard(1, reference.ch)
-                    };
-                    let mut tc = [0u8; 64];
-                    mc_chroma_padded(
-                        rc,
-                        reference.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8 + crx,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv.0,
-                        mv.1,
-                        &mut tc,
-                    );
-                    {
-                        let _g =
-                            rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                        restride(&mut c_pred[cc], 8, crx, cry, &tc, crw, crh);
-                    }
-                }
-                self.weight_partition(&mut pred_y, &mut c_pred, 0, refi as usize, rx, ry, rw, rh);
+                let (x, y) = ((Ix(mb_x) * 16 + rx).0, (Ix(mb_y) * 16 + ry).0);
+                p_part(&self.refs, wt, &mut picture!(self), refi as usize, x, y, rw, rh, mv);
             }
         }
 
         // 16×16/16×8/8×16 partitions are all ≥ 8×8, so the 8×8 transform is allowed.
-        self.inter_finish(r, mb_x, mb_y, &pred_y, &c_pred, true, defer)
+        self.inter_finish(r, mb_x, mb_y, true, defer)
     }
 
     /// Shared inter tail: parse `coded_block_pattern` + `mb_qp_delta`, decode the
@@ -5688,14 +5399,12 @@ impl FrameDecoder {
         r: &mut BitReader,
         mb_x: usize,
         mb_y: usize,
-        pred_y: &[u8; 256],
-        c_pred: &[[u8; 64]; 2],
         allow_8x8: bool,
         // D14: emit a worker job instead of reconstructing. Only the CAVLC
         // 16x16/16x8/8x16 path sets this; B and P_8x8 stay inline.
         defer: bool,
     ) -> Result<(), MbError> {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let cbp = {
             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::Syntax);
             read_cbp_inter(r)?
@@ -5820,7 +5529,7 @@ impl FrameDecoder {
             }
         } else {
             for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-                let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+                let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
                 let total = if cbp_luma & (1 << (blk / 4)) != 0 {
                     let nc = self.nc_pred(lbx, lby);
                     // Decoded STRAIGHT into the destination plane (RAW scan order, like
@@ -5840,7 +5549,7 @@ impl FrameDecoder {
         }
         // ONE contiguous copy per macroblock row.
         for by in 0..4usize {
-            let a = (mb_y * 4 + by) * w4 + mb_x * 4;
+            let a = ((Ix(mb_y) * 4 + by) * w4 + Ix(mb_x) * 4).0;
             self.nnz_y[a..a + 4].copy_from_slice(&nnz_raster[by * 4..by * 4 + 4]);
         }
 
@@ -5895,14 +5604,14 @@ impl FrameDecoder {
             // `recon_p_inter` serve both entropy coders — no second recon
             // implementation exists that could drift.
             let (mut gmv, mut gref) = ([(0i16, 0i16); 16], [0u8; 16]);
-            let w4r = self.mb_w * 4;
+            let w4r = (Ix(self.mb_w) * 4).0;
             // ROW SLICES over BOTH grids. This was the single densest panic site
             // left in the decoder crate: sixteen iterations reading two PARALLEL
             // frame grids at the same index, and `mv_y`'s bound proved nothing
             // about `ref_idx_y`, so all thirty-two loads carried their own check.
             // Each macroblock row is four contiguous cells in both.
             for by in 0..4usize {
-                let base = (mb_y * 4 + by) * w4r + mb_x * 4;
+                let base = ((Ix(mb_y) * 4 + by) * w4r + Ix(mb_x) * 4).0;
                 let mvr = &self.mv_y[base..][..4];
                 let rfr = &self.ref_idx_y[base..][..4];
                 gmv[by * 4..][..4].copy_from_slice(mvr);
@@ -5955,8 +5664,6 @@ impl FrameDecoder {
             self.add_inter_residual(
                 mb_x,
                 mb_y,
-                pred_y,
-                c_pred,
                 Some(&*luma_scan),
                 t8x8.then_some(&*luma8),
                 &c_recon_dc,
@@ -5983,12 +5690,6 @@ impl FrameDecoder {
             self.scratch_cac = Some(b);
         }
 
-        // MV grid + coded flags were set per partition; mark modes as DC.
-        // Four contiguous cells per row - `fill`, not sixteen indexed stores.
-        for lby in 0..4usize {
-            let a = (mb_y * 4 + lby) * w4 + mb_x * 4;
-            self.modes_y[a..a + 4].fill(2);
-        }
         Ok(())
     }
 
@@ -6014,7 +5715,7 @@ impl FrameDecoder {
     /// once inside `decode_b_direct`.
     #[inline]
     fn b_direct_nbrs(&self, mb_x: usize, mb_y: usize) -> ([MvNeighbor; 3], [MvNeighbor; 3]) {
-        self.mv_neighbors_both((mb_x * 4) as isize, (mb_y * 4) as isize, 4)
+        self.mv_neighbors_both((Ix(mb_x) * 4).0 as isize, (Ix(mb_y) * 4).0 as isize, 4)
     }
 
     /// FUSED dual-list gather at arbitrary partition geometry: A/B/C positions
@@ -6026,18 +5727,29 @@ impl FrameDecoder {
         pby: isize,
         pwb: isize,
     ) -> ([MvNeighbor; 3], [MvNeighbor; 3]) {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
-        let get2 = |bx: isize, by: isize| -> (MvNeighbor, MvNeighbor) {
+        // H-05: bounded widths (`geom`, applied once here). `get2` is a nested
+        // fn inlined ALWAYS -- as a closure the checked build outlined it, and
+        // out of line it could not see these bounds -- so after its range
+        // tests `by * w4 + bx` is provably small and carries no overflow test,
+        // with no per-lookup cost in the unchecked build.
+        let (w4, h4) = (
+            (geom(self.mb_w, MAX_MB_DIM) * 4) as isize,
+            (geom(self.mb_h, MAX_MB_DIM) * 4) as isize,
+        );
+        #[inline(always)]
+        fn get2(
+            this: &FrameDecoder,
+            w4: isize,
+            h4: isize,
+            bx: isize,
+            by: isize,
+        ) -> (MvNeighbor, MvNeighbor) {
             if bx < 0
                 || by < 0
                 || bx >= w4
                 || by >= h4
-                || !self
-                    .coded_y
-                    .get((by * w4 + bx) as usize)
-                    .copied()
-                    .unwrap_or(false)
-                || !self.nbr_in_slice(bx as usize / 4, by as usize / 4)
+                || !this.coded_y.get(by.wrapping_mul(w4).wrapping_add(bx) as usize).copied().unwrap_or(false)
+                || !this.nbr_in_slice(bx as usize / 4, by as usize / 4)
             {
                 (MvNeighbor::NONE, MvNeighbor::NONE)
             } else {
@@ -6046,12 +5758,12 @@ impl FrameDecoder {
                 // its own panic path. `MvNeighbor::NONE` is the established
                 // "no such neighbour" value, so the fallible form degrades into
                 // the branch directly above it.
-                let idx = (by * w4 + bx) as usize;
+                let idx = by.wrapping_mul(w4).wrapping_add(bx) as usize;
                 match (
-                    self.mv_y.get(idx),
-                    self.ref_idx_y.get(idx),
-                    self.mv1.get(idx),
-                    self.ref_idx1.get(idx),
+                    this.mv_y.get(idx),
+                    this.ref_idx_y.get(idx),
+                    this.mv1.get(idx),
+                    this.ref_idx1.get(idx),
                 ) {
                     (Some(&m0), Some(&r0), Some(&m1), Some(&r1)) => (
                         MvNeighbor {
@@ -6068,15 +5780,16 @@ impl FrameDecoder {
                     _ => (MvNeighbor::NONE, MvNeighbor::NONE),
                 }
             }
-        };
-        let (a0, a1) = get2(pbx - 1, pby);
-        let (b0, b1) = get2(pbx, pby - 1);
-        let (mut c0, mut c1) = get2(pbx + pwb, pby - 1);
+        }
+        let (left, up) = (pbx.wrapping_sub(1), pby.wrapping_sub(1));
+        let (a0, a1) = get2(self, w4, h4, left, pby);
+        let (b0, b1) = get2(self, w4, h4, pbx, up);
+        let (mut c0, mut c1) = get2(self, w4, h4, pbx.wrapping_add(pwb), up);
         if !c0.available {
             // The C fallback is position-driven (topright unavailable ⇒
             // topleft), so both lists fall back together — same decision the
             // two per-list gathers made independently.
-            let t = get2(pbx - 1, pby - 1);
+            let t = get2(self, w4, h4, left, up);
             c0 = t.0;
             c1 = t.1;
         }
@@ -6090,7 +5803,7 @@ impl FrameDecoder {
         pwb: isize,
         list: usize,
     ) -> [MvNeighbor; 3] {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
+        let (w4, h4) = ((Ix(self.mb_w) * 4).0 as isize, (Ix(self.mb_h) * 4).0 as isize);
         let (mvg, refg) = if list == 0 {
             (&self.mv_y, &self.ref_idx_y)
         } else {
@@ -6103,14 +5816,14 @@ impl FrameDecoder {
                 || by >= h4
                 || !self
                     .coded_y
-                    .get((by * w4 + bx) as usize)
+                    .get(by.wrapping_mul(w4).wrapping_add(bx) as usize)
                     .copied()
                     .unwrap_or(false)
                 || !self.nbr_in_slice(bx as usize / 4, by as usize / 4)
             {
                 MvNeighbor::NONE
             } else {
-                let idx = (by * w4 + bx) as usize;
+                let idx = by.wrapping_mul(w4).wrapping_add(bx) as usize;
                 match (mvg.get(idx), refg.get(idx)) {
                     (Some(&m), Some(&r)) => MvNeighbor {
                         available: true,
@@ -6121,11 +5834,13 @@ impl FrameDecoder {
                 }
             }
         };
-        let a = get(pbx - 1, pby);
-        let b = get(pbx, pby - 1);
-        let mut c = get(pbx + pwb, pby - 1);
+        // Block positions of one picture, at most one outside it: nothing wraps.
+        let (left, up) = (pbx.wrapping_sub(1), pby.wrapping_sub(1));
+        let a = get(left, pby);
+        let b = get(pbx, up);
+        let mut c = get(pbx.wrapping_add(pwb), up);
         if !c.available {
-            c = get(pbx - 1, pby - 1);
+            c = get(left, up);
         }
         [a, b, c]
     }
@@ -6163,7 +5878,7 @@ impl FrameDecoder {
             let Some(col) = self.refs1.first() else {
                 return false;
             };
-            let idx = by * self.col_w4 + bx;
+            let idx = (Ix(by) * self.col_w4 + bx).0;
             let (cref, cmv) = match col.ref_idx.get(idx) {
                 Some(&r0) if r0 >= 0 => match col.mv.get(idx) {
                     Some(&m) => (r0, m),
@@ -6175,7 +5890,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         self.col_zero_slow(bx, by)
     }
@@ -6206,7 +5921,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         let Some(col) = self.refs1.first() else {
             return false;
@@ -6230,7 +5945,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         if col.long_term || col.w4 == 0 {
             return false;
@@ -6250,7 +5965,7 @@ impl FrameDecoder {
             },
             None => return false,
         };
-        cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1
+        cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1)
     }
 
     /// Implicit bi-prediction weights `(w0, w1)` from POC distances (spec
@@ -6267,7 +5982,11 @@ impl FrameDecoder {
         // (refi0, refi1) pair of the slice's lists; a lookup outside that table
         // (lists changed since, or an index past a list) computes as before.
         let (i, j) = (refi0 as usize, refi1 as usize);
-        let (n0, n1) = (self.refs.len(), self.refs1.len());
+        // H-05: a reference list holds at most 32 entries (7.4.3: at most 32
+        // active refs), so the bounded lengths make `n0 * n1` and `i * n1 + j`
+        // provably overflow-free. Were a list ever longer, the table-size test
+        // fails and the exact derivation below runs instead.
+        let (n0, n1) = (self.refs.len().min(32), self.refs1.len().min(32));
         if i < n0 && j < n1 && self.iw_tab.len() == n0 * n1 {
             if let Some(&(w0, w1)) = self.iw_tab.get(i * n1 + j) {
                 return (w0 != i16::MIN).then_some((w0 as i32, w1 as i32));
@@ -6306,7 +6025,7 @@ impl FrameDecoder {
             return None;
         };
         let td = (r1.pic_poc() - r0.pic_poc()).clamp(-128, 127);
-        let tb = (self.cur_poc - r0.pic_poc()).clamp(-128, 127);
+        let tb = self.cur_poc.wrapping_sub(r0.pic_poc()).clamp(-128, 127);
         if td == 0 || r0.long_term || r1.long_term {
             return None; // 32:32 → identical to the average
         }
@@ -6319,11 +6038,11 @@ impl FrameDecoder {
         Some((64 - w1, w1))
     }
 
-    /// Motion-compensates a region with the given per-list refs/MVs. Bi-prediction
-    /// is the simple `(a+b+1)>>1` average, or POC-weighted when implicit weighting
-    /// (idc 2) is active. Writes into `pred_y`/`c_pred`.
+    /// Predicts one B region into the picture from the given per-list refs/MVs.
+    /// Bi-prediction is the `(a+b+1)>>1` average, or POC-weighted when implicit
+    /// weighting (idc 2) is active.
     fn b_mc(
-        &self,
+        &mut self,
         mb_x: usize,
         mb_y: usize,
         px: usize,
@@ -6334,484 +6053,25 @@ impl FrameDecoder {
         mv0: (i32, i32),
         refi1: i32,
         mv1: (i32, i32),
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
     ) {
-        let _gb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBMc);
-        // Malformed-stream armor, mirroring the P path: now that B slices actually
-        // PARSE ref_idx (they used to be hardcoded to 0), a mutated stream can hand
-        // us an index past the end of either list. Clamp rather than panic — the
-        // crate is `forbid(unsafe_code)` and fuzz-gated to never panic, and a
-        // wrong picture on garbage input carries no conformance duty.
-        let refi0 = if refi0 >= 0 {
-            (refi0 as usize).min(self.refs.len().saturating_sub(1)) as i32
-        } else {
-            -1
-        };
-        let refi1 = if refi1 >= 0 {
-            (refi1 as usize).min(self.refs1.len().saturating_sub(1)) as i32
-        } else {
-            -1
-        };
-        if (refi0 >= 0 && self.refs.is_empty()) || (refi1 >= 0 && self.refs1.is_empty()) {
-            return;
-        }
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
+        // Malformed-stream armor, as in `b_region`: an index past the end of its list
+        // reads as the last picture. Here because the weights are looked up by index.
+        let clamp = |i: i32, n: usize| if i >= 0 { i.min((n as i32).wrapping_sub(1)).max(0) } else { -1 };
+        let refi0 = clamp(refi0, self.refs.len());
+        let refi1 = clamp(refi1, self.refs1.len());
         let weights = {
             let _gw = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBWeights);
             self.implicit_weights(refi0, refi1)
         };
-        // Bi-prediction blend: the weights decision is LOOP-INVARIANT, so every
-        // blend site below matches on `weights` ONCE and runs a branch-free
-        // pixel loop — the unweighted `(p+q+1)>>1` average then autovectorizes
-        // (the per-pixel closure this replaces hid the invariant behind a
-        // capture, and its chroma form was a &dyn call PER PIXEL).
-        // FULL-WIDTH regions (px == 0, rw == 16 — every 16×16/16×8 partition and
-        // most direct regions) occupy contiguous rows of `pred_y`, so MC writes
-        // the destination DIRECTLY: uni-pred needs no staging at all, bi-pred
-        // stages only the second list and blends in place. The staging arrays
-        // (512 B zeroed per call before this) now exist only on the branches
-        // that read them. Same fusion as the P path's mc_rect (WHYS Part 8).
-        let full = px == 0 && rw == 16;
-        if refi0 >= 0
-            && refi1 >= 0
-            && mv0.0 % 4 == 0
-            && mv0.1 % 4 == 0
-            && mv1.0 % 4 == 0
-            && mv1.1 % 4 == 0
-        {
-            edcstat::bump(&edcstat::BMC_BI_FP, 1);
-        }
-        let _gl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBLuma);
-        // (A full-pel bi fast path averaging straight from the two padded planes
-        // was MEASURED a wash, -274k Ir net with three streams up: it fires on
-        // under 10% of calls and its test is paid by all of them.)
-        // One scratch borrow for the whole region — both bi-pred passes included.
-        // The closure yields whether the arm already ran the chroma half (the
-        // bi-pred full-width arm does, to keep its staging alive) — a plain
-        // `return` inside would exit the CLOSURE only and chroma would run twice.
-        let chroma_done =
-            rusty_h264_common::inter::with_mc_scratch(|scr| match (refi0 >= 0, refi1 >= 0, full) {
-                (true, false, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv0.0,
-                        mv0.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    false
-                }
-                (false, true, true) => {
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv1.0,
-                        mv1.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    false
-                }
-                (true, true, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv0.0,
-                        mv0.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    let mut b = [0u8; 256];
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv1.0,
-                        mv1.1,
-                        &mut b[..rw * rh],
-                    );
-                    drop(_gl);
-                    let _gbl =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
-                    // SLICE-then-zip: proving the bounds ONCE lets rustc emit the whole
-                    // 256-byte average as 8 straight-line vpavgb ops (verified in
-                    // isolation, x86-64-v3); the indexed form kept a per-iteration
-                    // bounds check and a loop. A hand AVX2 kernel is refuted — the
-                    // compiler already emits the ideal instruction.
-                    let dst = &mut pred_y[py * 16..py * 16 + rw * rh];
-                    match weights {
-                        None => {
-                            for (d, s) in dst.iter_mut().zip(&b[..rw * rh]) {
-                                *d = ((*d as u16 + *s as u16 + 1) >> 1) as u8;
-                            }
-                        }
-                        Some((w0, w1)) => {
-                            for (d, s) in dst.iter_mut().zip(&b[..rw * rh]) {
-                                *d = wavg(*d, *s, w0, w1);
-                            }
-                        }
-                    }
-                    let _gc =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBChroma);
-                    self.b_mc_chroma(
-                        mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1, c_pred, weights, cch,
-                    );
-                    true
-                }
-                _ => {
-                    // Narrow region — rows are strided in `pred_y`; stage and copy.
-                    // SIZED TO THE ARM (Ir vein V2): a narrow region is at most 8 x
-                    // 16 samples, so 128 bytes each; the zero-init a stack array
-                    // needs is paid on every call, and 256 bytes was twice that.
-                    let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
-                    if refi0 >= 0 {
-                        let Some(rf) = self.refs.get(refi0 as usize) else {
-                            return false;
-                        };
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &rf.luma_guard(rf.ch),
-                            rf.lstride(),
-                            crate::LPAD,
-                            self.cw,
-                            ch,
-                            mb_x * 16 + px,
-                            mb_y * 16 + py,
-                            rw,
-                            rh,
-                            mv0.0,
-                            mv0.1,
-                            &mut a[..rw * rh],
-                        );
-                    }
-                    if refi1 >= 0 {
-                        let Some(rf) = self.refs1.get(refi1 as usize) else {
-                            return false;
-                        };
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &rf.luma_guard(rf.ch),
-                            rf.lstride(),
-                            crate::LPAD,
-                            self.cw,
-                            ch,
-                            mb_x * 16 + px,
-                            mb_y * 16 + py,
-                            rw,
-                            rh,
-                            mv1.0,
-                            mv1.1,
-                            &mut b[..rw * rh],
-                        );
-                    }
-                    drop(_gl);
-                    let _gbl =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
-                    match (refi0 >= 0, refi1 >= 0) {
-                        (true, true) => {
-                            // BLEND THE CONTIGUOUS STAGING, THEN PLACE (Ir vein V2,
-                            // 2026-11-08). Blending row by row ran an 8- or 4-element
-                            // loop per row, too short for the vector loop, so every
-                            // row paid scalar remainder code (~12M Ir on the static
-                            // High stream). `a` and `b` hold the region contiguously,
-                            // so one loop over all `rw * rh` samples vectorises like
-                            // the full-width arm; the blend is element-wise, so
-                            // blending before placing gives the same bytes.
-                            let n = rw * rh;
-                            match weights {
-                                None => {
-                                    for (p, q) in a[..n].iter_mut().zip(&b[..n]) {
-                                        *p = ((*p as u16 + *q as u16 + 1) >> 1) as u8;
-                                    }
-                                }
-                                Some((w0, w1)) => {
-                                    for (p, q) in a[..n].iter_mut().zip(&b[..n]) {
-                                        *p = wavg(*p, *q, w0, w1);
-                                    }
-                                }
-                            }
-                            for dy in 0..rh {
-                                let base = (py + dy) * 16 + px;
-                                pred_y[base..base + rw].copy_from_slice(&a[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                        // NOT routed through `copy_rows` (measured 2026-11-08, Ir vein
-                        // V6): inlining it here cost `b_mc` ~32 Ir on EVERY call
-                        // (+6.5M on the static High stream) for a 1.4M memcpy saving.
-                        (true, false) => {
-                            for dy in 0..rh {
-                                let d = (py + dy) * 16 + px;
-                                pred_y[d..d + rw].copy_from_slice(&a[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                        _ => {
-                            for dy in 0..rh {
-                                let d = (py + dy) * 16 + px;
-                                pred_y[d..d + rw].copy_from_slice(&b[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                    }
-                    false
-                }
-            });
-        if chroma_done {
-            return;
-        }
-        let _gc = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBChroma);
-        self.b_mc_chroma(
-            mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1, c_pred, weights, cch,
+        b_region(
+            &self.refs,
+            &self.refs1,
+            weights,
+            &mut picture!(self),
+            ((Ix(mb_x) * 16 + px).0, (Ix(mb_y) * 16 + py).0, rw, rh),
+            (refi0, mv0),
+            (refi1, mv1),
         );
-    }
-
-    /// Chroma half of `b_mc`, with the same full-width direct-write fusion
-    /// (crw == 8 rows are contiguous in the 8-wide `c_pred` planes).
-    /// Chroma half of `b_mc`. U and V share every piece of MC geometry, so
-    /// each list is ONE `mc_chroma_padded_pair` call (setup + range check paid
-    /// once, kernels unchanged) instead of two per-plane calls — the per-plane
-    /// pixel math is byte-identical to the old per-plane flow.
-    fn b_mc_chroma(
-        &self,
-        mb_x: usize,
-        mb_y: usize,
-        px: usize,
-        py: usize,
-        rw: usize,
-        rh: usize,
-        refi0: i32,
-        mv0: (i32, i32),
-        refi1: i32,
-        mv1: (i32, i32),
-        c_pred: &mut [[u8; 64]; 2],
-        weights: Option<(i32, i32)>,
-        cch: usize,
-    ) {
-        use rusty_h264_common::inter::mc_chroma_padded_pair;
-        let (crx, cry, crw, crh) = (px / 2, py / 2, rw / 2, rh / 2);
-        let full = crx == 0 && crw == 8;
-        let n = crw * crh;
-        // RESOLVE BOTH SLOTS ONCE, then let the match patterns bind them. Every
-        // arm below re-indexed `refs`/`refs1` by a raw `refi` — six checked Vec
-        // indexes across the four arms — although `a0`/`a1` already meant
-        // exactly "this slot is present". Carrying `Option<&RefPic>` instead of
-        // a bool makes "present" and "in range" the same fact.
-        let rf0 = (refi0 >= 0)
-            .then(|| self.refs.get(refi0 as usize))
-            .flatten();
-        let rf1 = (refi1 >= 0)
-            .then(|| self.refs1.get(refi1 as usize))
-            .flatten();
-        let (a0, a1) = (rf0.is_some(), rf1.is_some());
-        let [cu, cv] = c_pred;
-        match (a0, a1, full) {
-            (true, false, true) | (false, true, true) => {
-                let (Some(rf), mv) = (if a0 { rf0 } else { rf1 }, if a0 { mv0 } else { mv1 })
-                else {
-                    return;
-                };
-                let (gu, gv) = (rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
-                mc_chroma_padded_pair(
-                    &gu,
-                    &gv,
-                    rf.cstride(),
-                    crate::CPAD,
-                    self.ccw,
-                    cch,
-                    mb_x * 8,
-                    mb_y * 8 + cry,
-                    crw,
-                    crh,
-                    mv.0,
-                    mv.1,
-                    &mut cu[cry * 8..cry * 8 + n],
-                    &mut cv[cry * 8..cry * 8 + n],
-                );
-            }
-            (true, true, true) => {
-                let (Some(rfa), Some(rfb)) = (rf0, rf1) else {
-                    return;
-                };
-                {
-                    let rf = rfa;
-                    let (gu, gv) = (rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
-                    mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv0.0,
-                        mv0.1,
-                        &mut cu[cry * 8..cry * 8 + n],
-                        &mut cv[cry * 8..cry * 8 + n],
-                    );
-                }
-                let (mut bu, mut bv) = ([0u8; 64], [0u8; 64]);
-                {
-                    let rf = rfb;
-                    let (gu, gv) = (rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
-                    mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv1.0,
-                        mv1.1,
-                        &mut bu[..n],
-                        &mut bv[..n],
-                    );
-                }
-                for (dst, stage) in [(&mut *cu, &bu), (&mut *cv, &bv)] {
-                    let d = &mut dst[cry * 8..cry * 8 + n];
-                    match weights {
-                        None => {
-                            for (o, q) in d.iter_mut().zip(&stage[..n]) {
-                                *o = ((*o as u16 + *q as u16 + 1) >> 1) as u8;
-                            }
-                        }
-                        Some((w0, w1)) => {
-                            // i32, NOT `wavg` (measured: the i16 form on these short
-                            // chroma rows cost `b_mc_chroma` +80M on the static High
-                            // stream; it pays only on the 16-wide luma rows).
-                            for (o, q) in d.iter_mut().zip(&stage[..n]) {
-                                *o = ((*o as i32 * w0 + *q as i32 * w1 + 32) >> 6).clamp(0, 255)
-                                    as u8;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                // Narrow region — rows are strided in the 8-wide pred planes;
-                // stage per list (paired), then copy/blend strided per plane.
-                // Narrow chroma is at most 4 x 8 samples: 32 bytes per staging
-                // buffer, not 64 (every byte here is zeroed per call).
-                let (mut au, mut av, mut bu, mut bv) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
-                if let Some(rf) = rf0 {
-                    let (gu, gv) = (rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
-                    mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8 + crx,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv0.0,
-                        mv0.1,
-                        &mut au[..n],
-                        &mut av[..n],
-                    );
-                }
-                if let Some(rf) = rf1 {
-                    let (gu, gv) = (rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
-                    mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8 + crx,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv1.0,
-                        mv1.1,
-                        &mut bu[..n],
-                        &mut bv[..n],
-                    );
-                }
-                // NOT routed through `copy_rows` (measured 2026-11-08, Ir vein V6):
-                // hoisting the uni-pred copies out of this per-row loop removed
-                // 140k memcpy calls on the static High stream but changed the
-                // codegen of the WHOLE function -- `b_mc_chroma` self +41.4M Ir
-                // (+206 per call), a net +45.5M. Left as it stands.
-                for (dst, sa, sb) in [(&mut *cu, &au, &bu), (&mut *cv, &av, &bv)] {
-                    for dy in 0..crh {
-                        let base = (cry + dy) * 8 + crx;
-                        let d = &mut dst[base..base + crw];
-                        match (a0, a1) {
-                            (true, true) => {
-                                let (pr, qr) =
-                                    (&sa[dy * crw..dy * crw + crw], &sb[dy * crw..dy * crw + crw]);
-                                match weights {
-                                    None => {
-                                        for ((o, pp), q) in d.iter_mut().zip(pr).zip(qr) {
-                                            *o = ((*pp as u16 + *q as u16 + 1) >> 1) as u8;
-                                        }
-                                    }
-                                    Some((w0, w1)) => {
-                                        for ((o, pp), q) in d.iter_mut().zip(pr).zip(qr) {
-                                            *o = ((*pp as i32 * w0 + *q as i32 * w1 + 32) >> 6)
-                                                .clamp(0, 255)
-                                                as u8;
-                                        }
-                                    }
-                                }
-                            }
-                            (true, false) => d.copy_from_slice(&sa[dy * crw..dy * crw + crw]),
-                            _ => d.copy_from_slice(&sb[dy * crw..dy * crw + crw]),
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Commits a region's per-list motion to the 4×4 grids (and marks coded).
@@ -6829,11 +6089,11 @@ impl FrameDecoder {
         mv1: (i32, i32),
     ) {
         let _gs = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBSet);
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         let mv0w = if refi0 >= 0 { mv0 } else { (0, 0) };
         let mv1w = if refi1 >= 0 { mv1 } else { (0, 0) };
-        let by0 = mb_y * 4 + py / 4;
-        let bx0 = mb_x * 4 + px / 4;
+        let by0 = (Ix(mb_y) * 4 + py / 4).0;
+        let bx0 = (Ix(mb_x) * 4 + px / 4).0;
         let (bw, bh) = (rw / 4, rh / 4);
         // CONSTANT-WIDTH ROWS (Ir vein V3, 2026-11-08). With `bw` a runtime value
         // every `fill` below is a variable-length slice, and LLVM lowers each one
@@ -6848,7 +6108,7 @@ impl FrameDecoder {
             refi1 as i8,
             (mv1w.0 as i16, mv1w.1 as i16),
         );
-        let row0 = by0 * w4 + bx0;
+        let row0 = (Ix(by0) * w4 + bx0).0;
         match bw {
             4 => return self.b_set_rows::<4>(row0, w4, bh, v),
             2 => return self.b_set_rows::<2>(row0, w4, bh, v),
@@ -6874,16 +6134,11 @@ impl FrameDecoder {
             m0.fill((mv0w.0 as i16, mv0w.1 as i16));
             r1.fill(refi1 as i8);
             m1.fill((mv1w.0 as i16, mv1w.1 as i16));
-            let (Some(it), Some(cd), Some(md)) = (
-                self.inter_y.get_mut(row..end),
-                self.coded_y.get_mut(row..end),
-                self.modes_y.get_mut(row..end),
-            ) else {
+            let (Some(it), Some(cd)) = (self.inter_y.get_mut(row..end), self.coded_y.get_mut(row..end)) else {
                 continue;
             };
             it.fill(true);
             cd.fill(true);
-            md.fill(2);
         }
     }
 
@@ -6901,7 +6156,7 @@ impl FrameDecoder {
         v: (i8, (i16, i16), i8, (i16, i16)),
     ) {
         for _ in 0..bh {
-            let end = row + N;
+            let end = (Ix(row) + N).0;
             if let (Some(r0), Some(m0), Some(r1), Some(m1)) = (
                 self.ref_idx_y.get_mut(row..end),
                 self.mv_y.get_mut(row..end),
@@ -6912,17 +6167,12 @@ impl FrameDecoder {
                 m0.fill(v.1);
                 r1.fill(v.2);
                 m1.fill(v.3);
-                if let (Some(it), Some(cd), Some(md)) = (
-                    self.inter_y.get_mut(row..end),
-                    self.coded_y.get_mut(row..end),
-                    self.modes_y.get_mut(row..end),
-                ) {
+                if let (Some(it), Some(cd)) = (self.inter_y.get_mut(row..end), self.coded_y.get_mut(row..end)) {
                     it.fill(true);
                     cd.fill(true);
-                    md.fill(2);
                 }
             }
-            row += w4;
+            row = (Ix(row) + w4).0;
         }
     }
 
@@ -6948,12 +6198,12 @@ impl FrameDecoder {
             emit(x, y, w, h);
             return;
         }
-        if h > 1 && uniform(x, y, w, h / 2) && uniform(x, y + h / 2, w, h / 2) {
+        if h > 1 && uniform(x, y, w, h / 2) && uniform(x, (Ix(y) + h / 2).0, w, h / 2) {
             emit(x, y, w, h / 2);
             emit(x, y + h / 2, w, h / 2);
             return;
         }
-        if w > 1 && uniform(x, y, w / 2, h) && uniform(x + w / 2, y, w / 2, h) {
+        if w > 1 && uniform(x, y, w / 2, h) && uniform((Ix(x) + w / 2).0, y, w / 2, h) {
             emit(x, y, w / 2, h);
             emit(x + w / 2, y, w / 2, h);
             return;
@@ -6962,8 +6212,8 @@ impl FrameDecoder {
             (true, true) => {
                 for q in 0..4usize {
                     Self::coalesce_region(
-                        x + (q % 2) * (w / 2),
-                        y + (q / 2) * (h / 2),
+                        (Ix(x) + Ix(q % 2) * (w / 2)).0,
+                        (Ix(y) + Ix(q / 2) * (h / 2)).0,
                         w / 2,
                         h / 2,
                         uniform,
@@ -6991,14 +6241,12 @@ impl FrameDecoder {
         py: usize,
         rw: usize,
         rh: usize,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
     ) {
         if !self.direct_spatial {
-            return self.decode_b_direct_temporal(mb_x, mb_y, px, py, rw, rh, pred_y, c_pred);
+            return self.decode_b_direct_temporal(mb_x, mb_y, px, py, rw, rh);
         }
         let (n0, n1) = self.b_direct_nbrs(mb_x, mb_y);
-        self.decode_b_direct_n(mb_x, mb_y, px, py, rw, rh, pred_y, c_pred, n0, n1);
+        self.decode_b_direct_n(mb_x, mb_y, px, py, rw, rh, n0, n1);
     }
 
     /// Spec §8.4.1.2.2: the spatial-direct reference indices (min positive over
@@ -7048,8 +6296,6 @@ impl FrameDecoder {
         py: usize,
         rw: usize,
         rh: usize,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
         n0: [MvNeighbor; 3],
         n1: [MvNeighbor; 3],
     ) {
@@ -7061,7 +6307,7 @@ impl FrameDecoder {
         let gd = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBDeriv);
         let derived = Self::b_direct_refs_mvs(&n0, &n1);
         drop(gd);
-        self.b_direct_region(mb_x, mb_y, px, py, rw, rh, pred_y, c_pred, derived);
+        self.b_direct_region(mb_x, mb_y, px, py, rw, rh, derived);
     }
 
     /// The post-derivation half of spatial direct: czg probing (gated), region
@@ -7076,8 +6322,6 @@ impl FrameDecoder {
         py: usize,
         rw: usize,
         rh: usize,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
         derived: (i32, i32, (i32, i32), (i32, i32), bool),
     ) {
         let (refi0, refi1, mv0, mv1, direct_zero) = derived;
@@ -7087,10 +6331,15 @@ impl FrameDecoder {
         // cz coalesce into one wider `b_mc`, BIT-IDENTICAL. A 16×16 direct MB paid
         // 16 bi-pred b_mc calls (~96 MC kernel entries) before this; typically 1 now.
         let (bx0, by0, bw, bh) = (px / 4, py / 4, rw / 4, rh / 4);
-        // MASKED at every use below. The loop bounds are the region's `bw`/`bh` in
-        // 4x4 units, which are always <= 4 for a macroblock but are RUNTIME values,
-        // so none of the eight indexes into this fixed 4x4 grid was provable.
-        let mut czg = [[false; 4]; 4]; // region-local, [dy][dx]
+        // colZeroFlag of the region's blocks, bit `dy * 4 + dx`; a rectangle of them is a
+        // mask, so "all the same" is two compares.
+        let block = |x: usize, y: usize| ((y & 3) << 2 | (x & 3)) as u32;
+        let area = |x: usize, y: usize, w: usize, h: usize| -> u16 {
+            let rows = 0x1111u32 & ((1u32 << ((h & 7) * 4)) - 1);
+            // `w` ones in each of `h` rows of four.
+            ((rows << (w & 7)).wrapping_sub(rows) << block(x, y)) as u16
+        };
+        let mut czg = 0u16;
                                        // colZeroFlag can only change a list whose ref is 0 AND whose predicted
                                        // MV is nonzero (it zeroes MVs; zeroing (0,0) is a no-op). When neither
                                        // list qualifies, skip the probing entirely: czg stays false, the
@@ -7098,54 +6347,41 @@ impl FrameDecoder {
                                        // is FEWER b_mc calls where the old czg would have split rects with
                                        // equal values (tiles of the same math, byte-identical).
         let cz_matters = (refi0 == 0 && mv0 != (0, 0)) || (refi1 == 0 && mv1 != (0, 0));
-        // Uniformity is KNOWN after the probe fill — when every probe agreed,
-        // the 16-bool coalesce scan and its recursion are skipped outright.
-        let mut cz_mixed = false;
         if cz_matters && !direct_zero && self.direct_8x8_inference {
             // Under direct_8x8_inference every 4×4 in an 8×8 shares one colZeroFlag
             // (col_block collapses to the MB-corner). Probe once per 8×8 — same
             // czg, fewer wait_motion_ready / meta locks on the live-ref path.
-            let mut oy = 0usize;
-            while oy < bh {
-                let h = (bh - oy).min(2);
-                let mut ox = 0usize;
-                while ox < bw {
-                    let w = (bw - ox).min(2);
-                    let (colx, coly) = self.col_block(bx0 + ox, by0 + oy);
-                    let cz = self.col_zero(mb_x * 4 + colx, mb_y * 4 + coly);
-                    cz_mixed |= cz != czg[0][0] && !(ox == 0 && oy == 0);
-                    for dy in oy..oy + h {
-                        for dx in ox..ox + w {
-                            czg[dy & 3][dx & 3] = cz;
-                        }
+            for oy in (0..bh).step_by(2) {
+                for ox in (0..bw).step_by(2) {
+                    let (colx, coly) = self.col_block((Ix(bx0) + ox).0, (Ix(by0) + oy).0);
+                    if self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0) {
+                        czg |= 0x33 << block(ox, oy);
                     }
-                    ox += w;
                 }
-                oy += h;
             }
         } else if cz_matters && !direct_zero {
             for dy in 0..bh {
                 for dx in 0..bw {
-                    let (colx, coly) = self.col_block(bx0 + dx, by0 + dy);
-                    let cz = self.col_zero(mb_x * 4 + colx, mb_y * 4 + coly);
-                    cz_mixed |= cz != czg[0][0] && !(dx == 0 && dy == 0);
-                    czg[dy & 3][dx & 3] = cz;
+                    let (colx, coly) = self.col_block((Ix(bx0) + dx).0, (Ix(by0) + dy).0);
+                    if self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0) {
+                        czg |= 1 << block(dx, dy);
+                    }
                 }
             }
         }
+        let uniform = |x: usize, y: usize, w: usize, h: usize| -> bool {
+            let a = area(x, y, w, h);
+            czg & a == 0 || czg & a == a
+        };
         let mut rects: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
         let mut n = 0usize;
-        if !cz_mixed {
+        if uniform(0, 0, bw, bh) {
             rects[0] = (0, 0, bw, bh);
             n = 1;
         } else {
-            let uniform = |x: usize, y: usize, w: usize, h: usize| -> bool {
-                let t = czg[y & 3][x & 3];
-                (y..y + h).all(|dy| (x..x + w).all(|dx| czg[dy & 3][dx & 3] == t))
-            };
             Self::coalesce_region(0, 0, bw, bh, &uniform, &mut |x, y, w, h| {
                 rects[n & 15] = (x, y, w, h);
-                n += 1;
+                n = (Ix(n) + 1).0;
             });
         }
         let recording = self.edc_regions.is_some();
@@ -7160,10 +6396,10 @@ impl FrameDecoder {
                 // motion planes to establish. Record it and the derivation skips
                 // that kernel. Asserted against the kernel on the whole corpus by
                 // bench/verify_hint_sweep.sh.
-                if let Some(p) = self.mb_umot.get_mut(mb_y * self.mb_w + mb_x) {
+                if let Some(p) = self.mb_umot.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
                     *p = true;
                 }
-                let cz = czg[0][0];
+                let cz = czg & 1 != 0;
                 let m0 = if refi0 == 0 && cz { (0, 0) } else { mv0 };
                 let m1 = if refi1 == 0 && cz { (0, 0) } else { mv1 };
                 let (a0, a1) = (refi0 >= 0, refi1 >= 0);
@@ -7185,17 +6421,17 @@ impl FrameDecoder {
             }
         }
         for &(x, y, w, h) in &rects[..n] {
-            let cz = czg[y & 3][x & 3];
+            let cz = czg >> block(x, y) & 1 != 0;
             let m0 = if refi0 == 0 && cz { (0, 0) } else { mv0 };
             let m1 = if refi1 == 0 && cz { (0, 0) } else { mv1 };
-            let (lx, ly, lw, lh) = ((bx0 + x) * 4, (by0 + y) * 4, w * 4, h * 4);
+            let (lx, ly, lw, lh) = (((Ix(bx0) + x) * 4).0, ((Ix(by0) + y) * 4).0, (Ix(w) * 4).0, (Ix(h) * 4).0);
             if recording {
                 self.b_mc_or_record(
-                    mb_x, mb_y, lx, ly, lw, lh, refi0, m0, refi1, m1, pred_y, c_pred,
+                    mb_x, mb_y, lx, ly, lw, lh, refi0, m0, refi1, m1,
                 );
             } else {
                 self.b_mc(
-                    mb_x, mb_y, lx, ly, lw, lh, refi0, m0, refi1, m1, pred_y, c_pred,
+                    mb_x, mb_y, lx, ly, lw, lh, refi0, m0, refi1, m1,
                 );
             }
             self.b_set_motion(mb_x, mb_y, lx, ly, lw, lh, refi0, m0, refi1, m1);
@@ -7214,8 +6450,6 @@ impl FrameDecoder {
         py: usize,
         rw: usize,
         rh: usize,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
     ) {
         let poc1 = self.refs1.first().map_or(0, |f| f.pic_poc());
         let infer = self.direct_8x8_inference;
@@ -7232,12 +6466,12 @@ impl FrameDecoder {
                 // Co-located 4×4 (the 8×8's MB-corner under inference) — shared with
                 // the spatial path's colZeroFlag, which must map identically.
                 let (colx, coly) = self.col_block(sx / 4, sy / 4);
-                let mb = mb_y * self.mb_w + mb_x;
+                let mb = (Ix(mb_y) * self.mb_w + mb_x).0;
                 let (mvcol, refpoc) = {
                     let Some(col) = self.refs1.first() else {
                         return;
                     };
-                    let at = |w4: usize| (mb_y * 4 + coly) * w4 + (mb_x * 4 + colx);
+                    let at = |w4: usize| ((Ix(mb_y) * 4 + coly) * w4 + (Ix(mb_x) * 4 + colx)).0;
                     let found = if let Some(live) = col.live.as_ref() {
                         col.wait_motion_ready();
                         let m = live.meta.read_pf();
@@ -7266,18 +6500,20 @@ impl FrameDecoder {
                 else {
                     return;
                 };
-                let td = (poc1 - poc0).clamp(-128, 127);
-                let tb = (self.cur_poc - poc0).clamp(-128, 127);
+                let td = poc1.wrapping_sub(poc0).clamp(-128, 127);
+                let tb = self.cur_poc.wrapping_sub(poc0).clamp(-128, 127);
                 let (mv0, mv1) = if td == 0 || r0.long_term {
                     ((i32::from(mvc.0), i32::from(mvc.1)), (0, 0))
                 } else {
                     let tx = tx_for_td(td);
-                    let dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
-                    let m0 = ((dsf * i32::from(mvc.0) + 128) >> 8, (dsf * i32::from(mvc.1) + 128) >> 8);
-                    (m0, (m0.0 - i32::from(mvc.0), m0.1 - i32::from(mvc.1)))
+                    let dsf = (tb.wrapping_mul(tx).wrapping_add(32) >> 6).clamp(-1024, 1023);
+                    // 11 bits times 16.
+                    let scale = |v: i16| dsf.wrapping_mul(i32::from(v)).wrapping_add(128) >> 8;
+                    let m0 = (scale(mvc.0), scale(mvc.1));
+                    (m0, (m0.0.wrapping_sub(i32::from(mvc.0)), m0.1.wrapping_sub(i32::from(mvc.1))))
                 };
                 self.b_mc_or_record(
-                    mb_x, mb_y, sx, sy, step, step, refi0, mv0, 0, mv1, pred_y, c_pred,
+                    mb_x, mb_y, sx, sy, step, step, refi0, mv0, 0, mv1,
                 );
                 self.b_set_motion(mb_x, mb_y, sx, sy, step, step, refi0, mv0, 0, mv1);
                 sx += step;
@@ -7321,11 +6557,11 @@ impl FrameDecoder {
         // This is the class the B-skip band path carries, and on a talking-head
         // stream it is the LARGE one: FourPeople routes 404,755 macroblocks
         // through here against 24,525 through the direct-region marking.
-        if let Some(p) = self.mb_umot.get_mut(mb_y * self.mb_w + mb_x) {
+        if let Some(p) = self.mb_umot.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
             *p = true;
         }
         match self.bzspan {
-            Some((row, x0, ref mut n, k)) if row == mb_y && x0 + *n == mb_x && k == kind => *n += 1,
+            Some((row, x0, ref mut n, k)) if row == mb_y && (Ix(x0) + *n).0 == mb_x && k == kind => *n = (Ix(*n) + 1).0,
             _ => {
                 self.bz_flush();
                 self.bzspan = Some((mb_y, mb_x, 1, kind));
@@ -7371,7 +6607,7 @@ impl FrameDecoder {
             }
         };
         let w4 = self.mb_w * 4;
-        let (b0, len) = (x0 * 4, n * 4);
+        let (b0, len) = ((Ix(x0) * 4).0, (Ix(n) * 4).0);
         let g = (
             g_r0 as i8,
             (g_m0.0 as i16, g_m0.1 as i16),
@@ -7383,7 +6619,7 @@ impl FrameDecoder {
         // the span length. A span of 1-4 macroblocks fills 4-16 cells per row, a
         // few stores at a constant width; longer spans keep the call, where the
         // libc kernel earns its entry cost.
-        let a0 = row * 4 * w4 + b0;
+        let a0 = (Ix(row) * 4 * w4 + b0).0;
         match n {
             1 => self.bz_fill_rows::<4>(a0, w4, g),
             2 => self.bz_fill_rows::<8>(a0, w4, g),
@@ -7391,14 +6627,13 @@ impl FrameDecoder {
             4 => self.bz_fill_rows::<16>(a0, w4, g),
             _ => {
                 for dy in 0..4 {
-                    let a = (row * 4 + dy) * w4 + b0;
-                    self.ref_idx_y[a..a + len].fill(g.0);
+                    let a = ((Ix(row) * 4 + dy) * w4 + b0).0;
+                    self.ref_idx_y[a..][..len].fill(g.0);
                     self.mv_y[a..a + len].fill(g.1);
                     self.ref_idx1[a..a + len].fill(g.2);
                     self.mv1[a..a + len].fill(g.3);
                     self.inter_y[a..a + len].fill(true);
                     self.coded_y[a..a + len].fill(true);
-                    self.modes_y[a..a + len].fill(2);
                     self.nnz_y[a..a + len].fill(0);
                 }
             }
@@ -7432,14 +6667,13 @@ impl FrameDecoder {
         g: (i8, (i16, i16), i8, (i16, i16)),
     ) {
         for dy in 0..4 {
-            let a = a0 + dy * w4;
-            self.ref_idx_y[a..a + L].fill(g.0);
+            let a = (Ix(a0) + Ix(dy) * w4).0;
+            self.ref_idx_y[a..][..L].fill(g.0);
             self.mv_y[a..a + L].fill(g.1);
             self.ref_idx1[a..a + L].fill(g.2);
             self.mv1[a..a + L].fill(g.3);
             self.inter_y[a..a + L].fill(true);
             self.coded_y[a..a + L].fill(true);
-            self.modes_y[a..a + L].fill(2);
             self.nnz_y[a..a + L].fill(0);
         }
     }
@@ -7448,12 +6682,11 @@ impl FrameDecoder {
     #[inline(always)]
     fn pz_fill_rows<const L: usize>(&mut self, a0: usize, w4: usize) {
         for dy in 0..4 {
-            let a = a0 + dy * w4;
-            self.mv_y[a..a + L].fill((0, 0));
+            let a = (Ix(a0) + Ix(dy) * w4).0;
+            self.mv_y[a..][..L].fill((0, 0));
             self.inter_y[a..a + L].fill(true);
             self.ref_idx_y[a..a + L].fill(0);
             self.coded_y[a..a + L].fill(true);
-            self.modes_y[a..a + L].fill(2);
         }
     }
 
@@ -7478,7 +6711,7 @@ impl FrameDecoder {
             let y = row * 16;
             let s0 = (y + crate::LPAD) * l0st + crate::LPAD + x0 * 16;
             let s1 = (y + crate::LPAD) * l1st + crate::LPAD + x0 * 16;
-            let d = y * self.cw + x0 * 16;
+            let d = (Ix(y) * self.cw + Ix(x0) * 16).0;
             rusty_h264_common::inter::avg_block_into(
                 &ly0[s0..],
                 l0st,
@@ -7545,13 +6778,13 @@ impl FrameDecoder {
             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
             let ly = rf.luma_guard(rf.ch);
             for r in 0..16 {
-                let y = (row * 16 + r) as isize + dy;
+                let y = (Ix(row) * 16 + r).0 as isize + dy;
                 let src = ((y + crate::LPAD as isize) * lst as isize
                     + crate::LPAD as isize
                     + x0 as isize * 16
                     + dx) as usize;
-                let d = (row * 16 + r) * self.cw + x0 * 16;
-                self.rec_y[d..d + w].copy_from_slice(&ly[src..src + w]);
+                let d = ((Ix(row) * 16 + r) * self.cw + Ix(x0) * 16).0;
+                self.rec_y[d..][..w].copy_from_slice(&ly[src..][..w]);
             }
         }
         let cst = rf.cstride();
@@ -7565,13 +6798,13 @@ impl FrameDecoder {
                 &mut self.rec_v
             };
             for r in 0..8 {
-                let y = (row * 8 + r) as isize + cdy;
+                let y = (Ix(row) * 8 + r).0 as isize + cdy;
                 let src = ((y + crate::CPAD as isize) * cst as isize
                     + crate::CPAD as isize
                     + x0 as isize * 8
                     + cdx) as usize;
-                let d = (row * 8 + r) * self.ccw + x0 * 8;
-                plane[d..d + wc].copy_from_slice(&rc[src..src + wc]);
+                let d = ((Ix(row) * 8 + r) * self.ccw + Ix(x0) * 8).0;
+                plane[d..][..wc].copy_from_slice(&rc[src..][..wc]);
             }
         }
     }
@@ -7703,8 +6936,8 @@ impl FrameDecoder {
     #[inline]
     fn pz_push(&mut self, mb_x: usize, mb_y: usize, recon: bool) {
         match self.pzspan {
-            Some((row, x0, ref mut n, r)) if row == mb_y && x0 + *n == mb_x && r == recon => {
-                *n += 1
+            Some((row, x0, ref mut n, r)) if row == mb_y && (Ix(x0) + *n).0 == mb_x && r == recon => {
+                *n = (Ix(*n) + 1).0
             }
             _ => {
                 self.pz_flush();
@@ -7730,10 +6963,10 @@ impl FrameDecoder {
         };
         edcstat::bump(&edcstat::PZ_SPANS, 1);
         edcstat::bump(&edcstat::PZ_SPAN_MBS, n as u64);
-        let w4 = self.mb_w * 4;
-        let (b0, len) = (x0 * 4, n * 4);
+        let w4 = (Ix(self.mb_w) * 4).0;
+        let (b0, len) = ((Ix(x0) * 4).0, (Ix(n) * 4).0);
         // Short spans at a literal width, as in `bz_flush_slow` (Ir vein V3).
-        let a0 = row * 4 * w4 + b0;
+        let a0 = (Ix(row) * 4 * w4 + b0).0;
         match n {
             1 => self.pz_fill_rows::<4>(a0, w4),
             2 => self.pz_fill_rows::<8>(a0, w4),
@@ -7741,16 +6974,15 @@ impl FrameDecoder {
             4 => self.pz_fill_rows::<16>(a0, w4),
             _ => {
                 for dy in 0..4 {
-                    let a = (row * 4 + dy) * w4 + b0;
-                    self.mv_y[a..a + len].fill((0, 0));
+                    let a = ((Ix(row) * 4 + dy) * w4 + b0).0;
+                    self.mv_y[a..][..len].fill((0, 0));
                     self.inter_y[a..a + len].fill(true);
                     self.ref_idx_y[a..a + len].fill(0);
                     self.coded_y[a..a + len].fill(true);
-                    self.modes_y[a..a + len].fill(2);
                 }
             }
         }
-        self.mb_kind[row * self.mb_w + x0..row * self.mb_w + x0 + n]
+        self.mb_kind[(Ix(row) * self.mb_w + x0).0..(Ix(row) * self.mb_w + x0 + n).0]
             .fill(rusty_h264_common::deblock::MB_KIND_SKIP);
         if recon {
             // The recon deferred with the commit: one band copy from ref[0]
@@ -7777,7 +7009,7 @@ impl FrameDecoder {
             return false;
         }
         let mbw = self.mb_w;
-        let addr = mb_y * mbw + mb_x;
+        let addr = (Ix(mb_y) * mbw + mb_x).0;
         // ONE slice that ENDS at `addr` proves all three neighbour reads. Each
         // was a separate check against the whole `bzero` grid even though every
         // index is strictly below `addr` (the guards above establish that), and
@@ -7791,9 +7023,9 @@ impl FrameDecoder {
         let up = addr.wrapping_sub(mbw);
         if !(mb_x > 0
             && mb_y > 0
-            && mb_x + 1 < mbw
+            && (Ix(mb_x) + 1).0 < mbw
             && up >= self.slice_first_mb
-            && self.bzero.get(addr - 1).copied().unwrap_or(false)
+            && self.bzero.get((Ix(addr) - 1).0).copied().unwrap_or(false)
             && self.bzero.get(up).copied().unwrap_or(false)
             && self.bzero.get(up + 1).copied().unwrap_or(false))
         {
@@ -7803,7 +7035,7 @@ impl FrameDecoder {
         if !(wgt.is_none() || wgt == Some((32, 32))) {
             return false;
         }
-        self.route_skip_mbs += 1;
+        self.route_skip_mbs = self.route_skip_mbs.wrapping_add(1);
         edcstat::bump(&edcstat::BSKB_FORCED, 1);
         let _sg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::BSkipHot);
         edcstat::bump(&edcstat::BSKB_FAST, 1);
@@ -7819,18 +7051,16 @@ impl FrameDecoder {
     /// Shared by the three sites in decode_b_skip that had it open-coded.
     #[inline]
     fn clear_mb_nnz(&mut self, mb_x: usize, mb_y: usize, w4: usize) {
-        let mut a = (mb_y * 4) * w4 + mb_x * 4;
+        let mut a = ((Ix(mb_y) * 4) * w4 + Ix(mb_x) * 4).0;
         for _ in 0..4 {
-            self.nnz_y[a..a + 4].fill(0);
-            a += w4;
+            self.nnz_y[a..][..4].fill(0);
+            a = (Ix(a) + w4).0;
         }
     }
 
     /// The B_Skip SLOW half: full spatial-direct recon plus the zero-residual
-    /// plane copy. Split out so `pred_y`/`c_pred` (384 B) are built ONLY when a
-    /// macroblock actually reaches it — the zero-bi / zero-uni / full-pel fast
-    /// paths in decode_b_skip all return before this, and on LIGHT streams they
-    /// take 90%+ of the calls.
+    /// bookkeeping. The zero-bi / zero-uni / full-pel fast paths in decode_b_skip
+    /// all return before this, and on LIGHT streams they take 90%+ of the calls.
     fn b_skip_slow(
         &mut self,
         mb_x: usize,
@@ -7838,16 +7068,14 @@ impl FrameDecoder {
         nbrs: Option<([MvNeighbor; 3], [MvNeighbor; 3])>,
         w4: usize,
     ) -> Result<(), MbError> {
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
         match nbrs {
             // Reuses the already-probed neighbours — the grid walk is the
             // expensive half of the derivation and paying it twice leaned on
             // fall-through-heavy streams (stockholm).
             Some((n0, n1)) => {
-                self.decode_b_direct_n(mb_x, mb_y, 0, 0, 16, 16, &mut pred_y, &mut c_pred, n0, n1)
+                self.decode_b_direct_n(mb_x, mb_y, 0, 0, 16, 16, n0, n1)
             }
-            None => self.decode_b_direct(mb_x, mb_y, 0, 0, 16, 16, &mut pred_y, &mut c_pred),
+            None => self.decode_b_direct(mb_x, mb_y, 0, 0, 16, 16),
         }
         if let Some(regions) = self.edc_regions.take() {
             // nnz clears are PARSE state; the pixel copy is the worker's.
@@ -7860,26 +7088,7 @@ impl FrameDecoder {
             });
             return Ok(());
         }
-        // Zero residual: the prediction IS the reconstruction — copy it row-wise,
-        // stepping the destination by the stride rather than multiplying per row.
-        let mut d = (mb_y * 16) * self.cw + mb_x * 16;
-        for dy in 0..16 {
-            self.rec_y[d..d + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
-            d += self.cw;
-        }
-        let (ccw, cx0) = (self.ccw, mb_x * 8);
-        for c in 0..2 {
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            let mut d = (mb_y * 8) * ccw + cx0;
-            for dy in 0..8 {
-                plane[d..d + 8].copy_from_slice(&c_pred[c][dy * 8..dy * 8 + 8]);
-                d += ccw;
-            }
-        }
+        // Zero residual: the prediction, already in the picture, IS the reconstruction.
         // nnz stays 0 (no residual) — clear the grids for neighbour context.
         self.clear_mb_nnz(mb_x, mb_y, w4);
         Ok(())
@@ -7887,7 +7096,7 @@ impl FrameDecoder {
 
     fn decode_b_skip(&mut self, mb_x: usize, mb_y: usize) -> Result<(), MbError> {
         let _sg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::BSkipCold);
-        self.route_skip_mbs += 1;
+        self.route_skip_mbs = self.route_skip_mbs.wrapping_add(1);
         self.wait_refs_for_mb(mb_y);
         // Each list length read ONCE: the emptiness test and every later
         // `len() - 1` clamp (six reads in all) come from these two.
@@ -7897,8 +7106,8 @@ impl FrameDecoder {
         }
         let (lref0, lref1) = (nref0 - 1, nref1 - 1);
         let mbw = self.mb_w;
-        let addr = mb_y * mbw + mb_x;
-        let w4 = mbw * 4;
+        let addr = (Ix(mb_y) * mbw + mb_x).0;
+        let w4 = (Ix(mbw) * 4).0;
         // ZERO-BI FAST PATH: when spatial direct derives (0,0)/(0,0) bi motion,
         // colZeroFlag is IRRELEVANT (it only zeroes MVs that are already zero),
         // so the colocated probing, region split, b_mc staging and the pred
@@ -7907,7 +7116,6 @@ impl FrameDecoder {
         // only IMPLICIT weights, so `None` or (32,32) (both exactly
         // (a+b+1)>>1) is the whole identity condition. FourPeople-class LIGHT
         // streams put 90%+ of their B_Skips here (BSK_ZBI counter).
-        // pred_y / c_pred now live in `b_skip_slow` — see there.
         if self.direct_spatial && self.edc_tx.is_none() && !no_bskipfast() {
             // (The FORCED zero-bi run continuation lives in b_skip_hot, inlined
             // at the loop call sites — this cold body only sees non-forced MBs.)
@@ -7916,7 +7124,7 @@ impl FrameDecoder {
             // span KIND — synthesize them instead of flushing, for EVERY kind
             // (the same mapping bz_flush writes).
             let patch = match self.bzspan {
-                Some((r, x0, n, k)) if r == mb_y && x0 + n == mb_x => Some(k),
+                Some((r, x0, n, k)) if r == mb_y && (Ix(x0) + n).0 == mb_x => Some(k),
                 _ => None,
             };
             if patch.is_none() {
@@ -8052,8 +7260,8 @@ impl FrameDecoder {
                         edcstat::bump(&edcstat::BSKB_FP, 1);
                         return Ok(());
                     }
-                    let ok = wgt_ok && self.recon_b_skip_fp(mb_x, mb_y, or0, or1, m0, m1);
-                    if ok {
+                    if wgt_ok {
+                        self.recon_b_skip_fp(mb_x, mb_y, or0, or1, m0, m1);
                         edcstat::bump(&edcstat::BSKB_FP, 1);
                         self.b_set_motion(mb_x, mb_y, 0, 0, 16, 16, refi0, m0, refi1, m1);
                         self.clear_mb_nnz(mb_x, mb_y, w4);
@@ -8095,20 +7303,18 @@ impl FrameDecoder {
         if self.refs.is_empty() || self.refs1.is_empty() {
             return Err(MbError::Unsupported("B without references"));
         }
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
 
         if mb_type == 0 {
             // B_Direct_16x16 — 8×8 transform allowed only with direct_8x8_inference.
             // FORCED derivation via the zero-bi bitmap (CAVLC parity with the
             // CABAC direct arm): gather + rid/median skipped, chains extended.
-            let addr_f = mb_y * self.mb_w + mb_x;
+            let addr_f = (Ix(mb_y) * self.mb_w + mb_x).0;
             let forced = self.direct_spatial
                 && self.edc_tx.is_none()
                 && mb_x > 0
                 && mb_y > 0
-                && mb_x + 1 < self.mb_w
-                && addr_f - self.mb_w >= self.slice_first_mb
+                && (Ix(mb_x) + 1).0 < self.mb_w
+                && (Ix(addr_f) - self.mb_w).0 >= self.slice_first_mb
                 && self.bzero.get(addr_f - 1).copied().unwrap_or(false)
                 && self
                     .bzero
@@ -8128,22 +7334,18 @@ impl FrameDecoder {
                     0,
                     16,
                     16,
-                    &mut pred_y,
-                    &mut c_pred,
                     (0, 0, (0, 0), (0, 0), false),
                 );
                 if let Some(b) = self.bzero.get_mut(addr_f) {
                     *b = true;
                 }
             } else {
-                self.decode_b_direct(mb_x, mb_y, 0, 0, 16, 16, &mut pred_y, &mut c_pred);
+                self.decode_b_direct(mb_x, mb_y, 0, 0, 16, 16);
             }
             return self.inter_finish(
                 r,
                 mb_x,
                 mb_y,
-                &pred_y,
-                &c_pred,
                 self.direct_8x8_inference,
                 false,
             );
@@ -8157,7 +7359,7 @@ impl FrameDecoder {
         // Single 16x16 partition => one motion set for all sixteen blocks in both
         // lists; see the CABAC twin of this marking.
         if mvmode == 0 {
-            if let Some(p) = self.mb_umot.get_mut(mb_y * self.mb_w + mb_x) {
+            if let Some(p) = self.mb_umot.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
                 *p = true;
             }
         }
@@ -8186,14 +7388,14 @@ impl FrameDecoder {
         }
         // Per partition: predict + commit each list's MV, then motion-compensate.
         for (p, &(rx, ry, rw, rh)) in layout.iter().enumerate() {
-            let (pbx, pby) = ((mb_x * 4 + rx / 4) as isize, (mb_y * 4 + ry / 4) as isize);
+            let (pbx, pby) = ((Ix(mb_x) * 4 + rx / 4).0 as isize, (Ix(mb_y) * 4 + ry / 4).0 as isize);
             let pwb = (rw / 4) as isize;
             let mut mv = [(0i32, 0i32); 2];
             for list in 0..2 {
                 if refi[p][list] >= 0 {
                     let n = self.mv_neighbors_list(pbx, pby, pwb, list);
                     let pmv = predict_partition_mv(mvmode, p, n[0], n[1], n[2], refi[p][list]);
-                    mv[list] = (pmv.0 + mvd[p][list].0, pmv.1 + mvd[p][list].1);
+                    mv[list] = mv_sum(pmv, mvd[p][list]);
                 }
             }
             self.b_set_motion(
@@ -8228,11 +7430,9 @@ impl FrameDecoder {
                 mv[0],
                 refi[p & 3][1],
                 mv[1],
-                &mut pred_y,
-                &mut c_pred,
             );
         }
-        self.inter_finish(r, mb_x, mb_y, &pred_y, &c_pred, true, false)
+        self.inter_finish(r, mb_x, mb_y, true, false)
     }
 
     /// Reconstructs a `B_8x8` macroblock: four 8×8 sub-macroblock partitions, each
@@ -8246,8 +7446,6 @@ impl FrameDecoder {
             }
             *s = v;
         }
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
         // ref_idx for all 8×8 partitions (L0 batch, then L1 batch), for the
         // non-direct sub-partitions.
         let mut refi = [[-1i32; 2]; 4];
@@ -8300,7 +7498,7 @@ impl FrameDecoder {
         };
         let (mut i0, mut i1) = (0usize, 0usize);
         for (p, &st) in sub.iter().enumerate() {
-            let (b8x, b8y) = ((p % 2) * 8, (p / 2) * 8);
+            let (b8x, b8y) = ((Ix(p % 2) * 8).0, (Ix(p / 2) * 8).0);
             if st == 0 {
                 match hoisted {
                     Some((n0, n1)) => self.decode_b_direct_n(
@@ -8310,35 +7508,33 @@ impl FrameDecoder {
                         b8y,
                         8,
                         8,
-                        &mut pred_y,
-                        &mut c_pred,
                         n0,
                         n1,
                     ),
                     None => {
-                        self.decode_b_direct(mb_x, mb_y, b8x, b8y, 8, 8, &mut pred_y, &mut c_pred)
+                        self.decode_b_direct(mb_x, mb_y, b8x, b8y, 8, 8)
                     }
                 }
                 continue;
             }
             for &(sx, sy, sw, sh) in b_sub_parts(st) {
-                let (px, py) = (b8x + sx, b8y + sy);
-                let (pbx, pby) = ((mb_x * 4 + px / 4) as isize, (mb_y * 4 + py / 4) as isize);
+                let (px, py) = ((Ix(b8x) + sx).0, (Ix(b8y) + sy).0);
+                let (pbx, pby) = ((Ix(mb_x) * 4 + px / 4).0 as isize, (Ix(mb_y) * 4 + py / 4).0 as isize);
                 let pwb = (sw / 4) as isize;
                 let mut mv = [(0i32, 0i32); 2];
                 if b_sub_uses(st, 0) {
                     let n = self.mv_neighbors_list(pbx, pby, pwb, 0);
                     let pmv = predict_mv(n[0], n[1], n[2], refi[p & 3][0]);
                     let d = mvd0[i0 & 15];
-                    i0 += 1;
-                    mv[0] = (pmv.0 + d.0, pmv.1 + d.1);
+                    i0 = (Ix(i0) + 1).0;
+                    mv[0] = mv_sum(pmv, d);
                 }
                 if b_sub_uses(st, 1) {
                     let n = self.mv_neighbors_list(pbx, pby, pwb, 1);
                     let pmv = predict_mv(n[0], n[1], n[2], refi[p & 3][1]);
                     let d = mvd1[i1 & 15];
-                    i1 += 1;
-                    mv[1] = (pmv.0 + d.0, pmv.1 + d.1);
+                    i1 = (Ix(i1) + 1).0;
+                    mv[1] = mv_sum(pmv, d);
                 }
                 self.b_set_motion(
                     mb_x,
@@ -8363,8 +7559,6 @@ impl FrameDecoder {
                     mv[0],
                     refi[p & 3][1],
                     mv[1],
-                    &mut pred_y,
-                    &mut c_pred,
                 );
             }
         }
@@ -8377,7 +7571,7 @@ impl FrameDecoder {
                 st <= 3
             }
         });
-        self.inter_finish(r, mb_x, mb_y, &pred_y, &c_pred, allow_8x8, false)
+        self.inter_finish(r, mb_x, mb_y, allow_8x8, false)
     }
 
     /// Reconstructs a `P_8x8` macroblock: four 8×8 sub-macroblock partitions,
@@ -8393,8 +7587,7 @@ impl FrameDecoder {
         if self.refs.is_empty() {
             return Err(MbError::Unsupported("inter without reference"));
         }
-        let w4 = self.mb_w * 4;
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
+        let w4 = (Ix(self.mb_w) * 4).0;
         let num_refs = self.refs.len();
 
         // mb_pred order (spec §7.3.5.2): all sub_mb_type, then all ref_idx_l0,
@@ -8450,16 +7643,16 @@ impl FrameDecoder {
             let refi = ref_idxs[part];
             let (b8x, b8y) = ((part % 2) * 8, (part / 2) * 8);
             for &(srx, sry, srw, srh) in sub_mb_partitions(sub_types[part]) {
-                let (px, py) = (b8x + srx, b8y + sry);
-                let (pbx, pby) = ((mb_x * 4 + px / 4) as isize, (mb_y * 4 + py / 4) as isize);
+                let (px, py) = ((Ix(b8x) + srx).0, (Ix(b8y) + sry).0);
+                let (pbx, pby) = ((Ix(mb_x) * 4 + px / 4).0 as isize, (Ix(mb_y) * 4 + py / 4).0 as isize);
                 let [a, b, c] = self.mv_neighbors_block(pbx, pby, (srw / 4) as isize);
                 let pmv = predict_mv(a, b, c, refi);
                 let mvd_x = read_mvd(r)?;
                 let mvd_y = read_mvd(r)?;
-                let mv = (pmv.0 + mvd_x, pmv.1 + mvd_y);
+                let mv = mv_sum(pmv, (mvd_x, mvd_y));
                 for by in py / 4..py / 4 + srh / 4 {
                     for bx in px / 4..px / 4 + srw / 4 {
-                        let idx = (mb_y * 4 + by) * w4 + (mb_x * 4 + bx);
+                        let idx = ((Ix(mb_y) * 4 + by) * w4 + (Ix(mb_x) * 4 + bx)).0;
                         if let (Some(m), Some(it), Some(rf), Some(cd)) = (
                             self.mv_y.get_mut(idx),
                             self.inter_y.get_mut(idx),
@@ -8471,7 +7664,7 @@ impl FrameDecoder {
                     }
                 }
                 regions[nreg & 15] = (px, py, srw, srh, refi, mv);
-                nreg += 1;
+                nreg = (Ix(nreg) + 1).0;
             }
         }
 
@@ -8479,60 +7672,15 @@ impl FrameDecoder {
         // P_8x8 allows the 8×8 transform only when every sub-partition is 8×8.
         let allow_8x8 = sub_types.iter().all(|&t| t == 0);
         if defer {
-            // Deferred: no prediction buffers to build (see `ZERO_PRED_Y`).
-            return self.inter_finish(r, mb_x, mb_y, &ZERO_PRED_Y, &ZERO_C_PRED, allow_8x8, defer);
+            // Deferred: the replay predicts from the committed grids.
+            return self.inter_finish(r, mb_x, mb_y, allow_8x8, defer);
         }
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
-        {
-            for &(px, py, srw, srh, refi, mv) in &regions[..nreg] {
-                let Some(reference) = self.refs.get(refi as usize) else {
-                    continue;
-                };
-                let mut tmp = [0u8; 256];
-                mc_luma_padded(
-                    &reference.luma_guard(reference.ch),
-                    reference.lstride(),
-                    crate::LPAD,
-                    self.cw,
-                    ch,
-                    mb_x * 16 + px,
-                    mb_y * 16 + py,
-                    srw,
-                    srh,
-                    mv.0,
-                    mv.1,
-                    &mut tmp,
-                );
-                restride(&mut pred_y, 16, px, py, &tmp, srw, srh);
-                let (crx, cry, crw, crh) = (px / 2, py / 2, srw / 2, srh / 2);
-                for cc in 0..2 {
-                    let rc = if cc == 0 {
-                        &*reference.chroma_guard(0, reference.ch)
-                    } else {
-                        &*reference.chroma_guard(1, reference.ch)
-                    };
-                    let mut tc = [0u8; 64];
-                    mc_chroma_padded(
-                        rc,
-                        reference.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8 + crx,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv.0,
-                        mv.1,
-                        &mut tc,
-                    );
-                    restride(&mut c_pred[cc], 8, crx, cry, &tc, crw, crh);
-                }
-                self.weight_partition(&mut pred_y, &mut c_pred, 0, refi as usize, px, py, srw, srh);
-            }
+        let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
+        for &(px, py, srw, srh, refi, mv) in &regions[..nreg] {
+            let (x, y) = ((Ix(mb_x) * 16 + px).0, (Ix(mb_y) * 16 + py).0);
+            p_part(&self.refs, wt, &mut picture!(self), refi as usize, x, y, srw, srh, mv);
         }
-        self.inter_finish(r, mb_x, mb_y, &pred_y, &c_pred, allow_8x8, defer)
+        self.inter_finish(r, mb_x, mb_y, allow_8x8, defer)
     }
 
     /// Reconstructs a `P_Skip` macroblock: motion-compensate from the reference
@@ -8552,8 +7700,6 @@ impl FrameDecoder {
         mv0: (i32, i32),
         refi1: i32,
         mv1: (i32, i32),
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
     ) {
         if self.edc_regions.is_some() {
             // Mirror `b_mc`'s malformed-stream armor EXACTLY before touching the
@@ -8596,9 +7742,7 @@ impl FrameDecoder {
             }
             return;
         }
-        self.b_mc(
-            mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1, pred_y, c_pred,
-        );
+        self.b_mc(mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1);
     }
 
     /// Builds the worker's owned pixel context from `self` (planes MOVED out,
@@ -8759,55 +7903,23 @@ impl FrameDecoder {
         }
     }
 
-    /// Parse-side twin of the nnz/coded grid writes `add_inter_residual` does
-    /// inline — the worker's port omits them (they are PARSE state: deblock
-    /// derivation and the CAVLC nC contexts read them), so the threaded path
-    /// commits them here, from the same parsed counts (their equality with the
-    /// recon-side recount is the Part 8 nnz-threading brick's own invariant).
-    fn edc_commit_nnz(
-        &mut self,
-        mbx: usize,
-        mby: usize,
-        t8: bool,
-        nnzs: &[u8; 24],
-        cbp_chroma: u32,
-    ) {
-        // BUILD THE RASTER LOCALLY, THEN COPY ROW-WISE. Both luma arms scattered
-        // sixteen individually bounds-checked stores into the frame grid (the t8
-        // arm through a 2x2-of-2x2 nest, the other through the z-order scan
-        // table); chroma scattered eight more. Assembling the macroblock's own
-        // 4x4 raster on the stack first turns that into four contiguous row
-        // copies per plane.
-        let (w4r, w2r) = (self.mb_w * 4, self.mb_w * 2);
-        let mut raster = [0u8; 16];
-        if t8 {
-            for b8 in 0..4usize {
-                let (b8x, b8y) = (b8 % 2, b8 / 2);
-                let n = nnzs[b8 * 4];
-                for sy in 0..2 {
-                    for sx in 0..2 {
-                        raster[(b8y * 2 + sy) * 4 + b8x * 2 + sx] = n;
-                    }
-                }
-            }
-        } else {
-            for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-                raster[lby * 4 + lbx] = nnzs[blk];
-            }
-        }
+    /// Writes a macroblock's coefficient counts to the frame grids, where the loop
+    /// filter's derivation and the CAVLC nC contexts read them. `raster` is
+    /// `nnz_raster_from_z` of the parsed counts: four luma rows of four, then two rows
+    /// of `[Cb Cb Cr Cr]`.
+    fn commit_nnz(&mut self, mbx: usize, mby: usize, raster: &[u8; 24], cbp_chroma: u32) {
+        let (w4, w2) = ((Ix(self.mb_w) * 4).0, (Ix(self.mb_w) * 2).0);
+        let a = (Ix(mby) * 4 * w4 + Ix(mbx) * 4).0;
+        let rows = &mut self.nnz_y[a..(Ix(a) + Ix(w4) * 3 + 4).0];
         for by in 0..4usize {
-            let a = (mby * 4 + by) * w4r + mbx * 4;
-            self.nnz_y[a..a + 4].copy_from_slice(&raster[by * 4..by * 4 + 4]);
+            rows[(Ix(by) * w4).0..(Ix(by) * w4 + 4).0].copy_from_slice(&raster[(Ix(by) * 4).0..(Ix(by) * 4 + 4).0]);
         }
         if cbp_chroma == 2 {
-            for c in 0..2usize {
-                let mut cr = [0u8; 4];
-                for &(bx, by) in &CHROMA_4X4_SCAN_XY {
-                    cr[by * 2 + bx] = nnzs[(16 + c * 4 + by * 2 + bx).min(23)];
-                }
+            let a = mby * 2 * w2 + mbx * 2;
+            for (c, grid) in self.nnz_c.iter_mut().enumerate() {
                 for by in 0..2usize {
-                    let a = (mby * 2 + by) * w2r + mbx * 2;
-                    self.nnz_c[c][a..a + 2].copy_from_slice(&cr[by * 2..by * 2 + 2]);
+                    let from = 16 + by * 4 + c * 2;
+                    grid[a + by * w2..][..2].copy_from_slice(&raster[from..from + 2]);
                 }
             }
         }
@@ -8991,217 +8103,23 @@ impl FrameDecoder {
         // see this; the encoder's delta-QP roundtrip stream caught it.
         let saved_qp = self.cur_qp;
         self.cur_qp = qp;
-        // ---- Recon: motion-comp (per 4×4 luma / co-located 2×2 chroma using the
-        // committed grid MV — the 6-tap/bilinear filter is per-output-pixel, so
-        // per-block MC is bit-identical to per-partition MC) + residual add via the
-        // SAME reconstruct_4x4 as intra, with the MC output as the prediction.
-        let w4r = mbw * 4;
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
-        {
-            // MC-CALL COALESCING (side-by-side descent, dec target #2): the old
-            // loop paid 16 mc_luma(4×4) + 32 mc_chroma(2×2) per MB regardless of
-            // partitioning — 48 calls even for a single-MV 16×16 MB, and the
-            // per-call glue around 2.4M calls was ~40% of decoding real-world
-            // (x264) streams. The 6-tap/bilinear filters are per-output-pixel,
-            // so merging blocks with equal (mv, ref) into one wider MC call is
-            // BIT-IDENTICAL; the rect ladder mirrors the partition shapes.
-            let _ms = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMcStage);
-            let (rh16, cch) = (self.mb_h * 16, self.mb_h * 8);
-            let mut gmv = [(0i16, 0i16); 16];
-            let mut gref = [0usize; 16];
-            let _gg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::MvGrid);
-            let nrefs = self.refs.len() - 1;
-            for by in 0..4usize {
-                // Row-contiguous: one slice copy for the MVs.
-                let row = (mby * 4 + by) * w4r + mbx * 4;
-                gmv[by * 4..by * 4 + 4].copy_from_slice(&self.mv_y[row..row + 4]);
-                let ridx = &self.ref_idx_y[row..row + 4];
-                for bx in 0..4usize {
-                    // Per-block reference (multi-ref P): ref_idx_l0 committed to the
-                    // grid. Clamp — a corrupt stream can over-range it (never panic).
-                    gref[by * 4 + bx] = (ridx[bx].max(0) as usize).min(nrefs);
-                }
-            }
-            drop(_gg);
-            // All blocks of the rect (in 4×4-block units) match its top-left?
-            let rect_eq = |x4: usize, y4: usize, w4: usize, h4: usize| -> bool {
-                let t = y4 * 4 + x4;
-                (0..h4).all(|dy| {
-                    (0..w4).all(|dx| {
-                        let b = ((y4 + dy) * 4 + (x4 + dx)) & 15;
-                        gmv[b] == gmv[t] && gref[b] == gref[t]
-                    })
-                })
-            };
-            let refs = &self.refs;
-            let (cw, ccw) = (self.cw, self.ccw);
-            let mc_rect = |x4: usize,
-                           y4: usize,
-                           w4: usize,
-                           h4: usize,
-                           pred_y: &mut [u8; 256],
-                           c_pred: &mut [[u8; 64]; 2]| {
-                let b = y4 * 4 + x4;
-                let (mv, gr) = (gmv[b & 15], gref[b & 15]);
-                // `gref` holds a reference-list slot; a slot the list
-                // does not have means there is nothing to predict from,
-                // so the rect is left as it stands.
-                let Some(reference) = refs.get(gr) else {
-                    return;
-                };
-                let (w, h) = (w4 * 4, h4 * 4);
-                // A FULL-WIDTH rect (w == 16, so x4 == 0) occupies contiguous
-                // whole rows of `pred_y` — the MC output layout and the
-                // destination layout coincide, so MC writes the prediction
-                // buffer DIRECTLY. The staging copy exists only for narrow
-                // rects, whose rows really are strided in `pred_y`. This is
-                // the diagnosis's "stage-boundary materialization" tax paid
-                // by the dominant 16×16/16×8 shapes: 256 B of `t` zeroing
-                // plus a 256 B copy per rect, for nothing.
-                if w == 16 {
-                    rusty_h264_common::inter::with_mc_scratch(|scr| {
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &reference.luma_guard(reference.ch),
-                            reference.lstride(),
-                            crate::LPAD,
-                            cw,
-                            rh16,
-                            mbx * 16,
-                            mby * 16 + y4 * 4,
-                            w,
-                            h,
-                            i32::from(mv.0),
-                            i32::from(mv.1),
-                            &mut pred_y[y4 * 64..y4 * 64 + w * h],
-                        )
-                    });
-                } else {
-                    // Narrow rect: at most 8 x 16 samples (Ir vein V2, sized to the arm).
-                    let mut t = [0u8; 128];
-                    rusty_h264_common::inter::with_mc_scratch(|scr| {
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &reference.luma_guard(reference.ch),
-                            reference.lstride(),
-                            crate::LPAD,
-                            cw,
-                            rh16,
-                            mbx * 16 + x4 * 4,
-                            mby * 16 + y4 * 4,
-                            w,
-                            h,
-                            i32::from(mv.0),
-                            i32::from(mv.1),
-                            &mut t[..w * h],
-                        )
-                    });
-                    let _pb =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                    copy_rows(&mut pred_y[..], (y4 * 4) * 16 + x4 * 4, 16, &t, w, h);
-                }
-                let (cw4, ch4) = (w4 * 2, h4 * 2);
-                let nc = cw4 * ch4;
-                let (gu, gv) = (
-                    reference.chroma_guard(0, reference.ch),
-                    reference.chroma_guard(1, reference.ch),
-                );
-                // U+V paired: one setup serves both planes (see
-                // mc_chroma_padded_pair). Full-width coincidence:
-                // cw4 == 8 rows are contiguous in the 8-wide plane.
-                if cw4 == 8 {
-                    let [cu, cv] = &mut *c_pred;
-                    rusty_h264_common::inter::mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        reference.cstride(),
-                        crate::CPAD,
-                        ccw,
-                        cch,
-                        mbx * 8,
-                        mby * 8 + y4 * 2,
-                        cw4,
-                        ch4,
-                        i32::from(mv.0),
-                        i32::from(mv.1),
-                        &mut cu[y4 * 16..y4 * 16 + nc],
-                        &mut cv[y4 * 16..y4 * 16 + nc],
-                    );
-                } else {
-                    let (mut tu, mut tv) = ([0u8; 32], [0u8; 32]);
-                    rusty_h264_common::inter::mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        reference.cstride(),
-                        crate::CPAD,
-                        ccw,
-                        cch,
-                        mbx * 8 + x4 * 2,
-                        mby * 8 + y4 * 2,
-                        cw4,
-                        ch4,
-                        i32::from(mv.0),
-                        i32::from(mv.1),
-                        &mut tu[..nc],
-                        &mut tv[..nc],
-                    );
-                    let _pb =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                    let c0 = (y4 * 2) * 8 + x4 * 2;
-                    copy_rows(&mut c_pred[0][..], c0, 8, &tu, cw4, ch4);
-                    copy_rows(&mut c_pred[1][..], c0, 8, &tv, cw4, ch4);
-                }
-            };
-            if rect_eq(0, 0, 4, 4) {
-                mc_rect(0, 0, 4, 4, &mut pred_y, &mut c_pred);
-            } else if rect_eq(0, 0, 4, 2) && rect_eq(0, 2, 4, 2) {
-                mc_rect(0, 0, 4, 2, &mut pred_y, &mut c_pred);
-                mc_rect(0, 2, 4, 2, &mut pred_y, &mut c_pred);
-            } else if rect_eq(0, 0, 2, 4) && rect_eq(2, 0, 2, 4) {
-                mc_rect(0, 0, 2, 4, &mut pred_y, &mut c_pred);
-                mc_rect(2, 0, 2, 4, &mut pred_y, &mut c_pred);
-            } else {
-                for q in 0..4usize {
-                    let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
-                    if rect_eq(qx, qy, 2, 2) {
-                        mc_rect(qx, qy, 2, 2, &mut pred_y, &mut c_pred);
-                    } else if rect_eq(qx, qy, 2, 1) && rect_eq(qx, qy + 1, 2, 1) {
-                        mc_rect(qx, qy, 2, 1, &mut pred_y, &mut c_pred);
-                        mc_rect(qx, qy + 1, 2, 1, &mut pred_y, &mut c_pred);
-                    } else if rect_eq(qx, qy, 1, 2) && rect_eq(qx + 1, qy, 1, 2) {
-                        mc_rect(qx, qy, 1, 2, &mut pred_y, &mut c_pred);
-                        mc_rect(qx + 1, qy, 1, 2, &mut pred_y, &mut c_pred);
-                    } else {
-                        for j in 0..4usize {
-                            mc_rect(qx + (j % 2), qy + (j / 2), 1, 1, &mut pred_y, &mut c_pred);
-                        }
-                    }
-                }
-            }
-            // EXPLICIT WEIGHTED PREDICTION (spec 8.4.2.3). The CAVLC inter
-            // path weights each partition after MC; the MC-call-coalescing
-            // rewrite of this CABAC path lost it, and nothing caught that
-            // because the effect is invisible unless a stream actually
-            // carries non-default weights. x264's `weightp` DUPLICATES a
-            // reference and distinguishes the copy ONLY by its weights, so
-            // every macroblock picking the weighted index decoded unweighted
-            // -- a silent, accumulating luma drift.
-            //
-            // Applied per 4x4 block rather than per partition: the weight
-            // depends solely on the block's reference index, so the two are
-            // equivalent, and `gref` already holds it for every block
-            // regardless of which rect ladder rung ran.
-            if self.weights.is_some() {
-                self.weight_mb_by_ref(&mut pred_y, &mut c_pred, &gref);
+        // ---- Recon: motion-compensate from the committed grids, then add the
+        // residual (the SAME helper the B path uses).
+        let nrefs = self.refs.len().saturating_sub(1);
+        let w4r = (Ix(mbw) * 4).0;
+        let mut k = [0u64; 16];
+        for (by, k) in k.chunks_exact_mut(4).enumerate() {
+            let row = ((Ix(mby) * 4 + by) * w4r + Ix(mbx) * 4).0;
+            let (mvs, rfs) = (&self.mv_y[row..][..4], &self.ref_idx_y[row..][..4]);
+            for (k, (&mv, &r)) in k.iter_mut().zip(mvs.iter().zip(rfs)) {
+                // Clamp: a corrupt stream can over-range the committed ref (never panic).
+                *k = motion_key(mv, (r.max(0) as usize).min(nrefs));
             }
         }
-        // Residual add — the SAME helper the B path uses (this inline
-        // copy was a duplicate; deduped when the zero-block fast path
-        // landed so both paths share it).
-        self.add_inter_residual(
-            mbx, mby, &pred_y, &c_pred, luma_scan, luma8, cdc, cac, cbp_chroma, nnzs,
-        );
+        let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
+        p_macroblock(&self.refs, wt, &mut picture!(self), mbx, mby, &k);
+        self.commit_nnz(mbx, mby, &nnz_raster_from_z(nnzs), cbp_chroma);
+        self.add_inter_residual(mbx, mby, luma_scan, luma8, cdc, cac, cbp_chroma, nnzs);
         self.cur_qp = saved_qp;
     }
 
@@ -9220,72 +8138,29 @@ impl FrameDecoder {
         );
     }
 
-    /// D9b: P inter with `cbp == 0` — MC + plane copy, no coeff memset / residual walk.
-    /// Byte-identical to `recon_p_inter` on a zero-residual job: prediction is the recon.
+    /// D9b: P inter with `cbp == 0`: the prediction is the reconstruction, and there
+    /// is no coefficient memset or residual walk. Byte-identical to `recon_p_inter`
+    /// on a zero-residual job.
     fn recon_p_inter_nores(&mut self, j: &PInterNoResJob) {
-        let w4r = self.mb_w * 4;
-        // Parse-side nnz for single-thread EDC flush (MT commits earlier via edc_commit_nnz).
-        // ROW FILLS. Both arms touch the same sixteen cells - four contiguous
-        // per macroblock row - and wrote them one indexed store at a time (the
-        // t8 arm through a 2x2-of-2x2 nest, the other through the z-order scan).
+        let w4r = (Ix(self.mb_w) * 4).0;
+        // Parse-side nnz for single-thread EDC flush (MT commits earlier via commit_nnz).
         for by in 0..4usize {
-            let r = (j.mby * 4 + by) * w4r + j.mbx * 4;
-            self.nnz_y[r..r + 4].fill(0);
+            let r = ((Ix(j.mby) * 4 + by) * w4r + Ix(j.mbx) * 4).0;
+            self.nnz_y[r..][..4].fill(0);
             if j.t8 {
                 self.coded_y[r..r + 4].fill(true);
             }
         }
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
-        // `self.refs.len() - 1` was re-loaded on every one of the sixteen
-        // iterations; it is a per-macroblock invariant. Written once, not
-        // zeroed-then-filled.
-        let nrefs = self.refs.len() - 1;
-        let gref: [usize; 16] = core::array::from_fn(|k| (j.gref[k] as usize).min(nrefs));
-        coalesce_p_inter_mc(
-            &self.refs,
-            self.cw,
-            self.ccw,
-            self.mb_h,
-            j.mbx,
-            j.mby,
-            &j.gmv,
-            &gref,
-            &mut pred_y,
-            &mut c_pred,
-        );
-        // The identity early-out lives INSIDE `weight_partition`, so an x264
-        // stream - which carries a pred_weight_table in EVERY P slice, identity
-        // outside fades - still paid sixteen calls per macroblock to be told
-        // there was nothing to do. Hoisted to one test.
-        if self.weights.is_some() && !self.weights_l0id {
-            self.weight_mb_by_ref(&mut pred_y, &mut c_pred, &gref);
-        }
-        // ONE span per plane: the destination is a stack of contiguous runs a
-        // fixed stride apart, so the rows share a single bounds check instead of
-        // one each (16 + 8 + 8 of them).
-        let (cw, ccw) = (self.cw, self.ccw);
-        let ybase = (j.mby * 16) * cw + j.mbx * 16;
-        let ywin = &mut self.rec_y[ybase..ybase + 15 * cw + 16];
-        for dy in 0..16 {
-            ywin[dy * cw..dy * cw + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
-        }
-        let cbase = (j.mby * 8) * ccw + j.mbx * 8;
-        for c in 0..2 {
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            let cwin = &mut plane[cbase..cbase + 7 * ccw + 8];
-            for dy in 0..8 {
-                cwin[dy * ccw..dy * ccw + 8].copy_from_slice(&c_pred[c][dy * 8..dy * 8 + 8]);
-            }
-        }
+        let nrefs = self.refs.len().saturating_sub(1);
+        let k = core::array::from_fn(|i| motion_key(j.gmv[i], (j.gref[i] as usize).min(nrefs)));
+        // The identity test is made once: an x264 stream carries a
+        // pred_weight_table in EVERY P slice, identity outside fades.
+        let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
+        p_macroblock(&self.refs, wt, &mut picture!(self), j.mbx, j.mby, &k);
     }
 
     fn decode_p_skip(&mut self, mb_x: usize, mb_y: usize) -> Result<(), MbError> {
-        self.route_skip_mbs += 1;
+        self.route_skip_mbs = self.route_skip_mbs.wrapping_add(1);
         self.wait_refs_for_mb(mb_y);
         // DEBLOCK CLASS: a P_Skip macroblock carries no coefficients and one
         // (ref, mv) for all 16 blocks, so every internal boundary strength is 0 by
@@ -9305,7 +8180,7 @@ impl FrameDecoder {
         if self.refs.is_empty() {
             return Err(MbError::Unsupported("P_Skip without reference"));
         }
-        let addr = mb_y * self.mb_w + mb_x;
+        let addr = (Ix(mb_y) * self.mb_w + mb_x).0;
         // mb_x == 0: the left neighbor is off-frame, so §8.4.1.1's
         // unavailability rule forces (0,0) with no gather at all.
         let mv = if (mb_x == 0 || self.skip_zero_next == addr) && !no_runmv() {
@@ -9332,15 +8207,14 @@ impl FrameDecoder {
             }
         } else {
             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
-            if let Some(p) = self.mb_kind.get_mut(mb_y * self.mb_w + mb_x) {
+            if let Some(p) = self.mb_kind.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
                 *p = rusty_h264_common::deblock::MB_KIND_SKIP;
             }
             self.set_mb_mv(mb_x, mb_y, mv, true, 0);
-            let w4 = self.mb_w * 4;
+            let w4 = (Ix(self.mb_w) * 4).0;
             for dy in 0..4 {
-                let a = (mb_y * 4 + dy) * w4 + mb_x * 4;
-                self.coded_y[a..a + 4].fill(true);
-                self.modes_y[a..a + 4].fill(2);
+                let a = ((Ix(mb_y) * 4 + dy) * w4 + Ix(mb_x) * 4).0;
+                self.coded_y[a..][..4].fill(true);
             }
         }
         if self.edc_tx.is_some() {
@@ -9380,16 +8254,16 @@ impl FrameDecoder {
     /// (0,0) too — its left neighbour (or a row-start's missing neighbour)
     /// triggers §8.4.1.1's zero-MV rule in `skip_mv`.
     fn recon_p_skip_band(&mut self, mbx0: usize, mby: usize, n: usize) {
-        let w = n * 16;
+        let w = (Ix(n) * 16).0;
         let Some(rf0) = self.refs.first() else { return };
         let lst = rf0.lstride();
         {
             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
             let ly = rf0.luma_guard(rf0.ch);
             for dy in 0..16 {
-                let y = mby * 16 + dy;
-                let src = (y + crate::LPAD) * lst + crate::LPAD + mbx0 * 16;
-                let dst = y * self.cw + mbx0 * 16;
+                let y = (Ix(mby) * 16 + dy).0;
+                let src = ((Ix(y) + crate::LPAD) * lst + crate::LPAD + Ix(mbx0) * 16).0;
+                let dst = (Ix(y) * self.cw + Ix(mbx0) * 16).0;
                 // ARMOR (fuzz find, inline-execution.md 11.11): on a MALFORMED
                 // stream a reference can carry geometry that does not match the
                 // open picture (mutated parameter sets / truncated ref planes),
@@ -9398,7 +8272,7 @@ impl FrameDecoder {
                 // cannot take this arm (repro: scratchpad repro.264, plane 6400
                 // vs index 6416). Output on malformed input is unspecified —
                 // absence of panic is the contract the fuzz gate enforces.
-                let (Some(d), Some(sr)) = (self.rec_y.get_mut(dst..dst + w), ly.get(src..src + w))
+                let (Some(d), Some(sr)) = (self.rec_y.get_mut(dst..(Ix(dst) + w).0), ly.get(src..(Ix(src) + w).0))
                 else {
                     return;
                 };
@@ -9415,11 +8289,11 @@ impl FrameDecoder {
                 &mut self.rec_v
             };
             for dy in 0..8 {
-                let y = mby * 8 + dy;
-                let src = (y + crate::CPAD) * cst + crate::CPAD + mbx0 * 8;
-                let dst = y * self.ccw + mbx0 * 8;
+                let y = (Ix(mby) * 8 + dy).0;
+                let src = ((Ix(y) + crate::CPAD) * cst + crate::CPAD + Ix(mbx0) * 8).0;
+                let dst = (Ix(y) * self.ccw + Ix(mbx0) * 8).0;
                 // Same armor as the luma band above.
-                let (Some(d), Some(sr)) = (plane.get_mut(dst..dst + wc), rc.get(src..src + wc))
+                let (Some(d), Some(sr)) = (plane.get_mut(dst..(Ix(dst) + wc).0), rc.get(src..(Ix(src) + wc).0))
                 else {
                     return;
                 };
@@ -9449,7 +8323,7 @@ impl FrameDecoder {
                 let s1 = (y + crate::LPAD) * l1st + crate::LPAD + mbx * 16;
                 let d = y * self.cw + mbx * 16;
                 // WIN: STRIDED destination, so rustc cannot do what it does for the
-                // contiguous pred_y averages (which are already ideal vpavgb and are
+                // contiguous averages (which are already ideal vpavgb and are
                 // left alone). Route the row through the pixel_avg kernel instead.
                 rusty_h264_common::inter::avg_row_into(
                     &ly0[s0..s0 + 16],
@@ -9474,7 +8348,7 @@ impl FrameDecoder {
                 let s1 = (y + crate::CPAD) * c1st + crate::CPAD + mbx * 8;
                 let d = y * self.ccw + mbx * 8;
                 // WIN: STRIDED destination, so rustc cannot do what it does for the
-                // contiguous pred_y averages (which are already ideal vpavgb and are
+                // contiguous averages (which are already ideal vpavgb and are
                 // left alone). Route the row through the pixel_avg kernel instead.
                 rusty_h264_common::inter::avg_row_into(
                     &rc0[s0..s0 + 8],
@@ -9486,107 +8360,9 @@ impl FrameDecoder {
         }
     }
 
-    /// Full-pel P_Skip single: rec window = ref\[0\] window at an integer offset.
-    /// Returns false (touching nothing) when any window leaves the padded
-    /// plane — mc's edge clamping takes over there. Luma needs mv%4==0;
-    /// chroma needs mv%8==0 (its frac is mv&7), so odd full-pel MVs copy luma
-    /// and interpolate chroma.
-    fn recon_p_skip_fullpel(&mut self, mbx: usize, mby: usize, mv: (i32, i32)) -> bool {
-        let (dx, dy) = ((mv.0 / 4) as isize, (mv.1 / 4) as isize);
-        let Some(rf0) = self.refs.first() else {
-            return false;
-        };
-        let lst = rf0.lstride();
-        let lpad = crate::LPAD as isize;
-        let cx = mbx as isize * 16 + dx + lpad;
-        let cy = mby as isize * 16 + dy + lpad;
-        {
-            let ly = rf0.luma_guard(rf0.ch);
-            let lrows = rf0.lrows() as isize;
-            if cx < 0 || cx + 16 > lst as isize || cy < 0 || cy + 16 > lrows {
-                return false;
-            }
-            let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
-            // ONE span each side: sixteen rows a fixed stride apart, so the
-            // source and destination checks are paid once instead of per row.
-            let (cw, sb) = (self.cw, cy as usize * lst + cx as usize);
-            let db = (mby * 16) * cw + mbx * 16;
-            let sw = &ly[sb..sb + 15 * lst + 16];
-            let dw = &mut self.rec_y[db..db + 15 * cw + 16];
-            for r in 0..16 {
-                dw[r * cw..r * cw + 16].copy_from_slice(&sw[r * lst..r * lst + 16]);
-            }
-        }
-        let cst = rf0.cstride();
-        let cpad = crate::CPAD as isize;
-        if mv.0 % 8 == 0 && mv.1 % 8 == 0 {
-            let ccx = mbx as isize * 8 + (mv.0 / 8) as isize + cpad;
-            let ccy = mby as isize * 8 + (mv.1 / 8) as isize + cpad;
-            let crows = rf0.crows() as isize;
-            if ccx >= 0 && ccx + 8 <= cst as isize && ccy >= 0 && ccy + 8 <= crows {
-                for c in 0..2 {
-                    let rc = rf0.chroma_guard(c, rf0.ch);
-                    let plane = if c == 0 {
-                        &mut self.rec_u
-                    } else {
-                        &mut self.rec_v
-                    };
-                    let (ccw, sb) = (self.ccw, ccy as usize * cst + ccx as usize);
-                    let db = (mby * 8) * ccw + mbx * 8;
-                    let sw = &rc[sb..sb + 7 * cst + 8];
-                    let dw = &mut plane[db..db + 7 * ccw + 8];
-                    for r in 0..8 {
-                        dw[r * ccw..r * ccw + 8].copy_from_slice(&sw[r * cst..r * cst + 8]);
-                    }
-                }
-                edcstat::bump(&edcstat::SKIP_FP_FULL, 1);
-                return true;
-            }
-        }
-        // Odd full-pel (or chroma window out of pad): luma is already copied,
-        // chroma still interpolates — identical to the mc path's chroma half.
-        let cch = self.mb_h * 8;
-        for c in 0..2 {
-            let mut pc = [0u8; 64];
-            let rc = if c == 0 {
-                &*rf0.chroma_guard(0, rf0.ch)
-            } else {
-                &*rf0.chroma_guard(1, rf0.ch)
-            };
-            mc_chroma_padded(
-                rc,
-                cst,
-                crate::CPAD,
-                self.ccw,
-                cch,
-                mbx * 8,
-                mby * 8,
-                8,
-                8,
-                mv.0,
-                mv.1,
-                &mut pc,
-            );
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            for r in 0..8 {
-                let d = (mby * 8 + r) * self.ccw + mbx * 8;
-                plane[d..d + 8].copy_from_slice(&pc[r * 8..r * 8 + 8]);
-            }
-        }
-        edcstat::bump(&edcstat::SKIP_FP_LUMA, 1);
-        true
-    }
-
-    /// B_Skip full-pel recon with per-list integer offsets: uni = offset row
-    /// copy, bi = offset row average ((a+b+1)>>1). Luma always copies here
-    /// (caller guarantees mv%4==0); chroma copies at mv%8==0 and otherwise
-    /// interpolates via b_mc_chroma — identical to the b_mc path's chroma
-    /// half with no implicit weights. Returns false untouched when a luma
-    /// window leaves the padded plane.
+    /// Uniform B_Skip at whole-sample vectors: both lists (or the active one)
+    /// straight into the picture. The caller only enters where the implicit weights
+    /// are absent or 32:32, which is the plain average.
     fn recon_b_skip_fp(
         &mut self,
         mbx: usize,
@@ -9595,216 +8371,22 @@ impl FrameDecoder {
         r1: Option<usize>,
         mv0: (i32, i32),
         mv1: (i32, i32),
-    ) -> bool {
-        let lpad = crate::LPAD as isize;
-        // (start-row, start-col, stride, rows) of each active list's luma window.
-        let win = |rf: &crate::RefFrame, mv: (i32, i32)| -> Option<(usize, usize)> {
-            let lst = rf.lstride();
-            let cx = mbx as isize * 16 + (mv.0 / 4) as isize + lpad;
-            let cy = mby as isize * 16 + (mv.1 / 4) as isize + lpad;
-            let lrows = rf.lrows() as isize;
-            if cx < 0 || cx + 16 > lst as isize || cy < 0 || cy + 16 > lrows {
-                None
-            } else {
-                Some((cy as usize * lst + cx as usize, lst))
-            }
-        };
-        let w0 = match r0 {
-            Some(i) => match self.refs.get(i).and_then(|rr| win(rr, mv0)) {
-                Some(w) => Some(w),
-                None => return false,
-            },
-            None => None,
-        };
-        let w1 = match r1 {
-            Some(i) => match self.refs1.get(i).and_then(|rr| win(rr, mv1)) {
-                Some(w) => Some(w),
-                None => return false,
-            },
-            None => None,
-        };
-        {
-            let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
-            match (w0, w1) {
-                (Some((s0, l0)), Some((s1, l1))) => {
-                    let Some(rf0) = r0.and_then(|i| self.refs.get(i)) else {
-                        return false;
-                    };
-                    // Same shape as the `rf0` line above: `w1` is `Some` only when
-                    // `r1` is `Some(i)` AND `refs1.get(i)` returned a frame, so the
-                    // `else` is unreachable -- but it is a REFUSAL, not a panic, and
-                    // `recon_b_skip_fp` already answers `false` for every case it
-                    // cannot fast-path. Indexing a `Vec` with an unwrapped `Option`
-                    // spent a discriminant test, an `unwrap_failed` call and a bounds
-                    // check to restate an invariant the caller had already proven.
-                    let Some(rf1) = r1.and_then(|i| self.refs1.get(i)) else {
-                        return false;
-                    };
-                    let (ly0, ly1) = (rf0.luma_guard(rf0.ch), rf1.luma_guard(rf1.ch));
-                    // WIN: this was 256 scalar (p + q + 1) >> 1 per macroblock, three
-                    // modules from the  kernel that computes exactly that
-                    // with  and already takes both source strides. One kernel
-                    // call over the 16x16, then sixteen row copies out to the strided
-                    // recon plane.
-                    for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
-                        rusty_h264_common::inter::avg_row_into(
-                            &ly0[s0 + r * l0..],
-                            &ly1[s1 + r * l1..],
-                            16,
-                            &mut self.rec_y[d..d + 16],
-                        );
-                    }
-                }
-                (Some((s0, l0)), None) => {
-                    let Some(rf0) = r0.and_then(|i| self.refs.get(i)) else {
-                        return false;
-                    };
-                    let ly = rf0.luma_guard(rf0.ch);
-                    for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
-                        self.rec_y[d..d + 16].copy_from_slice(&ly[s0 + r * l0..s0 + r * l0 + 16]);
-                    }
-                }
-                (None, Some((s1, l1))) => {
-                    // Same shape as the `rf0` line above: `w1` is `Some` only when
-                    // `r1` is `Some(i)` AND `refs1.get(i)` returned a frame, so the
-                    // `else` is unreachable -- but it is a REFUSAL, not a panic, and
-                    // `recon_b_skip_fp` already answers `false` for every case it
-                    // cannot fast-path. Indexing a `Vec` with an unwrapped `Option`
-                    // spent a discriminant test, an `unwrap_failed` call and a bounds
-                    // check to restate an invariant the caller had already proven.
-                    let Some(rf1) = r1.and_then(|i| self.refs1.get(i)) else {
-                        return false;
-                    };
-                    let ly = rf1.luma_guard(rf1.ch);
-                    for r in 0..16 {
-                        let d = (mby * 16 + r) * self.cw + mbx * 16;
-                        self.rec_y[d..d + 16].copy_from_slice(&ly[s1 + r * l1..s1 + r * l1 + 16]);
-                    }
-                }
-                (None, None) => unreachable!("caller guarantees an active list"),
-            }
-        }
-        // Chroma: interpolating half — route through b_mc_chroma into a stage
-        // (weights None: the caller only enters at implicit None/(32,32), and
-        // (32,32) IS the plain average b_mc_chroma computes for None).
-        let cch = self.mb_h * 8;
-        let mut c_pred = [[0u8; 64]; 2];
-        let (ri0, ri1) = (r0.map_or(-1, |i| i as i32), r1.map_or(-1, |i| i as i32));
-        self.b_mc_chroma(
-            mbx,
-            mby,
-            0,
-            0,
-            16,
-            16,
-            ri0,
-            mv0,
-            ri1,
-            mv1,
-            &mut c_pred,
+    ) {
+        let slot = |r: Option<usize>| r.map_or(-1, |i| i as i32);
+        b_region(
+            &self.refs,
+            &self.refs1,
             None,
-            cch,
+            &mut picture!(self),
+            (mbx * 16, mby * 16, 16, 16),
+            (slot(r0), mv0),
+            (slot(r1), mv1),
         );
-        for c in 0..2 {
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            for r in 0..8 {
-                let d = (mby * 8 + r) * self.ccw + mbx * 8;
-                plane[d..d + 8].copy_from_slice(&c_pred[c][r * 8..r * 8 + 8]);
-            }
-        }
-        true
     }
 
     fn recon_p_skip(&mut self, mb_x: usize, mb_y: usize, mv: (i32, i32)) {
-        // Full-pel + identity/no weights: MC is a pure offset read, so copy the
-        // ref window straight into rec — no pred staging, no weight pass. The
-        // window must sit inside the PADDED plane (outside it, mc's clamping
-        // differs from a raw offset read, so fall through).
-        if (self.weights.is_none() || self.weights_id0)
-            && mv.0 % 4 == 0
-            && mv.1 % 4 == 0
-            && !no_skipfp()
-            && self.recon_p_skip_fullpel(mb_x, mb_y, mv)
-        {
-            return;
-        }
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
-
-        let mut pred = [0u8; 256];
-        let Some(rf0) = self.refs.first() else { return };
-        mc_luma_padded(
-            &rf0.luma_guard(rf0.ch),
-            rf0.lstride(),
-            crate::LPAD,
-            self.cw,
-            ch,
-            mb_x * 16,
-            mb_y * 16,
-            16,
-            16,
-            mv.0,
-            mv.1,
-            &mut pred,
-        );
-        if let Some(wt) = &self.weights {
-            if !self.weights_id0 || no_skipfp() {
-                for p in pred.iter_mut() {
-                    *p = wt.apply_luma(*p, 0, 0);
-                }
-            }
-        }
-        {
-            let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
-            // ONE span for the sixteen rows (see `recon_p_inter_nores`).
-            let (cw, base) = (self.cw, (mb_y * 16) * self.cw + mb_x * 16);
-            let win = &mut self.rec_y[base..base + 15 * cw + 16];
-            for dy in 0..16 {
-                win[dy * cw..dy * cw + 16].copy_from_slice(&pred[dy * 16..dy * 16 + 16]);
-            }
-        }
-        let (mut pu, mut pv) = ([0u8; 64], [0u8; 64]);
-        {
-            let Some(rf0) = self.refs.first() else { return };
-            let (gu, gv) = (rf0.chroma_guard(0, rf0.ch), rf0.chroma_guard(1, rf0.ch));
-            rusty_h264_common::inter::mc_chroma_padded_pair(
-                &gu,
-                &gv,
-                rf0.cstride(),
-                crate::CPAD,
-                self.ccw,
-                cch,
-                mb_x * 8,
-                mb_y * 8,
-                8,
-                8,
-                mv.0,
-                mv.1,
-                &mut pu,
-                &mut pv,
-            );
-        }
-        if let Some(wt) = &self.weights {
-            if !self.weights_id0 || no_skipfp() {
-                for p in pu.iter_mut() {
-                    *p = wt.apply_chroma(*p, 0, 0, 0);
-                }
-                for p in pv.iter_mut() {
-                    *p = wt.apply_chroma(*p, 0, 0, 1);
-                }
-            }
-        }
-        for (pc, plane) in [(&pu, &mut self.rec_u), (&pv, &mut self.rec_v)] {
-            for dy in 0..8 {
-                let d = (mb_y * 8 + dy) * self.ccw + mb_x * 8;
-                plane[d..d + 8].copy_from_slice(&pc[dy * 8..dy * 8 + 8]);
-            }
-        }
+        let wt = self.weights.as_ref().filter(|_| !self.weights_id0);
+        p_part(&self.refs, wt, &mut picture!(self), 0, (Ix(mb_x) * 16).0, (Ix(mb_y) * 16).0, 16, 16, mv);
     }
 
     /// Predicted `Intra_4x4` mode for the block at absolute coords `(bx, by)`.
@@ -9822,7 +8404,7 @@ impl FrameDecoder {
     /// `constrained_intra` is excluded deliberately: there the general form
     /// tests THIS macroblock's own `inter_y` cells for interior blocks, which
     /// the macroblock-level flags do not model, so that case defers unchanged.
-    #[inline]
+    #[inline(always)] // twelve instructions; an overflow-checked build stopped inlining it
     fn predict_i4_mode_fast(
         &self,
         bx: usize,
@@ -9838,15 +8420,16 @@ impl FrameDecoder {
         if !((lbx > 0 || left_ok) && (lby > 0 || top_ok)) {
             return 2;
         }
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         // Fallible reads: two checks on the same grid at two indexes. `2` is DC,
         // which is exactly what every unavailable-neighbour path above already
         // returns, so the fallback is the function's own existing semantics.
-        let l = self.modes_y.get(by * w4 + (bx - 1)).copied().unwrap_or(2);
-        let t = self.modes_y.get((by - 1) * w4 + bx).copied().unwrap_or(2);
+        let l = self.modes_y.get((Ix(by) * w4 + (Ix(bx) - 1)).0).copied().unwrap_or(2);
+        let t = self.modes_y.get(((Ix(by) - 1) * w4 + bx).0).copied().unwrap_or(2);
         l.min(t)
     }
 
+    #[inline(always)]
     fn predict_i4_mode(&self, bx: usize, by: usize) -> u8 {
         if bx == 0 || by == 0 {
             return 2;
@@ -9854,19 +8437,20 @@ impl FrameDecoder {
         // Left neighbor block (bx-1,by); top neighbor block (bx,by-1). A neighbor
         // in another slice — or, under constrained_intra, an inter neighbor — is
         // unavailable, forcing the predicted mode to DC.
-        if !self.nbr_in_slice((bx - 1) / 4, by / 4)
-            || !self.nbr_in_slice(bx / 4, (by - 1) / 4)
-            || !self.intra_nbr_ok(bx - 1, by)
-            || !self.intra_nbr_ok(bx, by - 1)
+        let (left, up) = ((Ix(bx) - 1).0, (Ix(by) - 1).0);
+        if !self.nbr_in_slice(left / 4, by / 4)
+            || !self.nbr_in_slice(bx / 4, up / 4)
+            || !self.intra_nbr_ok(left, by)
+            || !self.intra_nbr_ok(bx, up)
         {
             return 2;
         }
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
         // Fallible reads: two checks on the same grid at two indexes. `2` is DC,
         // which is exactly what every unavailable-neighbour path above already
         // returns, so the fallback is the function's own existing semantics.
-        let l = self.modes_y.get(by * w4 + (bx - 1)).copied().unwrap_or(2);
-        let t = self.modes_y.get((by - 1) * w4 + bx).copied().unwrap_or(2);
+        let l = self.modes_y.get((Ix(by) * w4 + (Ix(bx) - 1)).0).copied().unwrap_or(2);
+        let t = self.modes_y.get(((Ix(by) - 1) * w4 + bx).0).copied().unwrap_or(2);
         l.min(t)
     }
 
@@ -9963,11 +8547,7 @@ impl FrameDecoder {
         for ry in 0..4 {
             let base = (mb_y * 4 + ry) * w4 + mb_x * 4;
             self.nnz_y[base..][..4].fill(16);
-            self.modes_y[base..][..4].fill(2);
             self.coded_y[base..][..4].fill(true);
-            self.inter_y[base..][..4].fill(false);
-            self.ref_idx_y[base..][..4].fill(-1);
-            self.mv_y[base..][..4].fill((0, 0));
         }
         for c in 0..2 {
             for by in 0..2 {
@@ -9978,12 +8558,12 @@ impl FrameDecoder {
     }
 
     fn decode_i4x4(&mut self, r: &mut BitReader, mb_x: usize, mb_y: usize) -> Result<(), MbError> {
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
 
         // intra4x4 mode signalling
         let mut modes = [2u8; 16]; // raster [lby*4+lbx]
         for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
-            let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
+            let (bx, by) = ((Ix(mb_x) * 4 + lbx).0, (Ix(mb_y) * 4 + lby).0);
             let predicted = self.predict_i4_mode(bx, by);
             let actual = if r.read_bit()? {
                 predicted
@@ -9995,7 +8575,7 @@ impl FrameDecoder {
                     rem + 1
                 }
             };
-            if let Some(p) = self.modes_y.get_mut(by * w4 + bx) {
+            if let Some(p) = self.modes_y.get_mut((Ix(by) * w4 + bx).0) {
                 *p = actual;
             }
             modes[(lby & 3) * 4 + (lbx & 3)] = actual;
@@ -10026,10 +8606,10 @@ impl FrameDecoder {
         // constrained_intra_pred, is itself intra-coded).
         let top_mb_avail = mb_y > 0
             && self.nbr_in_slice(mb_x, mb_y - 1)
-            && self.intra_nbr_ok(mb_x * 4, mb_y * 4 - 1);
+            && self.intra_nbr_ok((Ix(mb_x) * 4).0, (Ix(mb_y) * 4 - 1).0);
         let left_mb_avail = mb_x > 0
             && self.nbr_in_slice(mb_x - 1, mb_y)
-            && self.intra_nbr_ok(mb_x * 4 - 1, mb_y * 4);
+            && self.intra_nbr_ok((Ix(mb_x) * 4 - 1).0, (Ix(mb_y) * 4).0);
         self.nnz_cache_load(mb_x, mb_y);
         let mut nnz_raster = [0u8; 16];
         // PARSE all sixteen blocks first (nC prediction needs only the counts), so
@@ -10048,31 +8628,15 @@ impl FrameDecoder {
             nnz_raster[(lby & 3) * 4 + (lbx & 3)] = total;
             totals[blk & 15] = total;
         }
-        let kinds = self.i4_prepare(&scans, &totals, qp);
-        let dq0 = self.dq_const(qp, 0);
-        for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-            let (bx, by) = (mb_x * 4 + lbx, mb_y * 4 + lby);
-            let avail_top = lby > 0 || top_mb_avail;
-            let avail_left = lbx > 0 || left_mb_avail;
-            self.recon_i4_block_res(
-                bx,
-                by,
-                modes[(lby & 3) * 4 + (lbx & 3)],
-                avail_top,
-                avail_left,
-                kinds[blk & 15],
-                &scans,
-                &dq0,
-            );
-        }
+        self.recon_i4_mb((mb_x, mb_y), &modes, (top_mb_avail, left_mb_avail), &scans, &totals, qp);
         for ry in 0..4usize {
-            self.coded_y[(mb_y * 4 + ry) * w4 + mb_x * 4..][..4].fill(true);
+            self.coded_y[((Ix(mb_y) * 4 + ry) * w4 + Ix(mb_x) * 4).0..][..4].fill(true);
         }
         // Deferred: `recon_i4_block` gathers from `coded_y` / `rec_y`, never
         // from `nnz_y`, so one contiguous copy per row replaces sixteen stores.
         for by in 0..4usize {
-            let a = (mb_y * 4 + by) * w4 + mb_x * 4;
-            self.nnz_y[a..a + 4].copy_from_slice(&nnz_raster[by * 4..by * 4 + 4]);
+            let a = ((Ix(mb_y) * 4 + by) * w4 + Ix(mb_x) * 4).0;
+            self.nnz_y[a..][..4].copy_from_slice(&nnz_raster[(Ix(by) * 4).0..(Ix(by) * 4 + 4).0]);
         }
 
         self.decode_chroma(r, mb_x, mb_y, cbp_chroma, chroma_mode)
@@ -10082,8 +8646,8 @@ impl FrameDecoder {
     /// with its own intra mode, 8×8 transform residual (CAVLC = four interleaved
     /// 4×4 blocks), and 8×8 intra prediction.
     fn decode_i8x8(&mut self, r: &mut BitReader, mb_x: usize, mb_y: usize) -> Result<(), MbError> {
-        let w4 = self.mb_w * 4;
-        if let Some(p) = self.mb_t8x8.get_mut(mb_y * self.mb_w + mb_x) {
+        let w4 = (Ix(self.mb_w) * 4).0;
+        if let Some(p) = self.mb_t8x8.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
             *p = true;
         }
         self.any_t8 = true;
@@ -10093,7 +8657,7 @@ impl FrameDecoder {
         let mut modes8 = [2u8; 4];
         for (b8, mode) in modes8.iter_mut().enumerate() {
             let (b8x, b8y) = (b8 % 2, b8 / 2);
-            let (bx, by) = (mb_x * 4 + b8x * 2, mb_y * 4 + b8y * 2);
+            let (bx, by) = ((Ix(mb_x) * 4 + Ix(b8x) * 2).0, (Ix(mb_y) * 4 + Ix(b8y) * 2).0);
             let predicted = self.predict_i4_mode(bx, by);
             let actual = if r.read_bit()? {
                 predicted
@@ -10108,7 +8672,7 @@ impl FrameDecoder {
             *mode = actual;
             for sy in 0..2 {
                 // Row fill: the 2x2 cell block is two contiguous PAIRS.
-                self.modes_y[(by + sy) * w4 + bx..][..2].fill(actual);
+                self.modes_y[((Ix(by) + sy) * w4 + bx).0..][..2].fill(actual);
             }
         }
 
@@ -10134,16 +8698,16 @@ impl FrameDecoder {
 
         let top_mb_avail = mb_y > 0
             && self.nbr_in_slice(mb_x, mb_y - 1)
-            && self.intra_nbr_ok(mb_x * 4, mb_y * 4 - 1);
+            && self.intra_nbr_ok((Ix(mb_x) * 4).0, (Ix(mb_y) * 4 - 1).0);
         let left_mb_avail = mb_x > 0
             && self.nbr_in_slice(mb_x - 1, mb_y)
-            && self.intra_nbr_ok(mb_x * 4 - 1, mb_y * 4);
+            && self.intra_nbr_ok((Ix(mb_x) * 4 - 1).0, (Ix(mb_y) * 4).0);
         self.nnz_cache_load(mb_x, mb_y);
 
         let mut nnz_raster = [0u8; 16];
         for b8 in 0..4 {
             let (b8x, b8y) = (b8 % 2, b8 / 2);
-            let (bx, by) = (mb_x * 4 + b8x * 2, mb_y * 4 + b8y * 2);
+            let (bx, by) = ((Ix(mb_x) * 4 + Ix(b8x) * 2).0, (Ix(mb_y) * 4 + Ix(b8y) * 2).0);
 
             // residual: 8×8 CAVLC = four 4×4 sub-blocks, coeff k of sub-block s
             // mapping to 8×8 scan position 4·k + s (spec §7.3.5.3.2), stored at
@@ -10184,14 +8748,14 @@ impl FrameDecoder {
             );
             for sy in 0..2 {
                 // Row fill: the 2x2 cell block is two contiguous PAIRS.
-                self.coded_y[(by + sy) * w4 + bx..][..2].fill(true);
+                self.coded_y[((Ix(by) + sy) * w4 + bx).0..][..2].fill(true);
             }
         }
 
         // ONE contiguous copy per macroblock row (see the I4x4 arm).
         for ry in 0..4usize {
-            let a = (mb_y * 4 + ry) * w4 + mb_x * 4;
-            self.nnz_y[a..a + 4].copy_from_slice(&nnz_raster[ry * 4..ry * 4 + 4]);
+            let a = ((Ix(mb_y) * 4 + ry) * w4 + Ix(mb_x) * 4).0;
+            self.nnz_y[a..][..4].copy_from_slice(&nnz_raster[(Ix(ry) * 4).0..(Ix(ry) * 4 + 4).0]);
         }
 
         self.decode_chroma(r, mb_x, mb_y, cbp_chroma, chroma_mode)
@@ -10222,7 +8786,7 @@ impl FrameDecoder {
         bx: usize,
         by: usize,
     ) -> ([u8; 16], [u8; 8], u8, bool) {
-        let (cw, w4) = (self.cw, self.mb_w * 4);
+        let (cw, w4) = (self.cw, (Ix(self.mb_w) * 4).0);
         let mut top = [0u8; 16];
         let mut left = [0u8; 8];
         let mut corner = 0;
@@ -10232,27 +8796,20 @@ impl FrameDecoder {
             let tr_avail = bx + 2 < w4
                 && self
                     .coded_y
-                    .get((by - 1) * w4 + (bx + 2))
+                    .get(((Ix(by) - 1) * w4 + (Ix(bx) + 2)).0)
                     .copied()
                     .unwrap_or(false)
                 && self.nbr_in_slice((bx + 2) / 4, (by - 1) / 4)
                 && self.intra_nbr_ok(bx + 2, by - 1);
             if tr_avail {
-                top[8..16].copy_from_slice(self.top_y_row(py, px + 8, 8));
+                top[8..16].copy_from_slice(self.top_y_row(py, (Ix(px) + 8).0, 8));
             } else {
                 let t7 = top[7];
                 top[8..16].fill(t7);
             }
         }
         if avail_left {
-            // STRIDED WALK, NOT STRIDED INDEXING. A span plus `col[i * cw]` still
-            // checks, because `i * cw <= 7 * cw` is not something LLVM derives
-            // against the span's own length; `step_by` on the iterator does the
-            // stride with no index at all, and `zip` bounds the count.
-            let base = py * cw + px - 1;
-            for (s, &v) in left.iter_mut().zip(self.rec_y[base..].iter().step_by(cw)) {
-                *s = v;
-            }
+            left = column(&self.rec_y, (Ix(py) * cw + px - 1).0, cw);
         }
         // Block D answers for itself: with a slice starting mid-row it can be in
         // another slice while the blocks above and left are in this one, and under
@@ -10291,7 +8848,7 @@ impl FrameDecoder {
         };
         self.step_qp(r.read_se()?)?;
         let qp = self.cur_qp;
-        let w4 = self.mb_w * 4;
+        let w4 = (Ix(self.mb_w) * 4).0;
 
         // luma DC
         self.nnz_cache_load(mb_x, mb_y);
@@ -10328,17 +8885,17 @@ impl FrameDecoder {
         // ONE contiguous copy per row (nothing reads `nnz_y` for this
         // macroblock in between - `nc_pred` predicts from `nnz_cache`).
         for by in 0..4usize {
-            let a = (mb_y * 4 + by) * w4 + mb_x * 4;
-            self.nnz_y[a..a + 4].copy_from_slice(&nnz_raster[by * 4..by * 4 + 4]);
+            let a = ((Ix(mb_y) * 4 + by) * w4 + Ix(mb_x) * 4).0;
+            self.nnz_y[a..][..4].copy_from_slice(&nnz_raster[(Ix(by) * 4).0..(Ix(by) * 4 + 4).0]);
         }
 
         // prediction + reconstruction
         let avail_top = mb_y > 0
             && self.nbr_in_slice(mb_x, mb_y - 1)
-            && self.intra_nbr_ok(mb_x * 4, mb_y * 4 - 1);
+            && self.intra_nbr_ok((Ix(mb_x) * 4).0, (Ix(mb_y) * 4 - 1).0);
         let avail_left = mb_x > 0
             && self.nbr_in_slice(mb_x - 1, mb_y)
-            && self.intra_nbr_ok(mb_x * 4 - 1, mb_y * 4);
+            && self.intra_nbr_ok((Ix(mb_x) * 4 - 1).0, (Ix(mb_y) * 4).0);
         self.recon_i16_luma(
             mb_x,
             mb_y,
@@ -10350,12 +8907,6 @@ impl FrameDecoder {
             &recon_dc,
             qp,
         );
-        // I_16x16 blocks are treated as DC for neighbor mode prediction.
-        for lby in 0..4usize {
-            let a = (mb_y * 4 + lby) * w4 + mb_x * 4;
-            self.modes_y[a..a + 4].fill(2);
-        }
-
         self.decode_chroma(r, mb_x, mb_y, cbp_chroma, chroma_mode)
     }
 
@@ -10371,10 +8922,10 @@ impl FrameDecoder {
         let qpc = self.chroma_qp_for(self.cur_qp);
         let avail_top = mb_y > 0
             && self.nbr_in_slice(mb_x, mb_y - 1)
-            && self.intra_nbr_ok(mb_x * 4, mb_y * 4 - 1);
+            && self.intra_nbr_ok((Ix(mb_x) * 4).0, (Ix(mb_y) * 4 - 1).0);
         let avail_left = mb_x > 0
             && self.nbr_in_slice(mb_x - 1, mb_y)
-            && self.intra_nbr_ok(mb_x * 4 - 1, mb_y * 4);
+            && self.intra_nbr_ok((Ix(mb_x) * 4 - 1).0, (Ix(mb_y) * 4).0);
 
         let mut c_recon_dc = [[0i32; 4]; 2];
         if cbp_chroma != 0 {
@@ -10396,7 +8947,7 @@ impl FrameDecoder {
                     let total = decode_residual_block_into::<15, 16>(r, nc, &mut ac)?;
                     self.chroma_nnz_cache_set(c, bx, by, total);
                     if let Some(n) =
-                        self.nnz_c[c & 1].get_mut((mb_y * 2 + by) * w2 + (mb_x * 2 + bx))
+                        self.nnz_c[c & 1].get_mut(((Ix(mb_y) * 2 + by) * w2 + (Ix(mb_x) * 2 + bx)).0)
                     {
                         *n = total;
                     }
@@ -10686,6 +9237,7 @@ impl FrameDecoder {
             bits_per_mb: self.bits_per_mb,
             mb_qp: core::mem::take(&mut self.mb_qp),
             bs_frame: core::mem::take(&mut self.bs_frame),
+            bs_above: core::mem::take(&mut self.bs_above),
             pk_prev: core::mem::take(&mut self.pk_prev),
             pk_cur: core::mem::take(&mut self.pk_cur),
             nnz_dbr: core::mem::take(&mut self.nnz_dbr),
@@ -10696,6 +9248,7 @@ impl FrameDecoder {
             nnz_c0: c0,
             nnz_c1: c1,
             modes_y: core::mem::take(&mut self.modes_y),
+            modes_rows: core::mem::take(&mut self.modes_rows),
             coded_y: core::mem::take(&mut self.coded_y),
             mv_y: core::mem::take(&mut self.mv_y),
             inter_y: core::mem::take(&mut self.inter_y),
@@ -10810,7 +9363,9 @@ fn cabac_unary(e: &mut Eng, data: &[u8], ctx: &mut Ctx, c: usize, off: usize) ->
             break;
         }
     }
-    sym
+    // `<= 512` by the cap above; the `min` (a no-op) hands callers that range,
+    // so `sym + 1` there needs no overflow test (H-05).
+    sym.min(512)
 }
 
 /// k-th order Exp-Golomb in bypass (`DecodeExpBypassCabac`). Out of line (it is the
@@ -10823,7 +9378,8 @@ fn cabac_exp_bypass(mut e: Eng, data: &[u8], mut count: i32) -> (u32, Eng) {
     loop {
         let c = e.decode_bypass(data);
         if c == 1 {
-            sym += 1 << count;
+            // At most sixteen terms, the last 2^15.
+            sym = sym.wrapping_add(1u32.wrapping_shl(count as u32));
             count += 1;
         }
         if c == 0 || count == 16 {
@@ -10834,10 +9390,10 @@ fn cabac_exp_bypass(mut e: Eng, data: &[u8], mut count: i32) -> (u32, Eng) {
     while count > 0 {
         count -= 1;
         if e.decode_bypass(data) != 0 {
-            sym2 |= 1 << count;
+            sym2 |= 1u32.wrapping_shl(count as u32);
         }
     }
-    (sym + sym2, e)
+    (sym.wrapping_add(sym2), e)
 }
 
 /// UEG0 coeff-level suffix (`DecodeUEGLevelCabac`): TU prefix at `c` (<=13) then an
@@ -10861,7 +9417,7 @@ fn cabac_ueg_level(e: &mut Eng, data: &[u8], ctx: &mut Ctx, c: usize) -> u32 {
     if tmp != 0 {
         let (v, e2) = cabac_exp_bypass(*e, data, 0);
         *e = e2;
-        code += v + 1;
+        code = code.wrapping_add(v).wrapping_add(1); // 14 + 2^17 at most
     }
     code
 }
@@ -10902,10 +9458,6 @@ const RP_CHROMA_AC: usize = 9; // U (V=10, same offsets)
 /// 232 + 199 = 431 reproduce the spec's coeff_abs_level_minus1 base exactly, so
 /// the level loop needs no special case at all.
 const RP_LUMA_8X8: usize = 6;
-
-// SIG8X8 / LAST8X8 moved to `rusty_h264_common::cabac_tables` (R6-1) so the encoder's
-// ctxBlockCat 5 writer shares the exact spec data this reader is validated against.
-use rusty_h264_common::cabac_tables::{LAST8X8, SIG8X8};
 
 /// One residual block (openh264 `ParseResidualBlockCabac`), generic over the 5 CABAC
 /// block categories. `rp` selects the context offsets. DC categories (I16 luma DC,
@@ -11002,24 +9554,23 @@ fn residual_block_eng<const RP: usize, const N: usize>(
     // wants `Min(i / NumC8x8, 2)` for its sig/last ctxIdxInc, which
     // diverges the day 4:2:2 (NumC8x8 == 2) is admitted.
     for i in 0..maxpos {
-        // Both maps are [u8; 64] and `i < maxpos <= 63`: `& 63` folds the checks.
-        let (mi, li) = if is8 {
-            (
-                (SIG8X8[i & 63] & 15) as usize,
-                (LAST8X8[i & 63] & 15) as usize,
-            )
-        } else {
-            (i, i)
-        };
-        if e.decode_decision(data, ctx, map + mi) != 0 {
+        // The 8x8 maps live in ONE table beside the state rows (vein D2): one
+        // address, and the `last` offset is loaded only for a significant position.
+        let mi = if is8 { crate::cabac::map8(i, 0) } else { i };
+        // ONE refill test per position (vein D2): the window holds 23 bits after
+        // a test and a sig/last pair consumes at most 12.
+        if e.decision_held(ctx, map + mi) != 0 {
             // `n <= maxpos < N` at every write: `& (N - 1)` is the own bound of `pos`.
             sig |= 1u64 << i;
-            if e.decode_decision(data, ctx, last + li) != 0 {
+            let li = if is8 { crate::cabac::map8(i, 1) } else { i };
+            if e.decision_held(ctx, last + li) != 0 {
                 last_hit = true;
                 break;
             }
         }
+        e.top_up(data);
     }
+    e.top_up(data);
     if !last_hit {
         sig |= 1u64 << maxpos;
     }
@@ -11028,26 +9579,34 @@ fn residual_block_eng<const RP: usize, const N: usize>(
     let one = 227 + RES_ONE[RP];
     let abs = one + 5;
     // `usize` with visible `min` bounds: as i32 the casts hid the ranges and every
-    // `one + c1` / `abs + c2` context index kept its `& 511` (one op per bin).
+    // `one + c1` / `abs + c2` context index kept its index mask (one op per bin).
     let maxc2 = RES_MAXC2[RP] as usize;
     let (mut c1, mut c2) = (1usize, 0usize);
     drop(_sg);
     let _lg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EntLvl);
     let mut m = sig;
     while m != 0 {
-        let i = 63 - m.leading_zeros() as usize;
-        m &= !(1u64 << i);
-        let mut level = 1 + e.decode_decision(data, ctx, one + c1) as i32;
+        // `m != 0`, so leading_zeros is in 0..=63 and `63 - lz == lz ^ 63`: the
+        // XOR form has no borrow for the overflow-checked build to test (H-05).
+        let i = (m.leading_zeros() ^ 63) as usize;
+        m &= !1u64.wrapping_shl(i as u32);
+        // One refill test per coefficient too: this bin and the sign take at
+        // most 7 bits, and the escape arm tests for itself.
+        let mut level = 1 + e.decision_held(ctx, one + c1) as i32;
         if level == 2 {
-            level += cabac_ueg_level(e, data, ctx, abs + c2) as i32;
+            // OVERFLOW (H-05): `cabac_ueg_level` returns at most 12 + 2^17
+            // (a 12-bin prefix and a 16-bit EG0 suffix), so `level` stays below
+            // 2^18 and neither the add nor the negation below can wrap.
+            level = level.wrapping_add(cabac_ueg_level(e, data, ctx, abs + c2) as i32);
             c2 = (c2 + 1).min(maxc2);
             c1 = 0;
         } else if c1 != 0 {
             c1 = (c1 + 1).min(4);
         }
         if e.decode_bypass_sign() != 0 {
-            level = -level;
+            level = level.wrapping_neg();
         }
+        e.top_up(data);
         // `out` is `[i32; N]` and every recorded position is <= maxpos < N, so
         // `& (N - 1)` is the own bound of the array -- a proof, not a relocation
         // (the runtime-length-slice form this replaces needed `.get_mut`).
@@ -11082,91 +9641,6 @@ struct ResidualOut<'a> {
     cac: &'a mut [[[i32; 16]; 4]; 2],
     /// Per-block totalCoeff, `iz`-indexed; must be zero on entry.
     nnzs: &'a mut [u8; 24],
-}
-
-/// The neighbour-record form of a macroblock per-block coefficient counts:
-/// luma in RASTER order (from the z-order `nnzs`, via G_SCAN4, which is its own
-/// inverse) and chroma Cb/Cr in the interleaved slot order the readers expect.
-/// Uncoded blocks are already 0 in `nnzs`, so the 0xff->0 scrub of the old
-/// cache-based export is gone with the 24 scattered cache reads.
-/// Explicit-weighted-prediction sample: `((s*w + round) >> denom) + o`, clipped.
-#[inline(always)]
-fn weight_sample(sample: u8, w: i32, o: i32, denom: i32) -> u8 {
-    let v = if denom >= 1 {
-        ((sample as i32 * w + (1 << (denom - 1))) >> denom) + o
-    } else {
-        sample as i32 * w + o
-    };
-    v.clamp(0, 255) as u8
-}
-
-/// CONST-WIDTH rows of the weighted-prediction loop (SIMD census 2026-09-05,
-/// finding #9). The two recon twins carried the IDENTICAL runtime-width loop
-/// (`for dx in 0..rw` over a masked index) and LLVM vectorised it to 500 packed
-/// ops in one inlining context and 53 in the other. A partition width is one
-/// of 16/8/4 (chroma 8/4/2); handing LLVM the trip count makes both contexts
-/// vectorise the same way. One row slice per row instead of a masked index per
-/// sample; the sample formula is unchanged.
-#[inline(always)]
-fn weight_rows<const W: usize>(
-    plane: &mut [u8],
-    stride: usize,
-    rx: usize,
-    ry: usize,
-    rh: usize,
-    w: i32,
-    o: i32,
-    denom: i32,
-) {
-    // (REFUTED, callgrind: an exact i16 path ahead of this loop - w, o and denom
-    // are bounded so every intermediate fits i16 - measured +320M Ir. The extra
-    // loop pushed `weight_block` out of line, and every call it serves is a 4x4
-    // block (4-sample rows), where sixteen lanes buy nothing. The callers now
-    // weight whole macroblocks or 8x8 quadrants; see `weight_mb_by_ref`.)
-    for dy in 0..rh {
-        let row = &mut plane[(ry + dy) * stride + rx..][..W];
-        for s in row.iter_mut() {
-            *s = weight_sample(*s, w, o, denom);
-        }
-    }
-}
-
-#[inline]
-fn weight_block(
-    plane: &mut [u8],
-    stride: usize,
-    rx: usize,
-    ry: usize,
-    rw: usize,
-    rh: usize,
-    w: i32,
-    o: i32,
-    denom: i32,
-) {
-    match rw {
-        16 => weight_rows::<16>(plane, stride, rx, ry, rh, w, o, denom),
-        8 => weight_rows::<8>(plane, stride, rx, ry, rh, w, o, denom),
-        4 => weight_rows::<4>(plane, stride, rx, ry, rh, w, o, denom),
-        2 => weight_rows::<2>(plane, stride, rx, ry, rh, w, o, denom),
-        _ => {
-            for dy in 0..rh {
-                for dx in 0..rw {
-                    let i = (ry + dy) * stride + rx + dx;
-                    if let Some(s) = plane.get_mut(i) {
-                        *s = weight_sample(*s, w, o, denom);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Residual class of an intra 4x4 block (see `FrameDecoder::i4_prepare`).
-#[derive(Clone, Copy)]
-enum I4Res {
-    Zero,
-    Flat(i32),
-    Idx(u8),
 }
 
 /// z-order index of the 4x4 block at raster (x, y) -- inverse of `LUMA_4X4_SCAN_XY`.
@@ -11428,121 +9902,8 @@ impl PixelCtx {
 
     fn chroma_qp_for(&self, qp: u8) -> u8 {
         rusty_h264_common::predict::chroma_qp(
-            ((qp as i32 + self.chroma_qp_offset).clamp(0, 51)) as u8,
+            ((qp as i32).wrapping_add(self.chroma_qp_offset).clamp(0, 51)) as u8,
         )
-    }
-
-    /// Per-(qp, list) dequant constants for the fused scan-order kernel (worker twin).
-    #[inline]
-    fn dq_const(&self, qp: u8, list: usize) -> DequantQp {
-        match &self.scaling {
-            Some(s) => DequantQp::weighted(qp, &s[list]),
-            None => DQ_FLAT[(qp as usize).min(51)],
-        }
-    }
-
-    fn dequant_dc4(&self, level: i32, qp: u8, list: usize) -> i32 {
-        rusty_h264_common::transform::dequantize_dc4(
-            level,
-            qp,
-            self.scaling.as_ref().map(|sc| sc[list][0]),
-        )
-    }
-
-    fn deq8(&self, raster: &[i32; 64], qp: u8, list: usize) -> [i32; 64] {
-        // Prebuilt per-(qp, list) constants: the flat table at zero cost, or one
-        // 64-entry build per macroblock for scaling lists (was 64 x two lookups +
-        // a multiply per coefficient on every block).
-        match &self.scaling8 {
-            Some(s) => dequantize_8x8_dq(raster, &Dequant8Qp::build(qp, &s[list])),
-            None => dequantize_8x8_dq(raster, &DQ8_FLAT[(qp as usize).min(51)]),
-        }
-    }
-
-    fn dequant_chroma_dc(&self, levels: &[i32; 4], qp: u8, list: usize) -> [i32; 4] {
-        match &self.scaling {
-            Some(sc) => inverse_quant_chroma_dc_weighted(levels, qp, sc[list][0]),
-            None => inverse_quant_chroma_dc(levels, qp),
-        }
-    }
-
-    /// Explicit weighting of a whole macroblock prediction whose sixteen 4x4
-    /// blocks reference `gref` (list 0): ONE call when every block shares a
-    /// reference, one per 8x8 quadrant that does, and per 4x4 block only inside
-    /// a quadrant that mixes references.
-    ///
-    /// WIN (callgrind): the callers weighted all sixteen 4x4 blocks one by one -
-    /// 48 `weight_block` calls per macroblock, every luma row 4 samples and every
-    /// chroma row 2. Weighting is a per-sample map whose (w, o) depends only on
-    /// the reference, so weighting a region in one call or in pieces writes the
-    /// same bytes.
-    fn weight_mb_by_ref(&self, pred_y: &mut [u8; 256], c_pred: &mut [[u8; 64]; 2], gref: &[usize; 16]) {
-        let r0 = gref[0];
-        if gref.iter().all(|&r| r == r0) {
-            self.weight_partition(pred_y, c_pred, 0, r0, 0, 0, 16, 16);
-            return;
-        }
-        for q in 0..4usize {
-            let (qx, qy) = ((q & 1) * 2, (q >> 1) * 2);
-            let b = |dx: usize, dy: usize| gref[((qy + dy) * 4 + qx + dx) & 15];
-            let r = b(0, 0);
-            if b(1, 0) == r && b(0, 1) == r && b(1, 1) == r {
-                self.weight_partition(pred_y, c_pred, 0, r, qx * 4, qy * 4, 8, 8);
-            } else {
-                for dy in 0..2usize {
-                    for dx in 0..2usize {
-                        let (bx, by) = (qx + dx, qy + dy);
-                        self.weight_partition(pred_y, c_pred, 0, b(dx, dy), bx * 4, by * 4, 4, 4);
-                    }
-                }
-            }
-        }
-    }
-
-    fn weight_partition(
-        &self,
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
-        list: usize,
-        refi: usize,
-        rx: usize,
-        ry: usize,
-        rw: usize,
-        rh: usize,
-    ) {
-        let Some(wt) = &self.weights else { return };
-        // REFUTED, reverted: row-slicing these loops measured +28% instructions
-        // on `weight_partition` (the extents are runtime values, so the slice
-        // bounds cost more than the per-sample checks they replaced). The real
-        // win for this function was hoisting the identity test to its CALLERS,
-        // which stands.
-        // RESOLVE ONCE, APPLY MANY. `apply_luma` re-read `self.luma[list][refi]`
-        // — an array index, a Vec deref and an element index, two of them bounds
-        // checked — on EVERY sample, up to 256 luma plus 128 chroma per call.
-        // The weight is a property of the partition, not of the pixel. (The loop
-        // SHAPE is untouched: row-slicing it is refuted above.)
-        // MASKED, not row-sliced. `pred_y` is a fixed `[u8; 256]` and `c_pred` a
-        // `[[u8; 64]; 2]`, so `& 255` / `& 63` are no-ops that prove the index
-        // outright — where SLICING these loops cost +28% (the extents are runtime
-        // values, so the slice bounds outweigh the checks). Same lesson as
-        // `luma_centre`: the refutation was of one SHAPE, not of the goal.
-        let (lw, lo) = wt.luma_wo(list, refi);
-        weight_block(pred_y, 16, rx, ry, rw, rh, lw, lo, wt.luma_log2_denom);
-        let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
-        for cc in 0..2 {
-            let (cw, co) = wt.chroma_wo(list, refi, cc);
-            weight_block(
-                &mut c_pred[cc & 1],
-                8,
-                crx,
-                cry,
-                crw,
-                crh,
-                cw,
-                co,
-                wt.chroma_log2_denom,
-            );
-        }
     }
 
     fn recon_p_inter(&mut self, j: &PInterJob) {
@@ -11551,209 +9912,10 @@ impl PixelCtx {
         // (which interleaves with parsing and must save/restore), every PixelCtx
         // job sets it from the job before any reader, so no restore is needed.
         self.cur_qp = j.qp;
-        // ---- Recon: motion-comp (per 4×4 luma / co-located 2×2 chroma using the
-        // committed grid MV — the 6-tap/bilinear filter is per-output-pixel, so
-        // per-block MC is bit-identical to per-partition MC) + residual add via the
-        // SAME reconstruct_4x4 as intra, with the MC output as the prediction.
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
-        {
-            // MC-CALL COALESCING (side-by-side descent, dec target #2): the old
-            // loop paid 16 mc_luma(4×4) + 32 mc_chroma(2×2) per MB regardless of
-            // partitioning — 48 calls even for a single-MV 16×16 MB, and the
-            // per-call glue around 2.4M calls was ~40% of decoding real-world
-            // (x264) streams. The 6-tap/bilinear filters are per-output-pixel,
-            // so merging blocks with equal (mv, ref) into one wider MC call is
-            // BIT-IDENTICAL; the rect ladder mirrors the partition shapes.
-            let _ms = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMcStage);
-            let (rh16, cch) = (self.mb_h * 16, self.mb_h * 8);
-            // E2: the worker owns no syntax grids — the job carries the
-            // committed per-block motion (filled at parse time).
-            let gmv = j.gmv;
-            let mut gref = [0usize; 16];
-            for k in 0..16 {
-                gref[k] = (j.gref[k] as usize).min(self.refs.len() - 1);
-            }
-            // All blocks of the rect (in 4×4-block units) match its top-left?
-            let rect_eq = |x4: usize, y4: usize, w4: usize, h4: usize| -> bool {
-                let t = y4 * 4 + x4;
-                (0..h4).all(|dy| {
-                    (0..w4).all(|dx| {
-                        let b = ((y4 + dy) * 4 + (x4 + dx)) & 15;
-                        gmv[b] == gmv[t] && gref[b] == gref[t]
-                    })
-                })
-            };
-            let refs = &self.refs;
-            let (cw, ccw) = (self.cw, self.ccw);
-            let mc_rect = |x4: usize,
-                           y4: usize,
-                           w4: usize,
-                           h4: usize,
-                           pred_y: &mut [u8; 256],
-                           c_pred: &mut [[u8; 64]; 2]| {
-                let b = y4 * 4 + x4;
-                let (mv, gr) = (gmv[b & 15], gref[b & 15]);
-                // `gref` holds a reference-list slot; a slot the list
-                // does not have means there is nothing to predict from,
-                // so the rect is left as it stands.
-                let Some(reference) = refs.get(gr) else {
-                    return;
-                };
-                let (w, h) = (w4 * 4, h4 * 4);
-                // A FULL-WIDTH rect (w == 16, so x4 == 0) occupies contiguous
-                // whole rows of `pred_y` — the MC output layout and the
-                // destination layout coincide, so MC writes the prediction
-                // buffer DIRECTLY. The staging copy exists only for narrow
-                // rects, whose rows really are strided in `pred_y`. This is
-                // the diagnosis's "stage-boundary materialization" tax paid
-                // by the dominant 16×16/16×8 shapes: 256 B of `t` zeroing
-                // plus a 256 B copy per rect, for nothing.
-                if w == 16 {
-                    rusty_h264_common::inter::with_mc_scratch(|scr| {
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &reference.luma_guard(reference.ch),
-                            reference.lstride(),
-                            crate::LPAD,
-                            cw,
-                            rh16,
-                            j.mbx * 16,
-                            j.mby * 16 + y4 * 4,
-                            w,
-                            h,
-                            i32::from(mv.0),
-                            i32::from(mv.1),
-                            &mut pred_y[y4 * 64..y4 * 64 + w * h],
-                        )
-                    });
-                } else {
-                    // Narrow rect: at most 8 x 16 samples (Ir vein V2, sized to the arm).
-                    let mut t = [0u8; 128];
-                    rusty_h264_common::inter::with_mc_scratch(|scr| {
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &reference.luma_guard(reference.ch),
-                            reference.lstride(),
-                            crate::LPAD,
-                            cw,
-                            rh16,
-                            j.mbx * 16 + x4 * 4,
-                            j.mby * 16 + y4 * 4,
-                            w,
-                            h,
-                            i32::from(mv.0),
-                            i32::from(mv.1),
-                            &mut t[..w * h],
-                        )
-                    });
-                    let _pb =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                    copy_rows(&mut pred_y[..], (y4 * 4) * 16 + x4 * 4, 16, &t, w, h);
-                }
-                let (cw4, ch4) = (w4 * 2, h4 * 2);
-                let nc = cw4 * ch4;
-                let (gu, gv) = (
-                    reference.chroma_guard(0, reference.ch),
-                    reference.chroma_guard(1, reference.ch),
-                );
-                // U+V paired: one setup serves both planes (see
-                // mc_chroma_padded_pair). Full-width coincidence:
-                // cw4 == 8 rows are contiguous in the 8-wide plane.
-                if cw4 == 8 {
-                    let [cu, cv] = &mut *c_pred;
-                    rusty_h264_common::inter::mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        reference.cstride(),
-                        crate::CPAD,
-                        ccw,
-                        cch,
-                        j.mbx * 8,
-                        j.mby * 8 + y4 * 2,
-                        cw4,
-                        ch4,
-                        i32::from(mv.0),
-                        i32::from(mv.1),
-                        &mut cu[y4 * 16..y4 * 16 + nc],
-                        &mut cv[y4 * 16..y4 * 16 + nc],
-                    );
-                } else {
-                    let (mut tu, mut tv) = ([0u8; 32], [0u8; 32]);
-                    rusty_h264_common::inter::mc_chroma_padded_pair(
-                        &gu,
-                        &gv,
-                        reference.cstride(),
-                        crate::CPAD,
-                        ccw,
-                        cch,
-                        j.mbx * 8 + x4 * 2,
-                        j.mby * 8 + y4 * 2,
-                        cw4,
-                        ch4,
-                        i32::from(mv.0),
-                        i32::from(mv.1),
-                        &mut tu[..nc],
-                        &mut tv[..nc],
-                    );
-                    let _pb =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-                    let c0 = (y4 * 2) * 8 + x4 * 2;
-                    copy_rows(&mut c_pred[0][..], c0, 8, &tu, cw4, ch4);
-                    copy_rows(&mut c_pred[1][..], c0, 8, &tv, cw4, ch4);
-                }
-            };
-            if rect_eq(0, 0, 4, 4) {
-                mc_rect(0, 0, 4, 4, &mut pred_y, &mut c_pred);
-            } else if rect_eq(0, 0, 4, 2) && rect_eq(0, 2, 4, 2) {
-                mc_rect(0, 0, 4, 2, &mut pred_y, &mut c_pred);
-                mc_rect(0, 2, 4, 2, &mut pred_y, &mut c_pred);
-            } else if rect_eq(0, 0, 2, 4) && rect_eq(2, 0, 2, 4) {
-                mc_rect(0, 0, 2, 4, &mut pred_y, &mut c_pred);
-                mc_rect(2, 0, 2, 4, &mut pred_y, &mut c_pred);
-            } else {
-                for q in 0..4usize {
-                    let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
-                    if rect_eq(qx, qy, 2, 2) {
-                        mc_rect(qx, qy, 2, 2, &mut pred_y, &mut c_pred);
-                    } else if rect_eq(qx, qy, 2, 1) && rect_eq(qx, qy + 1, 2, 1) {
-                        mc_rect(qx, qy, 2, 1, &mut pred_y, &mut c_pred);
-                        mc_rect(qx, qy + 1, 2, 1, &mut pred_y, &mut c_pred);
-                    } else if rect_eq(qx, qy, 1, 2) && rect_eq(qx + 1, qy, 1, 2) {
-                        mc_rect(qx, qy, 1, 2, &mut pred_y, &mut c_pred);
-                        mc_rect(qx + 1, qy, 1, 2, &mut pred_y, &mut c_pred);
-                    } else {
-                        for j in 0..4usize {
-                            mc_rect(qx + (j % 2), qy + (j / 2), 1, 1, &mut pred_y, &mut c_pred);
-                        }
-                    }
-                }
-            }
-            // EXPLICIT WEIGHTED PREDICTION (spec 8.4.2.3). The CAVLC inter
-            // path weights each partition after MC; the MC-call-coalescing
-            // rewrite of this CABAC path lost it, and nothing caught that
-            // because the effect is invisible unless a stream actually
-            // carries non-default weights. x264's `weightp` DUPLICATES a
-            // reference and distinguishes the copy ONLY by its weights, so
-            // every macroblock picking the weighted index decoded unweighted
-            // -- a silent, accumulating luma drift.
-            //
-            // Applied per 4x4 block rather than per partition: the weight
-            // depends solely on the block's reference index, so the two are
-            // equivalent, and `gref` already holds it for every block
-            // regardless of which rect ladder rung ran.
-            if self.weights.is_some() {
-                self.weight_mb_by_ref(&mut pred_y, &mut c_pred, &gref);
-            }
-        }
-        // Residual add — the SAME helper the B path uses (this inline
-        // copy was a duplicate; deduped when the zero-block fast path
-        // landed so both paths share it).
+        self.p_mc(j.mbx, j.mby, &j.gmv, &j.gref);
         self.add_inter_residual(
             j.mbx,
             j.mby,
-            &pred_y,
-            &c_pred,
             Some(&j.luma_scan),
             j.t8.then_some(&j.luma8),
             &j.cdc,
@@ -11763,334 +9925,53 @@ impl PixelCtx {
         );
     }
 
-    /// D9b: P inter with `cbp == 0` — MC + plane copy (worker twin of FrameDecoder).
+    /// D9b: P inter with `cbp == 0`: the prediction is the reconstruction.
     fn recon_p_inter_nores(&mut self, j: &PInterNoResJob) {
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
-        // `self.refs.len() - 1` was re-loaded on every one of the sixteen
-        // iterations; it is a per-macroblock invariant. Written once, not
-        // zeroed-then-filled.
-        let nrefs = self.refs.len() - 1;
-        let gref: [usize; 16] = core::array::from_fn(|k| (j.gref[k] as usize).min(nrefs));
-        coalesce_p_inter_mc(
-            &self.refs,
-            self.cw,
-            self.ccw,
-            self.mb_h,
-            j.mbx,
-            j.mby,
-            &j.gmv,
-            &gref,
-            &mut pred_y,
-            &mut c_pred,
-        );
-        // The identity early-out lives INSIDE `weight_partition`, so an x264
-        // stream - which carries a pred_weight_table in EVERY P slice, identity
-        // outside fades - still paid sixteen calls per macroblock to be told
-        // there was nothing to do. Hoisted to one test.
-        if self.weights.is_some() && !self.weights_l0id {
-            self.weight_mb_by_ref(&mut pred_y, &mut c_pred, &gref);
-        }
-        // ONE span per plane: the destination is a stack of contiguous runs a
-        // fixed stride apart, so the rows share a single bounds check instead of
-        // one each (16 + 8 + 8 of them).
-        let (cw, ccw) = (self.cw, self.ccw);
-        let ybase = (j.mby * 16) * cw + j.mbx * 16;
-        let ywin = &mut self.rec_y[ybase..ybase + 15 * cw + 16];
-        for dy in 0..16 {
-            ywin[dy * cw..dy * cw + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
-        }
-        let cbase = (j.mby * 8) * ccw + j.mbx * 8;
-        for c in 0..2 {
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            let cwin = &mut plane[cbase..cbase + 7 * ccw + 8];
-            for dy in 0..8 {
-                cwin[dy * ccw..dy * ccw + 8].copy_from_slice(&c_pred[c][dy * 8..dy * 8 + 8]);
-            }
-        }
+        self.p_mc(j.mbx, j.mby, &j.gmv, &j.gref);
+    }
+
+    /// Predicts a P macroblock into the picture from the motion its job carries
+    /// (E2: the worker owns no syntax grids).
+    fn p_mc(&mut self, mbx: usize, mby: usize, gmv: &[(i16, i16); 16], gref: &[u8; 16]) {
+        let nrefs = self.refs.len().saturating_sub(1);
+        let k = core::array::from_fn(|i| motion_key(gmv[i], (gref[i] as usize).min(nrefs)));
+        let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
+        p_macroblock(&self.refs, wt, &mut picture!(self), mbx, mby, &k);
     }
 
     fn recon_p_skip(&mut self, mb_x: usize, mb_y: usize, mv: (i32, i32)) {
         crate::RefFrame::set_mc_row_need(mb_y, self.mb_h * 16);
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
-
-        let mut pred = [0u8; 256];
-        let Some(rf0) = self.refs.first() else { return };
-        mc_luma_padded(
-            &rf0.luma_guard(rf0.ch),
-            rf0.lstride(),
-            crate::LPAD,
-            self.cw,
-            ch,
-            mb_x * 16,
-            mb_y * 16,
-            16,
-            16,
-            mv.0,
-            mv.1,
-            &mut pred,
-        );
-        if let Some(wt) = &self.weights {
-            for p in pred.iter_mut() {
-                *p = wt.apply_luma(*p, 0, 0);
-            }
-        }
-        {
-            let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
-            // ONE span for the sixteen rows (see `recon_p_inter_nores`).
-            let (cw, base) = (self.cw, (mb_y * 16) * self.cw + mb_x * 16);
-            let win = &mut self.rec_y[base..base + 15 * cw + 16];
-            for dy in 0..16 {
-                win[dy * cw..dy * cw + 16].copy_from_slice(&pred[dy * 16..dy * 16 + 16]);
-            }
-        }
-        for c in 0..2 {
-            let mut pc = [0u8; 64];
-            let Some(rf0) = self.refs.first() else { return };
-            let rc = if c == 0 {
-                &*rf0.chroma_guard(0, rf0.ch)
-            } else {
-                &*rf0.chroma_guard(1, rf0.ch)
-            };
-            mc_chroma_padded(
-                rc,
-                rf0.cstride(),
-                crate::CPAD,
-                self.ccw,
-                cch,
-                mb_x * 8,
-                mb_y * 8,
-                8,
-                8,
-                mv.0,
-                mv.1,
-                &mut pc,
-            );
-            if let Some(wt) = &self.weights {
-                for p in pc.iter_mut() {
-                    *p = wt.apply_chroma(*p, 0, 0, c);
-                }
-            }
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            for dy in 0..8 {
-                let d = (mb_y * 8 + dy) * self.ccw + mb_x * 8;
-                plane[d..d + 8].copy_from_slice(&pc[dy * 8..dy * 8 + 8]);
-            }
-        }
+        let wt = self.weights.as_ref();
+        p_part(&self.refs, wt, &mut picture!(self), 0, mb_x * 16, mb_y * 16, 16, 16, mv);
     }
 
+    /// Adds a macroblock's parsed residual to the prediction in the picture
+    /// (see [`into_picture::add_residual`]) at the current QP.
     fn add_inter_residual(
         &mut self,
         mb_x: usize,
         mb_y: usize,
-        pred_y: &[u8; 256],
-        c_pred: &[[u8; 64]; 2],
         luma_scan: Option<&[[i32; 16]; 16]>,
-        // `Some` when the macroblock carries transform_size_8x8_flag: four 8x8
-        // blocks in 8x8 scan order, replacing the sixteen 4x4 luma blocks.
         luma8: Option<&[[i32; 64]; 4]>,
         cdc: &[[i32; 4]; 2],
         cac: Option<&[[[i32; 16]; 4]; 2]>,
         cbp_chroma: u32,
-        // Parsed totalCoeff per block, indexed exactly as the parse's `iz`:
-        // [0..16] luma 4x4 z-order (for t8, the 8x8 count sits at `id8*4`),
-        // [16..24] chroma AC as `16 + c*4 + id4`. The parser already counted
-        // every significant coefficient; re-deriving the counts here scanned
-        // 16-64 array elements per block (~400 loads/MB) for information the
-        // caller was holding — the diagnosis's stage-boundary re-derivation tax.
         nnzs: &[u8; 24],
     ) {
-        // A `None` field means the parse wrote nothing there; every read below
-        // is guarded by a zero-count test, so the shared zero plane is
-        // read-equivalent to the per-macroblock zeroed stack array it replaces.
-        let luma_scan = luma_scan.unwrap_or(&ZERO_LUMA_SCAN);
-        let cac = cac.unwrap_or(&ZERO_CAC);
-        let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecResidAdd);
-        let qp = self.cur_qp;
-        let qpc = self.chroma_qp_for(qp);
-        if let Some(l8) = luma8 {
-            // INTER 8x8 luma: same primitives the I_8x8 and CAVLC paths use.
-            for b8 in 0..4usize {
-                let (b8x, b8y) = (b8 % 2, b8 / 2);
-                // Summed, not slot 0: with per-4x4 counts in the CAVLC case, slot 0
-                // is only the first sub-block and can be 0 while the block is coded.
-                let nnz: u32 = (0..4).map(|k| nnzs[b8 * 4 + k] as u32).sum();
-                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
-                if nnz == 0 {
-                    // Zero residual: recon == pred — same shortcut as the
-                    // FrameDecoder twin.
-                    edcstat::bump(&edcstat::T8_ZERO, 1);
-                    for dy in 0..8 {
-                        let d = (py + dy) * self.cw + px;
-                        let po = (b8y * 8 + dy) * 16 + b8x * 8;
-                        self.rec_y[d..d + 8].copy_from_slice(&pred_y[po..po + 8]);
-                    }
-                } else {
-                    // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
-                    // The parse stored the levels in RASTER order (`ZZ8_RASTER`).
-                    let deq = self.deq8(&l8[b8], qp, 1);
-                    // FUSED 8x8 IDCT + add straight from the macroblock prediction
-                    // into the plane (`reconstruct_8x8_into`): no 64-sample i32
-                    // prediction gather, no [u8; 64] staging block, no row copies.
-                    // Present in BOTH the main path and the EDC worker twin.
-                    reconstruct_8x8_into(
-                        &deq,
-                        &pred_y[..],
-                        (b8y * 8) * 16 + b8x * 8,
-                        16,
-                        &mut self.rec_y,
-                        py * self.cw + px,
-                        self.cw,
-                    );
-                }
-            }
-        }
-        // RESIDUAL LADDER, then the SIMD IDCT+add kernel per parked block (SIMD census
-        // 2026-09-05). The zero and DC-only ladders write the plane in the loop;
-        // every other coded block parks its dequantised coefficients here and is
-        // reconstructed by `reconstruct_4x4_into` = accel `idct4x4_add` (in-register
-        // transposes, exact on i32). A lane-per-block BATCHED form was tried first
-        // and lost on all-intra content: its scalar gathers cost more than the
-        // butterflies they vectorised.
-        let dq3 = self.dq_const(qp, 3);
-        for (blk, &(lbx, lby)) in LUMA_4X4_SCAN_XY.iter().enumerate() {
-            if luma8.is_some() {
-                break;
-            }
-            let nnz = nnzs[blk];
-            let cw = self.cw;
-            let p_off = (lby * 4) * 16 + lbx * 4;
-            let r_off = (mb_y * 4 + lby) * 4 * cw + (mb_x * 4 + lbx) * 4;
-            if nnz == 0 {
-                // Zero residual → recon == prediction EXACTLY (the integer IDCT is
-                // linear so zeros map to zeros, and pred is already 0..=255) — copy
-                // the pred rows straight into the plane. On real (sparse-cbp)
-                // streams this is MOST of the 4×4 blocks.
-                for r in 0..4 {
-                    self.rec_y[r_off + r * cw..r_off + r * cw + 4]
-                        .copy_from_slice(&pred_y[p_off + r * 16..p_off + r * 16 + 4]);
-                }
-                continue;
-            }
-            // DC-ONLY: the sole significant coefficient is scan position 0 (the
-            // zig-zag starts at DC, and un_scan keeps it at raster 0), so the
-            // whole dequant + IDCT collapses to one multiply and a flat add.
-            if nnz == 1 && luma_scan[blk][0] != 0 {
-                let f = self.dequant_dc4(luma_scan[blk][0], qp, 3);
-                reconstruct_4x4_dc_into(
-                    (f + 32) >> 6,
-                    pred_y,
-                    p_off,
-                    16,
-                    &mut self.rec_y,
-                    r_off,
-                    cw,
-                );
-            } else {
-                // Fused un-scan + dequant over ONLY the significant coefficients,
-                // then IDCT + add + clip straight into the plane — no `qb`, no
-                // `deq`-from-dense, no `predb` gather, no `s`, no `store` call.
-                //
-                // HYBRID: the scatter walks scan positions with a data-dependent
-                // branch per slot, which beats the branchless dense 16-multiply
-                // loop only while the block is SPARSE. The DC/zero fast paths
-                // already removed the sparsest blocks, so the population here
-                // skews denser — above ~6 coefficients the dense loop wins.
-                // FUSED: un-scan + dequant + IDCT + add in one kernel call (dense-over-scatter round).
-                reconstruct_4x4_scan_into::<false>(
-                    &luma_scan[blk],
-                    &dq3,
-                    0,
-                    pred_y,
-                    p_off,
-                    16,
-                    &mut self.rec_y,
-                    r_off,
-                    cw,
-                );
-            }
-        }
-        let ccw = self.ccw;
-        // NO CHROMA RESIDUAL AT ALL (Ir vein V7, 2026-11-08): with `cbp_chroma == 0`
-        // every chroma block takes the zero arm below (DC dequantises to 0, no AC,
-        // no count is written), i.e. the reconstruction IS the prediction. Copy each
-        // 8x8 plane as eight 8-byte rows and skip the per-block ladder and its
-        // dequant setup. (The chroma loop is the end of this function.)
-        if cbp_chroma == 0 {
-            let r0 = (mb_y * 8) * ccw + mb_x * 8;
-            for (plane, pc) in [(&mut self.rec_u, &c_pred[0]), (&mut self.rec_v, &c_pred[1])] {
-                for r in 0..8 {
-                    plane[r0 + r * ccw..][..8].copy_from_slice(&pc[r * 8..][..8]);
-                }
-            }
-            return;
-        }
-        let mut c_dc = [[0i32; 4]; 2];
-        for c in 0..2 {
-            c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
-        }
-        let dqc = [self.dq_const(qpc, 4), self.dq_const(qpc, 5)];
-        for c in 0..2 {
-            for &(bx, by) in &CHROMA_4X4_SCAN_XY {
-                let mut ac_nz = false;
-                if cbp_chroma == 2 {
-                    let n = nnzs[(16 + c * 4 + by * 2 + bx).min(23)];
-                    ac_nz = n != 0;
-                }
-                let dc = c_dc[c & 1][(by * 2 + bx) & 3];
-                let p_off = (by * 4) * 8 + bx * 4;
-                let r_off = (mb_y * 2 + by) * 4 * ccw + (mb_x * 2 + bx) * 4;
-                let plane = if c == 0 {
-                    &mut self.rec_u
-                } else {
-                    &mut self.rec_v
-                };
-                if dc == 0 && !ac_nz {
-                    // Zero residual (no AC, zero DC) → recon == prediction exactly.
-                    for r in 0..4 {
-                        plane[r_off + r * ccw..r_off + r * ccw + 4]
-                            .copy_from_slice(&c_pred[c][p_off + r * 8..p_off + r * 8 + 4]);
-                    }
-                    continue;
-                }
-                // DC-ONLY (no coded AC — covers every cbp_chroma==1 block and the
-                // AC-empty blocks of cbp_chroma==2): the chroma DC arrives ALREADY
-                // dequantized, so the residual is `(dc + 32) >> 6` flat.
-                if !ac_nz {
-                    reconstruct_4x4_dc_into(
-                        (dc + 32) >> 6,
-                        &c_pred[c],
-                        p_off,
-                        8,
-                        plane,
-                        r_off,
-                        ccw,
-                    );
-                    continue;
-                }
-                // AC-only scan: index i is overall scan position i+1 (ac_shift=1).
-                // Same sparse/dense hybrid as luma.
-                reconstruct_4x4_scan_into::<true>(
-                    &cac[c & 1][(by * 2 + bx) & 3],
-                    &dqc[c & 1],
-                    dc,
-                    &c_pred[c],
-                    p_off,
-                    8,
-                    plane,
-                    r_off,
-                    ccw,
-                );
-            }
-        }
+        let qps = (self.cur_qp, self.chroma_qp_for(self.cur_qp));
+        add_residual(
+            &mut picture!(self),
+            self.scaling.as_ref(),
+            self.scaling8.as_ref(),
+            qps,
+            (mb_x, mb_y),
+            luma_scan,
+            luma8,
+            cdc,
+            cac,
+            cbp_chroma,
+            nnzs,
+        );
     }
 
     fn filter_row(&mut self, r: usize) {
@@ -12171,7 +10052,6 @@ pub(crate) mod cpystat {
 
     classes! {
         POOL_CLEAR => "per-picture grid re-arm (refill: clear + resize)",
-        REF_BUILD  => "per-REFERENCE-picture motion clone (ref_poc expansion GONE)",
         PROGRESS_SLOT => "progress-slot motion grids, allocated then replaced",
         PRED_REC   => "pred->rec plane store (the MB's own pixels)",
         RECON_REC  => "recon->rec plane store (residual path)",
@@ -12626,576 +10506,40 @@ pub(crate) struct BJob {
 }
 
 impl PixelCtx {
-    fn b_mc(
-        &self,
-        mb_x: usize,
-        mb_y: usize,
-        px: usize,
-        py: usize,
-        rw: usize,
-        rh: usize,
-        refi0: i32,
-        mv0: (i32, i32),
-        refi1: i32,
-        mv1: (i32, i32),
-        pred_y: &mut [u8; 256],
-        c_pred: &mut [[u8; 64]; 2],
-        wparam: Option<(i32, i32)>,
-    ) {
-        let _gb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBMc);
-        // Malformed-stream armor, mirroring the P path: now that B slices actually
-        // PARSE ref_idx (they used to be hardcoded to 0), a mutated stream can hand
-        // us an index past the end of either list. Clamp rather than panic — the
-        // crate is `forbid(unsafe_code)` and fuzz-gated to never panic, and a
-        // wrong picture on garbage input carries no conformance duty.
-        let refi0 = if refi0 >= 0 {
-            (refi0 as usize).min(self.refs.len().saturating_sub(1)) as i32
-        } else {
-            -1
-        };
-        let refi1 = if refi1 >= 0 {
-            (refi1 as usize).min(self.refs1.len().saturating_sub(1)) as i32
-        } else {
-            -1
-        };
-        if (refi0 >= 0 && self.refs.is_empty()) || (refi1 >= 0 && self.refs1.is_empty()) {
-            return;
-        }
-        let (ch, cch) = (self.mb_h * 16, self.mb_h * 8);
-        // E3: implicit weights are PARSE-side (they read the ref lists' POCs);
-        // the region carries the resolved pair.
-        let weights = wparam;
-        // Bi-prediction blend: the weights decision is LOOP-INVARIANT, so every
-        // blend site below matches on `weights` ONCE and runs a branch-free
-        // pixel loop — the unweighted `(p+q+1)>>1` average then autovectorizes
-        // (the per-pixel closure this replaces hid the invariant behind a
-        // capture, and its chroma form was a &dyn call PER PIXEL).
-        // FULL-WIDTH regions (px == 0, rw == 16 — every 16×16/16×8 partition and
-        // most direct regions) occupy contiguous rows of `pred_y`, so MC writes
-        // the destination DIRECTLY: uni-pred needs no staging at all, bi-pred
-        // stages only the second list and blends in place. The staging arrays
-        // (512 B zeroed per call before this) now exist only on the branches
-        // that read them. Same fusion as the P path's mc_rect (WHYS Part 8).
-        let full = px == 0 && rw == 16;
-        let _gl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBLuma);
-        // One scratch borrow for the whole region — both bi-pred passes included.
-        // The closure yields whether the arm already ran the chroma half (the
-        // bi-pred full-width arm does, to keep its staging alive) — a plain
-        // `return` inside would exit the CLOSURE only and chroma would run twice.
-        let chroma_done =
-            rusty_h264_common::inter::with_mc_scratch(|scr| match (refi0 >= 0, refi1 >= 0, full) {
-                (true, false, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv0.0,
-                        mv0.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    false
-                }
-                (false, true, true) => {
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv1.0,
-                        mv1.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    false
-                }
-                (true, true, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv0.0,
-                        mv0.1,
-                        &mut pred_y[py * 16..py * 16 + rw * rh],
-                    );
-                    let mut b = [0u8; 256];
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return false;
-                    };
-                    rusty_h264_common::inter::mc_luma_padded_pre(
-                        scr,
-                        &rf.luma_guard(rf.ch),
-                        rf.lstride(),
-                        crate::LPAD,
-                        self.cw,
-                        ch,
-                        mb_x * 16,
-                        mb_y * 16 + py,
-                        rw,
-                        rh,
-                        mv1.0,
-                        mv1.1,
-                        &mut b[..rw * rh],
-                    );
-                    drop(_gl);
-                    let _gbl =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
-                    // SLICE-then-zip: proving the bounds ONCE lets rustc emit the whole
-                    // 256-byte average as 8 straight-line vpavgb ops (verified in
-                    // isolation, x86-64-v3); the indexed form kept a per-iteration
-                    // bounds check and a loop. A hand AVX2 kernel is refuted — the
-                    // compiler already emits the ideal instruction.
-                    let dst = &mut pred_y[py * 16..py * 16 + rw * rh];
-                    match weights {
-                        None => {
-                            for (d, s) in dst.iter_mut().zip(&b[..rw * rh]) {
-                                *d = ((*d as u16 + *s as u16 + 1) >> 1) as u8;
-                            }
-                        }
-                        Some((w0, w1)) => {
-                            for (d, s) in dst.iter_mut().zip(&b[..rw * rh]) {
-                                *d = wavg(*d, *s, w0, w1);
-                            }
-                        }
-                    }
-                    let _gc =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBChroma);
-                    self.b_mc_chroma(
-                        mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1, c_pred, weights, cch,
-                    );
-                    true
-                }
-                _ => {
-                    // Narrow region — rows are strided in `pred_y`; stage and copy.
-                    // SIZED TO THE ARM (Ir vein V2): a narrow region is at most 8 x
-                    // 16 samples, so 128 bytes each; the zero-init a stack array
-                    // needs is paid on every call, and 256 bytes was twice that.
-                    let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
-                    if refi0 >= 0 {
-                        let Some(rf) = self.refs.get(refi0 as usize) else {
-                            return false;
-                        };
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &rf.luma_guard(rf.ch),
-                            rf.lstride(),
-                            crate::LPAD,
-                            self.cw,
-                            ch,
-                            mb_x * 16 + px,
-                            mb_y * 16 + py,
-                            rw,
-                            rh,
-                            mv0.0,
-                            mv0.1,
-                            &mut a[..rw * rh],
-                        );
-                    }
-                    if refi1 >= 0 {
-                        let Some(rf) = self.refs1.get(refi1 as usize) else {
-                            return false;
-                        };
-                        rusty_h264_common::inter::mc_luma_padded_pre(
-                            scr,
-                            &rf.luma_guard(rf.ch),
-                            rf.lstride(),
-                            crate::LPAD,
-                            self.cw,
-                            ch,
-                            mb_x * 16 + px,
-                            mb_y * 16 + py,
-                            rw,
-                            rh,
-                            mv1.0,
-                            mv1.1,
-                            &mut b[..rw * rh],
-                        );
-                    }
-                    drop(_gl);
-                    let _gbl =
-                        rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
-                    match (refi0 >= 0, refi1 >= 0) {
-                        (true, true) => {
-                            // BLEND THE CONTIGUOUS STAGING, THEN PLACE (Ir vein V2,
-                            // 2026-11-08). Blending row by row ran an 8- or 4-element
-                            // loop per row, too short for the vector loop, so every
-                            // row paid scalar remainder code (~12M Ir on the static
-                            // High stream). `a` and `b` hold the region contiguously,
-                            // so one loop over all `rw * rh` samples vectorises like
-                            // the full-width arm; the blend is element-wise, so
-                            // blending before placing gives the same bytes.
-                            let n = rw * rh;
-                            match weights {
-                                None => {
-                                    for (p, q) in a[..n].iter_mut().zip(&b[..n]) {
-                                        *p = ((*p as u16 + *q as u16 + 1) >> 1) as u8;
-                                    }
-                                }
-                                Some((w0, w1)) => {
-                                    for (p, q) in a[..n].iter_mut().zip(&b[..n]) {
-                                        *p = wavg(*p, *q, w0, w1);
-                                    }
-                                }
-                            }
-                            for dy in 0..rh {
-                                let base = (py + dy) * 16 + px;
-                                pred_y[base..base + rw].copy_from_slice(&a[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                        // NOT routed through `copy_rows` (measured 2026-11-08, Ir vein
-                        // V6): inlining it here cost `b_mc` ~32 Ir on EVERY call
-                        // (+6.5M on the static High stream) for a 1.4M memcpy saving.
-                        (true, false) => {
-                            for dy in 0..rh {
-                                let d = (py + dy) * 16 + px;
-                                pred_y[d..d + rw].copy_from_slice(&a[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                        _ => {
-                            for dy in 0..rh {
-                                let d = (py + dy) * 16 + px;
-                                pred_y[d..d + rw].copy_from_slice(&b[dy * rw..dy * rw + rw]);
-                            }
-                        }
-                    }
-                    false
-                }
-            });
-        if chroma_done {
-            return;
-        }
-        let _gc = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBChroma);
-        self.b_mc_chroma(
-            mb_x, mb_y, px, py, rw, rh, refi0, mv0, refi1, mv1, c_pred, weights, cch,
+    /// Predicts one recorded B region into the picture.
+    fn b_mc(&mut self, mbx: usize, mby: usize, r: &BRegion) {
+        b_region(
+            &self.refs,
+            &self.refs1,
+            r.w,
+            &mut picture!(self),
+            (mbx * 16 + r.px, mby * 16 + r.py, r.rw, r.rh),
+            (r.refi0, r.mv0),
+            (r.refi1, r.mv1),
         );
     }
 
-    fn b_mc_chroma(
-        &self,
-        mb_x: usize,
-        mb_y: usize,
-        px: usize,
-        py: usize,
-        rw: usize,
-        rh: usize,
-        refi0: i32,
-        mv0: (i32, i32),
-        refi1: i32,
-        mv1: (i32, i32),
-        c_pred: &mut [[u8; 64]; 2],
-        weights: Option<(i32, i32)>,
-        cch: usize,
-    ) {
-        let (crx, cry, crw, crh) = (px / 2, py / 2, rw / 2, rh / 2);
-        let full = crx == 0 && crw == 8;
-        for c in 0..2 {
-            match (refi0 >= 0, refi1 >= 0, full) {
-                (true, false, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return;
-                    };
-                    let pl = if c == 0 {
-                        &*rf.chroma_guard(0, rf.ch)
-                    } else {
-                        &*rf.chroma_guard(1, rf.ch)
-                    };
-                    mc_chroma_padded(
-                        pl,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv0.0,
-                        mv0.1,
-                        &mut c_pred[c][cry * 8..cry * 8 + crw * crh],
-                    );
-                }
-                (false, true, true) => {
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return;
-                    };
-                    let pl = if c == 0 {
-                        &*rf.chroma_guard(0, rf.ch)
-                    } else {
-                        &*rf.chroma_guard(1, rf.ch)
-                    };
-                    mc_chroma_padded(
-                        pl,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv1.0,
-                        mv1.1,
-                        &mut c_pred[c][cry * 8..cry * 8 + crw * crh],
-                    );
-                }
-                (true, true, true) => {
-                    let Some(rf) = self.refs.get(refi0 as usize) else {
-                        return;
-                    };
-                    let pl = if c == 0 {
-                        &*rf.chroma_guard(0, rf.ch)
-                    } else {
-                        &*rf.chroma_guard(1, rf.ch)
-                    };
-                    mc_chroma_padded(
-                        pl,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv0.0,
-                        mv0.1,
-                        &mut c_pred[c][cry * 8..cry * 8 + crw * crh],
-                    );
-                    let mut cb = [0u8; 64];
-                    let Some(rf) = self.refs1.get(refi1 as usize) else {
-                        return;
-                    };
-                    let pl = if c == 0 {
-                        &*rf.chroma_guard(0, rf.ch)
-                    } else {
-                        &*rf.chroma_guard(1, rf.ch)
-                    };
-                    mc_chroma_padded(
-                        pl,
-                        rf.cstride(),
-                        crate::CPAD,
-                        self.ccw,
-                        cch,
-                        mb_x * 8,
-                        mb_y * 8 + cry,
-                        crw,
-                        crh,
-                        mv1.0,
-                        mv1.1,
-                        &mut cb[..crw * crh],
-                    );
-                    let dst = &mut c_pred[c][cry * 8..cry * 8 + crw * crh];
-                    match weights {
-                        None => {
-                            for (d, s) in dst.iter_mut().zip(&cb[..crw * crh]) {
-                                *d = ((*d as u16 + *s as u16 + 1) >> 1) as u8;
-                            }
-                        }
-                        Some((w0, w1)) => {
-                            for (d, s) in dst.iter_mut().zip(&cb[..crw * crh]) {
-                                *d = ((*d as i32 * w0 + *s as i32 * w1 + 32) >> 6).clamp(0, 255)
-                                    as u8;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let (mut ca, mut cb) = ([0u8; 32], [0u8; 32]);
-                    if refi0 >= 0 {
-                        let Some(rf) = self.refs.get(refi0 as usize) else {
-                            return;
-                        };
-                        let pl = if c == 0 {
-                            &*rf.chroma_guard(0, rf.ch)
-                        } else {
-                            &*rf.chroma_guard(1, rf.ch)
-                        };
-                        mc_chroma_padded(
-                            pl,
-                            rf.cstride(),
-                            crate::CPAD,
-                            self.ccw,
-                            cch,
-                            mb_x * 8 + crx,
-                            mb_y * 8 + cry,
-                            crw,
-                            crh,
-                            mv0.0,
-                            mv0.1,
-                            &mut ca[..crw * crh],
-                        );
-                    }
-                    if refi1 >= 0 {
-                        let Some(rf) = self.refs1.get(refi1 as usize) else {
-                            return;
-                        };
-                        let pl = if c == 0 {
-                            &*rf.chroma_guard(0, rf.ch)
-                        } else {
-                            &*rf.chroma_guard(1, rf.ch)
-                        };
-                        mc_chroma_padded(
-                            pl,
-                            rf.cstride(),
-                            crate::CPAD,
-                            self.ccw,
-                            cch,
-                            mb_x * 8 + crx,
-                            mb_y * 8 + cry,
-                            crw,
-                            crh,
-                            mv1.0,
-                            mv1.1,
-                            &mut cb[..crw * crh],
-                        );
-                    }
-                    match (refi0 >= 0, refi1 >= 0) {
-                        (true, true) => {
-                            for dy in 0..crh {
-                                let (pr, qr) =
-                                    (&ca[dy * crw..dy * crw + crw], &cb[dy * crw..dy * crw + crw]);
-                                let base = (cry + dy) * 8 + crx;
-                                let dst = &mut c_pred[c][base..base + crw];
-                                match weights {
-                                    None => {
-                                        for ((d, p), q) in dst.iter_mut().zip(pr).zip(qr) {
-                                            *d = ((*p as u16 + *q as u16 + 1) >> 1) as u8;
-                                        }
-                                    }
-                                    Some((w0, w1)) => {
-                                        for ((d, p), q) in dst.iter_mut().zip(pr).zip(qr) {
-                                            *d = ((*p as i32 * w0 + *q as i32 * w1 + 32) >> 6)
-                                                .clamp(0, 255)
-                                                as u8;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        (true, false) => {
-                            copy_rows(&mut c_pred[c][..], cry * 8 + crx, 8, &ca, crw, crh)
-                        }
-                        _ => copy_rows(&mut c_pred[c][..], cry * 8 + crx, 8, &cb, crw, crh),
-                    }
-                }
-            }
-        }
-    }
-
-    /// B_Skip replay: regions into fresh prediction buffers, then the plane
-    /// copy — no residual, no coefficient arrays.
+    /// B_Skip replay: each region predicted straight into the picture, no residual.
     fn recon_b_skip(&mut self, mbx: usize, mby: usize, regions: &[BRegion]) {
         crate::RefFrame::set_mc_row_need(mby, self.mb_h * 16);
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
         for r in regions {
-            self.b_mc(
-                mbx,
-                mby,
-                r.px,
-                r.py,
-                r.rw,
-                r.rh,
-                r.refi0,
-                r.mv0,
-                r.refi1,
-                r.mv1,
-                &mut pred_y,
-                &mut c_pred,
-                r.w,
-            );
-        }
-        for dy in 0..16 {
-            let d = (mby * 16 + dy) * self.cw + mbx * 16;
-            self.rec_y[d..d + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
-        }
-        for c in 0..2 {
-            let plane = if c == 0 {
-                &mut self.rec_u
-            } else {
-                &mut self.rec_v
-            };
-            for dy in 0..8 {
-                let d = (mby * 8 + dy) * self.ccw + mbx * 8;
-                plane[d..d + 8].copy_from_slice(&c_pred[c][dy * 8..dy * 8 + 8]);
-            }
+            self.b_mc(mbx, mby, r);
         }
     }
 
     /// Replays one B macroblock's regions + residual (the worker half of the
-    /// E3 seam). Mirrors the inline order exactly: MC regions in parse order
-    /// into the prediction buffers, then the residual add (or the skip copy).
+    /// E3 seam). Mirrors the inline order exactly: the regions in parse order,
+    /// predicted into the picture, then the residual onto them.
     fn recon_b(&mut self, j: &BJob) {
         crate::RefFrame::set_mc_row_need(j.mby, self.mb_h * 16);
-        let mut pred_y = [0u8; 256];
-        let mut c_pred = [[0u8; 64]; 2];
         for r in &j.regions {
-            self.b_mc(
-                j.mbx,
-                j.mby,
-                r.px,
-                r.py,
-                r.rw,
-                r.rh,
-                r.refi0,
-                r.mv0,
-                r.refi1,
-                r.mv1,
-                &mut pred_y,
-                &mut c_pred,
-                r.w,
-            );
+            self.b_mc(j.mbx, j.mby, r);
         }
-        if j.skip {
-            for dy in 0..16 {
-                let d = (j.mby * 16 + dy) * self.cw + j.mbx * 16;
-                self.rec_y[d..d + 16].copy_from_slice(&pred_y[dy * 16..dy * 16 + 16]);
-            }
-            for c in 0..2 {
-                let plane = if c == 0 {
-                    &mut self.rec_u
-                } else {
-                    &mut self.rec_v
-                };
-                for dy in 0..8 {
-                    let d = (j.mby * 8 + dy) * self.ccw + j.mbx * 8;
-                    plane[d..d + 8].copy_from_slice(&c_pred[c][dy * 8..dy * 8 + 8]);
-                }
-            }
-        } else {
+        if !j.skip {
             self.cur_qp = j.qp;
             self.add_inter_residual(
                 j.mbx,
                 j.mby,
-                &pred_y,
-                &c_pred,
                 j.luma_scan.as_ref(),
                 j.luma8.as_ref(),
                 &j.cdc,
@@ -13203,160 +10547,6 @@ impl PixelCtx {
                 j.cbp_chroma,
                 &j.nnzs,
             );
-        }
-    }
-}
-
-/// D9b: MC-call coalescing for a P inter MB from committed per-block (mv, ref).
-/// Shared by residual and no-residual recon — filters are per-output-pixel so
-/// wider rects are bit-identical to sixteen 4×4 calls.
-fn coalesce_p_inter_mc(
-    refs: &[crate::Ref],
-    cw: usize,
-    ccw: usize,
-    mb_h: usize,
-    mbx: usize,
-    mby: usize,
-    // Grid-width motion: widened by the callee where the MC kernels need i32.
-    gmv: &[(i16, i16); 16],
-    gref: &[usize; 16],
-    pred_y: &mut [u8; 256],
-    c_pred: &mut [[u8; 64]; 2],
-) {
-    let _ms = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMcStage);
-    let (rh16, cch) = (mb_h * 16, mb_h * 8);
-    let rect_eq = |x4: usize, y4: usize, w4: usize, h4: usize| -> bool {
-        let t = y4 * 4 + x4;
-        (0..h4).all(|dy| {
-            (0..w4).all(|dx| {
-                // 4x4 block grid: the index is always < 16, but LLVM cannot
-                // infer it from the nested ranges. `& 15` states it.
-                let b = ((y4 + dy) * 4 + (x4 + dx)) & 15;
-                gmv[b] == gmv[t] && gref[b] == gref[t]
-            })
-        })
-    };
-    let mut mc_rect = |x4: usize, y4: usize, w4: usize, h4: usize| {
-        let b = y4 * 4 + x4;
-        let (mv, gr) = (gmv[b & 15], gref[b & 15]);
-        let Some(reference) = refs.get(gr) else {
-            return;
-        };
-        let (w, h) = (w4 * 4, h4 * 4);
-        if w == 16 {
-            rusty_h264_common::inter::with_mc_scratch(|scr| {
-                rusty_h264_common::inter::mc_luma_padded_pre(
-                    scr,
-                    &reference.luma_guard(reference.ch),
-                    reference.lstride(),
-                    crate::LPAD,
-                    cw,
-                    rh16,
-                    mbx * 16,
-                    mby * 16 + y4 * 4,
-                    w,
-                    h,
-                    i32::from(mv.0),
-                    i32::from(mv.1),
-                    &mut pred_y[y4 * 64..y4 * 64 + w * h],
-                )
-            });
-        } else {
-            // Narrow rect: at most 8 x 16 samples (Ir vein V2, sized to the arm).
-            let mut t = [0u8; 128];
-            rusty_h264_common::inter::with_mc_scratch(|scr| {
-                rusty_h264_common::inter::mc_luma_padded_pre(
-                    scr,
-                    &reference.luma_guard(reference.ch),
-                    reference.lstride(),
-                    crate::LPAD,
-                    cw,
-                    rh16,
-                    mbx * 16 + x4 * 4,
-                    mby * 16 + y4 * 4,
-                    w,
-                    h,
-                    i32::from(mv.0),
-                    i32::from(mv.1),
-                    &mut t[..w * h],
-                )
-            });
-            let _pb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-            copy_rows(&mut pred_y[..], (y4 * 4) * 16 + x4 * 4, 16, &t, w, h);
-        }
-        let (cw4, ch4) = (w4 * 2, h4 * 2);
-        let nc = cw4 * ch4;
-        let (gu, gv) = (
-            reference.chroma_guard(0, reference.ch),
-            reference.chroma_guard(1, reference.ch),
-        );
-        // U+V paired: one setup serves both planes (see mc_chroma_padded_pair).
-        if cw4 == 8 {
-            let [cu, cv] = &mut *c_pred;
-            rusty_h264_common::inter::mc_chroma_padded_pair(
-                &gu,
-                &gv,
-                reference.cstride(),
-                crate::CPAD,
-                ccw,
-                cch,
-                mbx * 8,
-                mby * 8 + y4 * 2,
-                cw4,
-                ch4,
-                i32::from(mv.0),
-                i32::from(mv.1),
-                &mut cu[y4 * 16..y4 * 16 + nc],
-                &mut cv[y4 * 16..y4 * 16 + nc],
-            );
-        } else {
-            let (mut tu, mut tv) = ([0u8; 32], [0u8; 32]);
-            rusty_h264_common::inter::mc_chroma_padded_pair(
-                &gu,
-                &gv,
-                reference.cstride(),
-                crate::CPAD,
-                ccw,
-                cch,
-                mbx * 8 + x4 * 2,
-                mby * 8 + y4 * 2,
-                cw4,
-                ch4,
-                i32::from(mv.0),
-                i32::from(mv.1),
-                &mut tu[..nc],
-                &mut tv[..nc],
-            );
-            let _pb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
-            let c0 = (y4 * 2) * 8 + x4 * 2;
-            copy_rows(&mut c_pred[0][..], c0, 8, &tu, cw4, ch4);
-            copy_rows(&mut c_pred[1][..], c0, 8, &tv, cw4, ch4);
-        }
-    };
-    if rect_eq(0, 0, 4, 4) {
-        mc_rect(0, 0, 4, 4);
-    } else if rect_eq(0, 0, 4, 2) && rect_eq(0, 2, 4, 2) {
-        mc_rect(0, 0, 4, 2);
-        mc_rect(0, 2, 4, 2);
-    } else if rect_eq(0, 0, 2, 4) && rect_eq(2, 0, 2, 4) {
-        mc_rect(0, 0, 2, 4);
-        mc_rect(2, 0, 2, 4);
-    } else {
-        for q in 0..4usize {
-            let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
-            if rect_eq(qx, qy, 2, 2) {
-                mc_rect(qx, qy, 2, 2);
-            } else if rect_eq(qx, qy, 2, 1) && rect_eq(qx, qy + 1, 2, 1) {
-                mc_rect(qx, qy, 2, 1);
-                mc_rect(qx, qy + 1, 2, 1);
-            } else if rect_eq(qx, qy, 1, 2) && rect_eq(qx + 1, qy, 1, 2) {
-                mc_rect(qx, qy, 1, 2);
-                mc_rect(qx + 1, qy, 1, 2);
-            } else {
-                for j in 0..4usize {
-                    mc_rect(qx + (j % 2), qy + (j / 2), 1, 1);
-                }
-            }
         }
     }
 }
@@ -13404,56 +10594,6 @@ struct PInterNoResJob {
     t8: bool,
     gmv: [(i16, i16); 16],
     gref: [u8; 16],
-}
-
-/// Copy `h` rows of a contiguous `w`-wide block `src` (row stride `w`) into
-/// `dst` at offset `d0` with row stride `ds`.
-///
-/// CONSTANT WIDTHS (Ir vein V6, 2026-11-08). The MC staging copies passed a
-/// runtime `w`, and a runtime-length `copy_from_slice` is a libc `memcpy` CALL
-/// even for 2-8 bytes: 704k calls on the 720p CAVLC corpus stream, 873k on the
-/// High one, ~14 Ir of call overhead apiece. Every width H.264 presents here is
-/// 16, 8, 4 or 2, and each arm hands the copy a literal length, which lowers to
-/// a plain load and store. Any other width keeps the generic loop.
-#[inline(always)]
-fn copy_rows(dst: &mut [u8], d0: usize, ds: usize, src: &[u8], w: usize, h: usize) {
-    #[inline(always)]
-    fn rows<const W: usize>(dst: &mut [u8], d0: usize, ds: usize, src: &[u8], h: usize) {
-        for dy in 0..h {
-            dst[d0 + dy * ds..][..W].copy_from_slice(&src[dy * W..][..W]);
-        }
-    }
-    match w {
-        16 => rows::<16>(dst, d0, ds, src, h),
-        8 => rows::<8>(dst, d0, ds, src, h),
-        4 => rows::<4>(dst, d0, ds, src, h),
-        2 => rows::<2>(dst, d0, ds, src, h),
-        _ => {
-            for dy in 0..h {
-                dst[d0 + dy * ds..][..w].copy_from_slice(&src[dy * w..dy * w + w]);
-            }
-        }
-    }
-}
-
-/// Implicit-weighted bi-prediction sample (spec 8.4.2.3, `logWD = 5`):
-/// `clamp((p*w0 + q*w1 + 32) >> 6, 0, 255)`.
-///
-/// EVALUATED IN i16 (Ir vein V5, 2026-11-08): twice the lanes of the i32 form
-/// per vector instruction, and the result is EXACT. Every weight pair reaching
-/// here comes from `implicit_weights`, which returns `(64 - w1, w1)` only for
-/// `w1` in `-64..=128`, so both weights lie in `-64..=128` and sum to 64. With
-/// samples in `0..=255` the sum `p*w0 + q*w1` lies in `-16_320..=32_640` (the
-/// extremes are one weight at 128 against the other at -64), and `+ 32` stays
-/// below `i16::MAX`. The wrapping ops therefore never wrap; they are spelled
-/// that way only so the arithmetic-checked profile carries no overflow branch.
-#[inline(always)]
-fn wavg(p: u8, q: u8, w0: i32, w1: i32) -> u8 {
-    let s = (p as i16)
-        .wrapping_mul(w0 as i16)
-        .wrapping_add((q as i16).wrapping_mul(w1 as i16))
-        .wrapping_add(32);
-    (s >> 6).clamp(0, 255) as u8
 }
 
 /// The compact inputs of one CABAC P inter macroblock's reconstruction.
@@ -13683,22 +10823,6 @@ fn no_runmv() -> bool {
     {
         static V: rusty_h264_common::once::OnceLock<bool> = rusty_h264_common::once::OnceLock::new();
         *V.get_or_init(|| rusty_h264_common::knob("RS_H264_NO_RUNMV").is_some_and(|v| v == "1"))
-    }
-}
-
-/// MEASUREMENT KNOB — `RS_H264_NO_SKIPFP=1` disables the P_Skip single fast
-/// paths (full-pel direct copy + identity-weight-pass skip) for paired A/B.
-fn no_skipfp() -> bool {
-    // ROUTED AT BUILD TIME (routing round 2026-09-05): the shipped arm is the
-    // constant below; the env A/B arm exists only under `--features knobs`.
-    #[cfg(not(feature = "knobs"))]
-    {
-        false
-    }
-    #[cfg(feature = "knobs")]
-    {
-        static V: rusty_h264_common::once::OnceLock<bool> = rusty_h264_common::once::OnceLock::new();
-        *V.get_or_init(|| rusty_h264_common::knob("RS_H264_NO_SKIPFP").is_some_and(|v| v == "1"))
     }
 }
 
@@ -14099,6 +11223,7 @@ fn parse_mvd_partition(
 
 /// `ref_idx_l0` (P) CABAC — mirror of the encoder `cb_ref_idx`. Unary, ctxIdxOffset
 /// 54: binIdx 0 → `ctx0` (condTermFlagA + 2·condTermFlagB), binIdx 1 → 4, binIdx ≥2 → 5.
+#[inline]
 pub fn parse_ref_idx_cabac(cab: &mut crate::cabac::Cabac, ctx0: usize) -> i8 {
     const B: usize = 54;
     let (data, mut e, ctx) = cab.view();
@@ -14147,9 +11272,16 @@ fn decode_ueg_mv(e: &mut Eng, data: &[u8], ctx: &mut Ctx, base: usize) -> u32 {
     if tmp != 0 {
         let (v, e2) = cabac_exp_bypass(*e, data, 3);
         *e = e2;
-        code += v + 1;
+        code = code.wrapping_add(v).wrapping_add(1); // 14 + 2^17 at most
     }
     code
+}
+
+/// A vector: its prediction plus the coded difference. A damaged stream can code any
+/// 32-bit difference; the sum then wraps, in every build, and the grids keep 16 bits of it.
+#[inline(always)]
+fn mv_sum(p: (i32, i32), d: (i32, i32)) -> (i32, i32) {
+    (p.0.wrapping_add(d.0), p.1.wrapping_add(d.1))
 }
 
 /// One `mvd` component (openh264 `ParseMvdInfoCabac`) on a live engine view.
@@ -14160,9 +11292,10 @@ fn mvd_component(e: &mut Eng, data: &[u8], ctx: &mut Ctx, comp: usize, ctx_inc: 
     if e.decode_decision(data, ctx, base + ctx_inc) == 0 {
         return 0;
     }
-    let mag = (decode_ueg_mv(e, data, ctx, base + 3) + 1) as i16;
+    let mag = decode_ueg_mv(e, data, ctx, base + 3).wrapping_add(1) as i16;
     if e.decode_bypass(data) != 0 {
-        -mag
+        // A damaged stream can escape to -32768 here.
+        mag.wrapping_neg()
     } else {
         mag
     }
@@ -14431,54 +11564,6 @@ fn sub_mb_partitions(sub_type: u32) -> &'static [(usize, usize, usize, usize)] {
     }
 }
 
-/// Copy a contiguous `w`x`h` block into a strided destination at `(x0, y0)`.
-///
-/// The width is SPECIALISED. Written as a per-pixel loop bounded by a runtime `w`,
-/// this lowers to a bounds-checked store per pixel — and where it is a row copy of
-/// runtime length, to a variable-length `memcpy` CALL per row. Both are the same
-/// codegen trap the ENCODER fixed long ago ("H-17"); the decoder's copy of it was
-/// never fixed, and it costs the most on exactly the streams a real encoder emits,
-/// because x264's sub-16x16 partitions call it far more often than our own
-/// 16x16-dominated bitstreams ever did. Byte-identical to the scalar form.
-#[inline]
-fn restride(
-    dst: &mut [u8],
-    dst_stride: usize,
-    x0: usize,
-    y0: usize,
-    src: &[u8],
-    w: usize,
-    h: usize,
-) {
-    macro_rules! rows {
-        ($n:expr) => {{
-            for dy in 0..h {
-                dst[(y0 + dy) * dst_stride + x0..][..$n].copy_from_slice(&src[dy * $n..][..$n]);
-            }
-        }};
-    }
-    match w {
-        16 => rows!(16),
-        8 => rows!(8),
-        4 => rows!(4),
-        2 => rows!(2),
-        _ => {
-            for dy in 0..h {
-                dst[(y0 + dy) * dst_stride + x0..][..w].copy_from_slice(&src[dy * w..][..w]);
-            }
-        }
-    }
-}
-
-/// Shared all-zero prediction planes for the DEFERRED CAVLC inter arms (WIN,
-/// callgrind). `inter_finish` never reads `pred_y` / `c_pred` when it defers -- the
-/// pixel work runs later from the committed motion grids -- yet both arms zero-filled
-/// 384 bytes of locals on every P macroblock just to pass them. These hold the same
-/// zeros, so the call is unchanged; only the inline (non-deferred) arms build and
-/// fill their own buffers now.
-static ZERO_PRED_Y: [u8; 256] = [0; 256];
-static ZERO_C_PRED: [[u8; 64]; 2] = [[0; 64]; 2];
-
 /// 8×8 frame zig-zag: scan position -> raster index (spec Table 8-12).
 ///
 /// THE PARSE WRITES 8x8 LEVELS AT THEIR RASTER POSITION (WIN, callgrind). Every
@@ -14517,6 +11602,40 @@ mod tests {
         FrameDecoder::new(1, 1, qp, offset, Vec::new(), 1, false, false, true)
     }
 
+    /// Slices that decode macroblocks a second time, as in a damaged stream: the row
+    /// kernel and the per-macroblock records still agree on every strength (checked in
+    /// `derive_bs_row`), and nothing panics.
+    #[test]
+    #[cfg_attr(miri, ignore = "3 s native: decodes 360 damaged streams, days under Miri; native on every PR")]
+    fn strengths_agree_on_damaged_streams() {
+        let streams: [&[u8]; 6] = [
+            include_bytes!("../../../tests/conformance_data/midrow_slices.264"),
+            include_bytes!("../../../tests/conformance_data/filter_per_slice.264"),
+            include_bytes!("../../../tests/conformance_data/long_term_multislice.264"),
+            include_bytes!("../../../tests/conformance_data/direct_from_list1.264"),
+            include_bytes!("../../../tests/conformance_data/order_reset.264"),
+            include_bytes!("../../../tests/cabac_data/cabac_mslice_idc2.264"),
+        ];
+        let mut x = 1u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as usize % n
+        };
+        for s in streams {
+            for _ in 0..60 {
+                let mut b = s.to_vec();
+                for _ in 0..1 + next(3) {
+                    let at = 40 + next(b.len() - 40);
+                    b[at] ^= 1 << next(8);
+                }
+                let mut d = crate::Decoder::new();
+                for unit in crate::split_access_units(&b) {
+                    let _ = d.decode(unit);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_slice_after_a_b_slice_is_not_a_b_slice() {
         let mut d = FrameDecoder::new(1, 2, 26, 0, Vec::new(), 0, false, false, true);
@@ -14524,6 +11643,48 @@ mod tests {
         assert!(d.is_b);
         d.begin_slice(26, Vec::new(), 0);
         assert!(!d.is_b && d.num_ref_active1 == 0);
+    }
+
+    #[test]
+    fn a_b_slice_in_a_profile_without_them_gets_its_grids() {
+        let mut d = FrameDecoder::new(2, 2, 26, 0, Vec::new(), 0, false, false, false);
+        assert!(d.mv1.is_empty() && d.ref_idx1.is_empty());
+        d.set_b_context(Vec::new(), 1, true, 0, 0, true);
+        d.open_slice(1, false);
+        assert_eq!((d.mv1.len(), d.ref_idx1.len()), (64, 64));
+        assert!(d.ref_idx1.iter().all(|&r| r == -1));
+    }
+
+    #[test]
+    fn a_failed_slice_leaves_no_modes_to_the_next() {
+        let mut d = FrameDecoder::new(2, 2, 26, 0, Vec::new(), 0, false, false, true);
+        d.open_slice(0, true);
+        // An I_4x4 macroblock, then an error: the slice is never closed.
+        d.mark_intra(1, 1);
+        d.modes_y[4 * 8 + 4] = 1;
+        d.open_slice(0, true);
+        assert!(d.modes_y.iter().all(|&m| m == 2));
+        // A slice that did end counts as decoded only as far as it got.
+        d.modes_y[4 * 8 + 4] = 1;
+        d.close_slice(2);
+        d.open_slice(2, true);
+        assert_eq!(d.modes_y[4 * 8 + 4], 1);
+        d.close_slice(4);
+        d.open_slice(3, true);
+        assert_eq!(d.modes_y[4 * 8 + 4], 2);
+    }
+
+    #[test]
+    fn macroblocks_no_slice_covered_hold_no_motion() {
+        let mut d = FrameDecoder::new(4, 1, 26, 0, Vec::new(), 0, false, false, true);
+        d.open_slice(0, true);
+        d.commit_inter_grid(0, 0, 0, 0, 16, 16, (3, 4), 0);
+        d.close_slice(1);
+        d.mv_y[8] = (9, 9);
+        d.inter_y[8] = true;
+        d.open_slice(3, true);
+        assert_eq!((d.mv_y[0], d.inter_y[0], d.ref_idx_y[0]), ((3, 4), true, 0));
+        assert_eq!((d.mv_y[8], d.inter_y[8], d.ref_idx_y[8]), ((0, 0), false, -1));
     }
 
     #[test]

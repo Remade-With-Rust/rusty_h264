@@ -53,11 +53,13 @@ pub fn avg_2d(
     if w == 0 || h == 0 {
         return;
     }
-    assert!(
-        (h - 1) * d_stride + w <= dst.len()
-            && (h - 1) * a_stride + w <= a.len()
-            && (h - 1) * b_stride + w <= b.len()
-    );
+    // Bounded like a stride (see `rows::stride`), and the products in 64 bits: neither
+    // they nor the sums can wrap.
+    let bound = crate::rows::stride;
+    let (d_stride, a_stride, b_stride, w, h) = (bound(d_stride), bound(a_stride), bound(b_stride), bound(w), bound(h));
+    let last = (h as u64).wrapping_sub(1) & 0xFFFF_FFFF;
+    let fits = |len: usize, stride: usize| last * stride as u64 + w as u64 <= len as u64;
+    assert!(fits(dst.len(), d_stride) && fits(a.len(), a_stride) && fits(b.len(), b_stride));
     #[cfg(target_arch = "x86_64")]
     if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
         crate::census::AVG_2D.wide();
@@ -108,9 +110,9 @@ mod x86 {
         // regression: `avg_2d_last_row_tight` below). For r < h, r * stride <=
         // (h - 1) * stride <= len - w, so every base here is in bounds.
         for r in 0..h {
-            let d = d0.add(r * ds);
-            let a = a0.add(r * as_);
-            let b = b0.add(r * bs);
+            let d = crate::rows::at(d0, r, ds);
+            let a = crate::rows::at(a0, r, as_);
+            let b = crate::rows::at(b0, r, bs);
             let mut x = 0;
             while x + 32 <= w {
                 let va = _mm256_loadu_si256(a.add(x) as *const __m256i);

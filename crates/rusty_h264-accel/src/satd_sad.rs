@@ -104,12 +104,13 @@ pub(crate) mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn diff8x2(a: *const u8, b: *const u8, sa: usize, sb: usize) -> __m256i {
+        let (a4, b4) = (crate::rows::at(a, 4, sa), crate::rows::at(b, 4, sb));
         let lo = _mm_unpacklo_epi64(
             _mm_loadl_epi64(a as *const __m128i),
-            _mm_loadl_epi64(a.add(4 * sa) as *const __m128i));
+            _mm_loadl_epi64(a4 as *const __m128i));
         let hi = _mm_unpacklo_epi64(
             _mm_loadl_epi64(b as *const __m128i),
-            _mm_loadl_epi64(b.add(4 * sb) as *const __m128i));
+            _mm_loadl_epi64(b4 as *const __m128i));
         _mm256_sub_epi16(_mm256_cvtepu8_epi16(lo), _mm256_cvtepu8_epi16(hi))
     }
 
@@ -130,10 +131,10 @@ pub(crate) mod x86 {
         let mut r = 0;
         while r < h {
             acc = crate::x86_asm::satd_avg::hadamard4_abs_acc(
-                diff16(a.add(r * sa), b.add(r * sb)),
-                diff16(a.add((r + 1) * sa), b.add((r + 1) * sb)),
-                diff16(a.add((r + 2) * sa), b.add((r + 2) * sb)),
-                diff16(a.add((r + 3) * sa), b.add((r + 3) * sb)),
+                diff16(crate::rows::at(a, r, sa), crate::rows::at(b, r, sb)),
+                diff16(crate::rows::at(a, r + 1, sa), crate::rows::at(b, r + 1, sb)),
+                diff16(crate::rows::at(a, r + 2, sa), crate::rows::at(b, r + 2, sb)),
+                diff16(crate::rows::at(a, r + 3, sa), crate::rows::at(b, r + 3, sb)),
                 acc,
             );
             r += 4;
@@ -147,10 +148,10 @@ pub(crate) mod x86 {
         let mut r = 0;
         while r < h {
             acc = crate::x86_asm::satd_avg::hadamard4_abs_acc(
-                diff8x2(a.add(r * sa), b.add(r * sb), sa, sb),
-                diff8x2(a.add((r + 1) * sa), b.add((r + 1) * sb), sa, sb),
-                diff8x2(a.add((r + 2) * sa), b.add((r + 2) * sb), sa, sb),
-                diff8x2(a.add((r + 3) * sa), b.add((r + 3) * sb), sa, sb),
+                diff8x2(crate::rows::at(a, r, sa), crate::rows::at(b, r, sb), sa, sb),
+                diff8x2(crate::rows::at(a, r + 1, sa), crate::rows::at(b, r + 1, sb), sa, sb),
+                diff8x2(crate::rows::at(a, r + 2, sa), crate::rows::at(b, r + 2, sb), sa, sb),
+                diff8x2(crate::rows::at(a, r + 3, sa), crate::rows::at(b, r + 3, sb), sa, sb),
                 acc,
             );
             r += 8;
@@ -164,7 +165,7 @@ pub(crate) mod x86 {
     pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> i32 {
         let mut acc = _mm_setzero_si128();
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            let (pa, pb) = (crate::rows::at(a, r, sa), crate::rows::at(b, r, sb));
             if w == 16 {
                 acc = _mm_add_epi32(acc, _mm_sad_epu8(
                     _mm_loadu_si128(pa as *const __m128i), _mm_loadu_si128(pb as *const __m128i)));
@@ -173,8 +174,8 @@ pub(crate) mod x86 {
                     _mm_loadl_epi64(pa as *const __m128i), _mm_loadl_epi64(pb as *const __m128i)));
             }
         }
-        // lanes 0 and 2 hold the two halves' sums
-        _mm_cvtsi128_si32(acc) + _mm_extract_epi16::<4>(acc)
+        // lanes 0 and 2 hold the two halves' sums, at most 128 bytes each
+        _mm_cvtsi128_si32(acc).wrapping_add(_mm_extract_epi16::<4>(acc))
     }
 
     /// Fused `SAD(s, (a + b + 1) >> 1)` for `w` 16 or 8 (V6 brick 3): `pavgb` IS
@@ -187,7 +188,7 @@ pub(crate) mod x86 {
     ) -> i32 {
         let mut acc = _mm_setzero_si128();
         for r in 0..h {
-            let (ps, pa, pb) = (s.add(r * ss), a.add(r * rs), b.add(r * rs));
+            let (ps, pa, pb) = (crate::rows::at(s, r, ss), crate::rows::at(a, r, rs), crate::rows::at(b, r, rs));
             let (vs, va, vb) = if w == 16 {
                 (_mm_loadu_si128(ps as *const __m128i), _mm_loadu_si128(pa as *const __m128i),
                  _mm_loadu_si128(pb as *const __m128i))
@@ -197,7 +198,7 @@ pub(crate) mod x86 {
             };
             acc = _mm_add_epi32(acc, _mm_sad_epu8(vs, _mm_avg_epu8(va, vb)));
         }
-        _mm_cvtsi128_si32(acc) + _mm_extract_epi16::<4>(acc)
+        _mm_cvtsi128_si32(acc).wrapping_add(_mm_extract_epi16::<4>(acc))
     }
 
     /// One row of a full-pel SATD search grid (V7 brick 3): `out[i]` is the SATD of
@@ -212,11 +213,11 @@ pub(crate) mod x86 {
     ) {
         if w == 16 {
             for i in 0..n {
-                *out.add(i) = satd_w16(a, sa, b0.add(i * step), sb, h);
+                *out.add(i) = satd_w16(a, sa, crate::rows::at(b0, i, step), sb, h);
             }
         } else {
             for i in 0..n {
-                *out.add(i) = satd_w8(a, sa, b0.add(i * step), sb, h);
+                *out.add(i) = satd_w8(a, sa, crate::rows::at(b0, i, step), sb, h);
             }
         }
     }
@@ -230,12 +231,13 @@ pub(crate) mod x86 {
         let z = _mm_setzero_si128();
         let (mut sum, mut sq) = (_mm_setzero_si128(), _mm_setzero_si128());
         for r in 0..16 {
-            let v = _mm_loadu_si128(a.add(r * sa) as *const __m128i);
+            let v = _mm_loadu_si128(crate::rows::at(a, r, sa) as *const __m128i);
             sum = _mm_add_epi64(sum, _mm_sad_epu8(v, z));
             let (lo, hi) = (_mm_unpacklo_epi8(v, z), _mm_unpackhi_epi8(v, z));
             sq = _mm_add_epi32(sq, _mm_add_epi32(_mm_madd_epi16(lo, lo), _mm_madd_epi16(hi, hi)));
         }
-        let s = (_mm_cvtsi128_si32(sum) + _mm_cvtsi128_si32(_mm_unpackhi_epi64(sum, sum))) as u32;
+        // two halves of at most 128 * 255 each
+        let s = _mm_cvtsi128_si32(sum).wrapping_add(_mm_cvtsi128_si32(_mm_unpackhi_epi64(sum, sum))) as u32;
         let t = _mm_add_epi32(sq, _mm_shuffle_epi32::<0b01_00_11_10>(sq));
         let t = _mm_add_epi32(t, _mm_shuffle_epi32::<0b10_11_00_01>(t));
         (s, _mm_cvtsi128_si32(t) as u32)
@@ -254,9 +256,9 @@ pub(crate) mod x86 {
     pub unsafe fn satd4x4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> i32 {
         let ld = |p: *const u8| _mm_cvtsi32_si128((p as *const i32).read_unaligned());
         let a01 = _mm_unpacklo_epi32(ld(a), ld(a.add(sa)));
-        let a23 = _mm_unpacklo_epi32(ld(a.add(2 * sa)), ld(a.add(3 * sa)));
+        let a23 = _mm_unpacklo_epi32(ld(crate::rows::at(a, 2, sa)), ld(crate::rows::at(a, 3, sa)));
         let b01 = _mm_unpacklo_epi32(ld(b), ld(b.add(sb)));
-        let b23 = _mm_unpacklo_epi32(ld(b.add(2 * sb)), ld(b.add(3 * sb)));
+        let b23 = _mm_unpacklo_epi32(ld(crate::rows::at(b, 2, sb)), ld(crate::rows::at(b, 3, sb)));
         let d01 = _mm_sub_epi16(_mm_cvtepu8_epi16(a01), _mm_cvtepu8_epi16(b01));
         let d23 = _mm_sub_epi16(_mm_cvtepu8_epi16(a23), _mm_cvtepu8_epi16(b23));
         // Vertical: (r0±r2 | r1±r3), then (r0+r2)±(r1+r3) | (r0-r2)±(r1-r3).
@@ -294,7 +296,7 @@ pub(crate) mod x86 {
         let z = _mm_setzero_si128();
         let mut acc = _mm_setzero_si128();
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            let (pa, pb) = (crate::rows::at(a, r, sa), crate::rows::at(b, r, sb));
             if w == 16 {
                 let va = _mm_loadu_si128(pa as *const __m128i);
                 let vb = _mm_loadu_si128(pb as *const __m128i);
@@ -377,8 +379,8 @@ mod arm {
     unsafe fn satd_band8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> i32 {
         let r0 = diff8(a, b);
         let r1 = diff8(a.add(sa), b.add(sb));
-        let r2 = diff8(a.add(2 * sa), b.add(2 * sb));
-        let r3 = diff8(a.add(3 * sa), b.add(3 * sb));
+        let r2 = diff8(crate::rows::at(a, 2, sa), crate::rows::at(b, 2, sb));
+        let r3 = diff8(crate::rows::at(a, 3, sa), crate::rows::at(b, 3, sb));
         let (v0, v1, v2, v3) = butterfly(r0, r1, r2, r3);
         let (t0, t1, t2, t3) = transpose_pair(v0, v1, v2, v3);
         let (h0, h1, h2, h3) = butterfly(t0, t1, t2, t3);
@@ -398,8 +400,8 @@ mod arm {
         let mut total = 0;
         let mut r = 0;
         while r < h {
-            total += satd_band8(a.add(r * sa), sa, b.add(r * sb), sb);
-            total += satd_band8(a.add(r * sa + 8), sa, b.add(r * sb + 8), sb);
+            total += satd_band8(crate::rows::at(a, r, sa), sa, crate::rows::at(b, r, sb), sb);
+            total += satd_band8(crate::rows::at(a, r, sa).add(8), sa, crate::rows::at(b, r, sb).add(8), sb);
             r += 4;
         }
         total
@@ -411,7 +413,7 @@ mod arm {
         let mut total = 0;
         let mut r = 0;
         while r < h {
-            total += satd_band8(a.add(r * sa), sa, b.add(r * sb), sb);
+            total += satd_band8(crate::rows::at(a, r, sa), sa, crate::rows::at(b, r, sb), sb);
             r += 4;
         }
         total
@@ -422,7 +424,7 @@ mod arm {
     pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> i32 {
         let mut acc = vdupq_n_u32(0);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            let (pa, pb) = (crate::rows::at(a, r, sa), crate::rows::at(b, r, sb));
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
                 acc = vpadalq_u16(acc, vpaddlq_u8(d));
@@ -440,7 +442,7 @@ mod arm {
     ) -> i32 {
         let mut acc = vdupq_n_u32(0);
         for r in 0..h {
-            let (ps, pa, pb) = (s.add(r * ss), a.add(r * rs), b.add(r * rs));
+            let (ps, pa, pb) = (crate::rows::at(s, r, ss), crate::rows::at(a, r, rs), crate::rows::at(b, r, rs));
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(ps), vrhaddq_u8(vld1q_u8(pa), vld1q_u8(pb)));
                 acc = vpadalq_u16(acc, vpaddlq_u8(d));
@@ -456,7 +458,7 @@ mod arm {
     pub unsafe fn sum_sq16x16(a: *const u8, sa: usize) -> (u32, u32) {
         let (mut s, mut q) = (vdupq_n_u32(0), vdupq_n_u32(0));
         for r in 0..16 {
-            let v = vld1q_u8(a.add(r * sa));
+            let v = vld1q_u8(crate::rows::at(a, r, sa));
             s = vpadalq_u16(s, vpaddlq_u8(v));
             q = vpadalq_u16(q, vmull_u8(vget_low_u8(v), vget_low_u8(v)));
             q = vpadalq_u16(q, vmull_u8(vget_high_u8(v), vget_high_u8(v)));
@@ -473,7 +475,7 @@ mod arm {
             vcreate_u8(lo | (hi << 32))
         };
         let d01 = vreinterpretq_s16_u16(vsubl_u8(ld2(a, sa), ld2(b, sb)));
-        let d23 = vreinterpretq_s16_u16(vsubl_u8(ld2(a.add(2 * sa), sa), ld2(b.add(2 * sb), sb)));
+        let d23 = vreinterpretq_s16_u16(vsubl_u8(ld2(crate::rows::at(a, 2, sa), sa), ld2(crate::rows::at(b, 2, sb), sb)));
         let s = vaddq_s16(d01, d23);
         let t = vsubq_s16(d01, d23);
         let u = vcombine_s16(vget_low_s16(s), vget_low_s16(t));
@@ -496,7 +498,7 @@ mod arm {
     pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
         let mut acc = vdupq_n_u32(0);
         for r in 0..h {
-            let (pa, pb) = (a.add(r * sa), b.add(r * sb));
+            let (pa, pb) = (crate::rows::at(a, r, sa), crate::rows::at(b, r, sb));
             if w == 16 {
                 let d = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
                 acc = vpadalq_u16(acc, vmull_u8(vget_low_u8(d), vget_low_u8(d)));
@@ -519,7 +521,9 @@ macro_rules! satd_fn {
         #[doc = concat!("SATD of two ", stringify!($w), "x", stringify!($h),
                         " blocks: `Σ_4x4 ((Σ|H·d| + 1) >> 1)`.")]
         pub fn $name(a: &[u8], sa: usize, b: &[u8], sb: usize) -> i32 {
-            assert!(a.len() >= ($h - 1) * sa + $w && b.len() >= ($h - 1) * sb + $w);
+            assert!(
+                crate::rows::fit2((a.len(), sa), (b.len(), sb), $h - 1, $w)
+            );
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: bounds asserted above; AVX2 checked here.
@@ -545,7 +549,7 @@ satd_fn!(satd_8x8, 8, 8, satd_w8);
 /// once), so it has its own single-block kernel (V10 brick 1: was scalar, ~237
 /// Ir a call, and the quality preset's Intra_4x4 search makes ~460K of them).
 pub fn satd_4x4(a: &[u8], sa: usize, b: &[u8], sb: usize) -> i32 {
-    assert!(a.len() >= 3 * sa + 4 && b.len() >= 3 * sb + 4);
+    assert!(crate::rows::fit2((a.len(), sa), (b.len(), sb), 3, 4));
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: four rows of four bytes at each stride asserted above; AVX2
@@ -565,7 +569,9 @@ macro_rules! sad_fn {
     ($name:ident, $w:expr, $h:expr) => {
         #[doc = concat!("SAD of two ", stringify!($w), "x", stringify!($h), " blocks.")]
         pub fn $name(a: &[u8], sa: usize, b: &[u8], sb: usize) -> i32 {
-            assert!(a.len() >= ($h - 1) * sa + $w && b.len() >= ($h - 1) * sb + $w);
+            assert!(
+                crate::rows::fit2((a.len(), sa), (b.len(), sb), $h - 1, $w)
+            );
             #[cfg(target_arch = "x86_64")]
             // SAFETY: bounds asserted; SSE2 is x86-64 baseline.
             return unsafe { x86::sad(a.as_ptr(), sa, b.as_ptr(), sb, $w, $h) };
@@ -588,6 +594,79 @@ sad_fn!(sad_8x16, 8, 16);
 // (the B2 full-pel phase of every P_8x8 partition) ran a scalar row loop.
 sad_fn!(sad_8x8, 8, 8);
 
+/// Scalar oracle of [`sad_stride8`].
+pub fn sad_stride8_scalar(a: &[u8], b: &[u8]) -> u32 {
+    // the first sample of each 8-chunk (`zip().step_by(8)` does not fold)
+    a.chunks(8).zip(b.chunks(8)).map(|(x, y)| x[0].abs_diff(y[0]) as u32).sum()
+}
+
+/// `Σ |a[8k] - b[8k]|` over every `k` with `8k < min(a.len(), b.len())`: the
+/// subsampled SAD of the encoder's global-motion / bi-residual probes, which
+/// read every 8th pixel of a row. AVX2 takes 32 bytes per step (four samples:
+/// byte lanes 0/8/16/24 of `|a - b|`, masked, then `vpsadbw`); the tail and
+/// non-AVX2 targets take the scalar form. Exact integer sums: identical.
+pub fn sad_stride8(a: &[u8], b: &[u8]) -> u32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (s, done) = {
+        let blocks = n / 32;
+        // SAFETY: `blocks * 32 <= n` bytes of both slices are read; AVX2 is
+        // enabled for this compilation.
+        (unsafe { x86_avx2_stride8::sum(a.as_ptr(), b.as_ptr(), blocks) }, blocks * 32)
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let (s, done) = (0u32, 0usize);
+    s + sad_stride8_scalar(&a[done..], &b[done..])
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod x86_avx2_stride8 {
+    use std::arch::x86_64::*;
+    /// Σ over `blocks` 32-byte blocks of `|a - b|` at byte lanes 0, 8, 16, 24.
+    /// Each block adds at most 4 * 255, so the u64 lanes never overflow and
+    /// the u32 total stays below 2^32 for any `blocks < 2^22`.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn sum(a: *const u8, b: *const u8, blocks: usize) -> u32 {
+        let mask = _mm256_set1_epi64x(0xff);
+        let zero = _mm256_setzero_si256();
+        let mut acc = _mm256_setzero_si256();
+        let (mut pa, mut pb) = (a, b);
+        for i in 0..blocks {
+            if i > 0 {
+                pa = pa.add(32);
+                pb = pb.add(32);
+            }
+            let va = _mm256_loadu_si256(pa as *const __m256i);
+            let vb = _mm256_loadu_si256(pb as *const __m256i);
+            let d = _mm256_sub_epi8(_mm256_max_epu8(va, vb), _mm256_min_epu8(va, vb));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_and_si256(d, mask), zero));
+        }
+        let lo = _mm256_castsi256_si128(acc);
+        let hi = _mm256_extracti128_si256::<1>(acc);
+        let t = _mm_add_epi64(lo, hi);
+        let t = _mm_add_epi64(t, _mm_unpackhi_epi64(t, t));
+        _mm_cvtsi128_si64(t) as u32
+    }
+}
+
+#[cfg(test)]
+mod stride8_tests {
+    #[test]
+    fn sad_stride8_matches_scalar() {
+        let mut st = 0x1234_5678u64;
+        let mut r = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u8
+        };
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 100, 257, 1248] {
+            let a: Vec<u8> = (0..n).map(|_| r()).collect();
+            let b: Vec<u8> = (0..n + 3).map(|_| r()).collect();
+            assert_eq!(super::sad_stride8(&a, &b), super::sad_stride8_scalar(&a, &b), "n={n}");
+        }
+    }
+}
+
 /// Scalar oracle of [`sad_avg`]: `sum |s - ((a + b + 1) >> 1)|`.
 pub fn sad_avg_scalar(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: usize) -> i32 {
     let mut t = 0i32;
@@ -609,7 +688,8 @@ pub fn sad_avg(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: 
     if !(w == 16 || w == 8) || h == 0 || h > 16 {
         return None;
     }
-    assert!(s.len() >= (h - 1) * ss + w && a.len() >= (h - 1) * rs + w && b.len() >= (h - 1) * rs + w);
+    // `h` is 1..=16 here.
+    assert!(crate::rows::fit2((s.len(), ss), (a.len().min(b.len()), rs), h - 1, w));
     #[cfg(target_arch = "x86_64")]
     // SAFETY: lengths asserted above; SSE2 is x86-64 baseline.
     return Some(unsafe { x86::sad_avg(s.as_ptr(), ss, a.as_ptr(), b.as_ptr(), rs, w, h) });
@@ -631,24 +711,29 @@ pub fn sad_avg(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: 
 // Off x86-64 `new` always declines, so the fields are never read there.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct SatdGrid<'a> {
-    src: &'a [u8],
-    ss: usize,
-    rf: &'a [u8],
-    rs: usize,
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    n: usize,
-    step: usize,
+    pub(crate) src: &'a [u8],
+    pub(crate) ss: usize,
+    pub(crate) rf: &'a [u8],
+    pub(crate) rs: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) n: usize,
+    pub(crate) step: usize,
+    /// The source block, loaded. INVARIANT: `w`x`h`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    tr: &'a crate::SatdSource,
 }
 
 impl<'a> SatdGrid<'a> {
     /// `None` off x86-64, without AVX2, for a shape other than 16x16/16x8/8x16/8x8,
     /// for `n` outside 1..=64, or when any block of the window would leave `rf`
-    /// (or the source block `src`) — the caller keeps its per-point path then.
+    /// (or the source block `src`) — the caller keeps its per-point path then. `tr` is
+    /// the same source block, loaded.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        tr: &'a crate::SatdSource,
         src: &'a [u8], ss: usize, rf: &'a [u8], rs: usize, w: usize, h: usize,
         x0: usize, y0: usize, n: usize, step: usize,
     ) -> Option<Self> {
@@ -657,12 +742,12 @@ impl<'a> SatdGrid<'a> {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (src, ss, rf, rs, x0, y0, step);
+            let _ = (tr, src, ss, rf, rs, x0, y0, step);
             None
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if !std::is_x86_feature_detected!("avx2") || src.len() < (h - 1) * ss + w {
+            if !tr.is(w, h) || !std::is_x86_feature_detected!("avx2") || src.len() < (h - 1) * ss + w {
                 return None;
             }
             let span = (n - 1).checked_mul(step)?;
@@ -672,13 +757,60 @@ impl<'a> SatdGrid<'a> {
             if rf.len() < need || w > rs {
                 return None;
             }
-            Some(SatdGrid { src, ss, rf, rs, w, h, x0, y0, n, step })
+            Some(SatdGrid { src, ss, rf, rs, w, h, x0, y0, n, step, tr })
         }
     }
 
     /// Points per axis.
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// The offset in `rf` of point `(i, j)`, both below `n`: at most the extent of the
+    /// window, which `new` formed with checked arithmetic, so no step here wraps.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn offset(&self, i: usize, j: usize) -> usize {
+        debug_assert!(i < self.n && j < self.n);
+        let (dx, dy) = (crate::rows::off(i, self.step), crate::rows::off(j, self.step));
+        crate::rows::off(self.y0.wrapping_add(dy), self.rs)
+            .wrapping_add(self.x0)
+            .wrapping_add(dx)
+    }
+
+    /// The single point `(i, j)`: what [`SatdGrid::row`] writes at `out[i]`.
+    #[inline]
+    pub fn at(&self, i: usize, j: usize) -> i32 {
+        assert!(i < self.n && j < self.n);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as in `row`: `new` proved the block of every point inside `rf`, the
+        // source block inside `src`, and AVX2 present.
+        unsafe {
+            (self.tr.one(self.rf.as_ptr().add(self.offset(i, j)), self.rs) >> 1) as i32
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("no grid is built off x86-64")
+    }
+
+    /// Twice [`SatdGrid::at`] for four points in one pass over the source block.
+    #[inline]
+    pub fn twice_at4(&self, p: [(usize, usize); 4]) -> Option<[u32; 4]> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let b = p.map(|(i, j)| {
+                assert!(i < self.n && j < self.n);
+                // SAFETY: as in `at`.
+                unsafe { self.rf.as_ptr().add(self.offset(i, j)) }
+            });
+            // SAFETY: as in `at`: four blocks inside `rf`, the source block, AVX2; `new`
+            // admits only sides of 8 and 16.
+            Some(unsafe { self.tr.four(b, self.rs, u32::MAX) })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = p;
+            None
+        }
     }
 
     /// `out[i] = SATD(src, ref at (x0 + i*step, y0 + j*step))` for `i in 0..n`.
@@ -688,7 +820,7 @@ impl<'a> SatdGrid<'a> {
         // SAFETY: `new` proved every block of row `j < n` lies inside `rf`, the source
         // block inside `src`, and AVX2 present; `out` holds `n` values (asserted).
         unsafe {
-            let b0 = self.rf.as_ptr().add((self.y0 + j * self.step) * self.rs + self.x0);
+            let b0 = self.rf.as_ptr().add(self.offset(0, j));
             x86::satd_grid_row(
                 self.src.as_ptr(), self.ss, b0, self.rs, self.step, self.n, self.w, self.h,
                 out.as_mut_ptr(),
@@ -715,7 +847,7 @@ pub fn sum_sq_16x16_scalar(src: &[u8], stride: usize) -> (u32, u32) {
 /// the two moments of a macroblock variance (V2 brick 3, encoder Ir campaign).
 /// Exact on every input: `sum <= 65280`, `sum of squares <= 16_646_400`.
 pub fn sum_sq_16x16(src: &[u8], stride: usize) -> (u32, u32) {
-    assert!(src.len() >= 15 * stride + 16);
+    assert!(crate::rows::fit2((src.len(), stride), (src.len(), stride), 15, 16));
     #[cfg(target_arch = "x86_64")]
     // SAFETY: 16 rows of 16 bytes at `stride` asserted above; SSE2 is baseline.
     return unsafe { x86::sum_sq16x16(src.as_ptr(), stride) };
@@ -746,7 +878,7 @@ macro_rules! ssd_fn {
                         " blocks (V15 brick 2, encoder Ir campaign). Exact: at most `",
                         stringify!($w), "² x 65,025`, inside u32.")]
         pub fn $name(a: &[u8], sa: usize, b: &[u8], sb: usize) -> u32 {
-            assert!(a.len() >= ($w - 1) * sa + $w && b.len() >= ($w - 1) * sb + $w);
+            assert!(crate::rows::fit2((a.len(), sa), (b.len(), sb), $w - 1, $w));
             #[cfg(target_arch = "x86_64")]
             // SAFETY: `$w` rows of `$w` bytes at each stride asserted above; SSE2
             // is x86-64 baseline.
@@ -764,27 +896,6 @@ macro_rules! ssd_fn {
 
 ssd_fn!(ssd_16x16, 16);
 ssd_fn!(ssd_8x8, 8);
-
-/// `extern "C"` shims matching openh264's `WelsSampleSatd*` signature, so `MeCtx`'s
-/// function-pointer table can point at the portable kernels unchanged. Callers must
-/// have verified AVX2 (MeCtx::new does) — these go straight to the AVX2 path.
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod cshim {
-    macro_rules! shim {
-        ($name:ident, $inner:ident, $h:expr) => {
-            /// # Safety
-            /// AVX2 must be available and both operands must cover `$h` rows at their
-            /// strides. Matches `WelsSampleSatd*`'s contract exactly.
-            pub(crate) unsafe extern "C" fn $name(p1: *const u8, s1: i32, p2: *const u8, s2: i32) -> i32 {
-                super::x86::$inner(p1, s1 as usize, p2, s2 as usize, $h)
-            }
-        };
-    }
-    shim!(satd16x16, satd_w16, 16);
-    shim!(satd16x8, satd_w16, 8);
-    shim!(satd8x16, satd_w8, 16);
-    shim!(satd8x8, satd_w8, 8);
-}
 
 #[cfg(test)]
 mod tests {
@@ -835,7 +946,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..6_000usize {
+        for round in 0..crate::test_rounds(6_000) {
             let (sa, sb) = (16 + (next() % 23) as usize, 16 + (next() % 19) as usize);
             let mut a = vec![0u8; 15 * sa + 16];
             let mut b = vec![0u8; 15 * sb + 16];
@@ -869,7 +980,7 @@ mod tests {
             st ^= st << 5;
             st
         };
-        for round in 0..20_000usize {
+        for round in 0..crate::test_rounds(20_000) {
             let (sa, sb) = (4 + (next() % 29) as usize, 4 + (next() % 31) as usize);
             let (oa, ob) = ((next() % 7) as usize, (next() % 5) as usize);
             let mut a = vec![0u8; oa + 3 * sa + 4];
@@ -935,7 +1046,7 @@ mod dispatch_tests {
     fn satd_dispatch_matches_scalar_all_shapes() {
         let mut st = 0x777u64;
         let (sa, sb) = (24usize, 20usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut a = vec![0u8; sa * 20];
             let mut b = vec![0u8; sb * 20];
             for v in a.iter_mut() {
@@ -969,7 +1080,7 @@ mod dispatch_tests {
     fn sum_sq_matches_scalar() {
         let mut st = 0x51u64;
         let stride = 37usize;
-        for round in 0..300usize {
+        for round in 0..crate::test_rounds(300) {
             let mut b = vec![0u8; stride * 16];
             for v in b.iter_mut() {
                 *v = match round % 3 {
@@ -993,7 +1104,11 @@ mod dispatch_tests {
         }
         for &(w, h) in &[(16usize, 16usize), (16, 8), (8, 16), (8, 8)] {
             let (x0, y0, n, step) = (3usize, 5usize, 17usize, 2usize);
-            let Some(g) = SatdGrid::new(&src, ss, &rf, rs, w, h, x0, y0, n, step) else {
+            let mut tr = crate::SatdSource::new(w, h);
+            // An unloaded transform is declined, never read.
+            assert!(SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, y0, n, step).is_none());
+            tr.load(&src, ss);
+            let Some(g) = SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, y0, n, step) else {
                 #[cfg(target_arch = "x86_64")]
                 assert!(!std::is_x86_feature_detected!("avx2"), "grid declined on an AVX2 host");
                 continue;
@@ -1010,10 +1125,16 @@ mod dispatch_tests {
                         _ => satd_8x8(&src, ss, b, rs),
                     };
                     assert_eq!(row[i], want, "{w}x{h} ({i},{j})");
+                    assert_eq!(g.at(i, j), want, "at {w}x{h} ({i},{j})");
+                }
+                for i in 0..n - 3 {
+                    let four = g.twice_at4([(i, j), (i + 1, j), (i + 2, j), (i + 3, j)]);
+                    let half = four.map(|v| v.map(|x| (x >> 1) as i32));
+                    assert_eq!(half.as_ref().map(|v| &v[..]), Some(&row[i..i + 4]), "{w}x{h} ({i},{j})");
                 }
             }
             // A window that would leave the reference by one sample is declined.
-            assert!(SatdGrid::new(&src, ss, &rf, rs, w, h, x0, 96 - h - 31, n, step).is_none());
+            assert!(SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, 96 - h - 31, n, step).is_none());
         }
     }
 
@@ -1021,7 +1142,7 @@ mod dispatch_tests {
     fn sad_avg_matches_scalar() {
         let mut st = 0x5eedu64;
         let (ss, rs) = (24usize, 40usize);
-        for round in 0..400usize {
+        for round in 0..crate::test_rounds(400) {
             let mut s = vec![0u8; ss * 17];
             let mut a = vec![0u8; rs * 17];
             let mut b = vec![0u8; rs * 17];

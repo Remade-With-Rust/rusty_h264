@@ -243,6 +243,27 @@ macro_rules! dispatch {
     }};
 }
 
+/// Filters BOTH chroma planes in one AVX2 pass when the CPU has it (found at run
+/// time, so a baseline x86-64 build gets it too); `false` means "not taken".
+macro_rules! pair_avx2 {
+    ($f:ident::<$eq:literal>, $twin:ident, $cb:expr, $cr:expr, $($a:expr),*) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
+                crate::census::$twin.base();
+                // SAFETY: AVX2 was just checked; the caller asserted both planes'
+                // windows, and the kernel touches nothing outside them.
+                unsafe { sse2::$f::<$eq>($cb.as_mut_ptr(), $cr.as_mut_ptr(), $($a),*) };
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        { false }
+    }};
+}
+
 // OUT OF LINE under every LTO mode (measured): fat LTO inlined these eight entry points
 // into `filter_frame_rows_pre` and the merged function cost +341M Ir on shields CAVLC
 // against the -268M of kernel bodies it absorbed (register pressure in the per-edge
@@ -250,25 +271,25 @@ macro_rules! dispatch {
 /// Luma, horizontal edge (filter vertically), bS<4. `p3` points at the p3 row.
 #[inline(never)]
 pub fn deblock_luma_lt4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
-    assert!(p3.len() >= 7 * stride + 16);
+    assert!(crate::rows::fit::<7>(p3.len(), stride, 16));
     dispatch!(luma_lt4_v, luma_lt4_v_scalar, DBLK_LUMA_LT4_V, (p3, stride, alpha, beta, tc));
 }
 /// Luma, horizontal edge, bS==4.
 #[inline(never)]
 pub fn deblock_luma_eq4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(p3.len() >= 7 * stride + 16);
+    assert!(crate::rows::fit::<7>(p3.len(), stride, 16));
     dispatch!(luma_eq4_v, luma_eq4_v_scalar, DBLK_LUMA_EQ4_V, (p3, stride, alpha, beta));
 }
 /// Luma, vertical edge (filter horizontally), bS<4. `p4` points at column p3 of row 0.
 #[inline(never)]
 pub fn deblock_luma_lt4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
-    assert!(p4.len() >= 15 * stride + 8);
+    assert!(crate::rows::fit::<15>(p4.len(), stride, 8));
     dispatch!(luma_lt4_h, luma_lt4_h_scalar, DBLK_LUMA_LT4_H, (p4, stride, alpha, beta, tc));
 }
 /// Luma, vertical edge, bS==4.
 #[inline(never)]
 pub fn deblock_luma_eq4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(p4.len() >= 15 * stride + 8);
+    assert!(crate::rows::fit::<15>(p4.len(), stride, 8));
     dispatch!(luma_eq4_h, luma_eq4_h_scalar, DBLK_LUMA_EQ4_H, (p4, stride, alpha, beta));
 }
 
@@ -277,33 +298,43 @@ pub fn deblock_luma_eq4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32) {
 pub fn deblock_chroma_lt4_v(
     cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
 ) {
-    assert!(cb_p1.len() >= 3 * stride + 8 && cr_p1.len() >= 3 * stride + 8);
+    assert!(crate::rows::fit::<3>(cb_p1.len(), stride, 8) && crate::rows::fit::<3>(cr_p1.len(), stride, 8));
+    if pair_avx2!(chroma_v_pair::<false>, DBLK_CHR_LT4_V, cb_p1, cr_p1, stride, alpha, beta, tc) {
+        return;
+    }
     chroma_lt4_v_one(cb_p1, stride, alpha, beta, tc);
     chroma_lt4_v_one(cr_p1, stride, alpha, beta, tc);
 }
 /// Chroma (both planes), horizontal edge, bS==4.
 #[inline(never)]
 pub fn deblock_chroma_eq4_v(cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(cb_p1.len() >= 3 * stride + 8 && cr_p1.len() >= 3 * stride + 8);
+    assert!(crate::rows::fit::<3>(cb_p1.len(), stride, 8) && crate::rows::fit::<3>(cr_p1.len(), stride, 8));
+    if pair_avx2!(chroma_v_pair::<true>, DBLK_CHR_EQ4_V, cb_p1, cr_p1, stride, alpha, beta, &[0; 4]) {
+        return;
+    }
     chroma_eq4_v_one(cb_p1, stride, alpha, beta);
     chroma_eq4_v_one(cr_p1, stride, alpha, beta);
 }
 /// Chroma (both planes), vertical edge, bS<4. `*_p1` point at column p1 of row 0
-/// (q0 is at column 2). NOTE: scalar for now — a vertical chroma edge is 8 rows x 2
-/// planes, and the transpose needed to vectorise it costs more than the 4 filtered
-/// samples per row save. Measured before leaving it this way.
+/// (q0 is at column 2).
 #[inline(never)]
 pub fn deblock_chroma_lt4_h(
     cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
 ) {
-    assert!(cb_p1.len() >= 7 * stride + 4 && cr_p1.len() >= 7 * stride + 4);
+    assert!(crate::rows::fit::<7>(cb_p1.len(), stride, 4) && crate::rows::fit::<7>(cr_p1.len(), stride, 4));
+    if pair_avx2!(chroma_h_pair::<false>, DBLK_CHR_LT4_H, cb_p1, cr_p1, stride, alpha, beta, tc) {
+        return;
+    }
     chroma_lt4_h_one(cb_p1, stride, alpha, beta, tc);
     chroma_lt4_h_one(cr_p1, stride, alpha, beta, tc);
 }
 /// Chroma (both planes), vertical edge, bS==4.
 #[inline(never)]
 pub fn deblock_chroma_eq4_h(cb_p1: &mut [u8], cr_p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-    assert!(cb_p1.len() >= 7 * stride + 4 && cr_p1.len() >= 7 * stride + 4);
+    assert!(crate::rows::fit::<7>(cb_p1.len(), stride, 4) && crate::rows::fit::<7>(cr_p1.len(), stride, 4));
+    if pair_avx2!(chroma_h_pair::<true>, DBLK_CHR_EQ4_H, cb_p1, cr_p1, stride, alpha, beta, &[0; 4]) {
+        return;
+    }
     chroma_eq4_h_one(cb_p1, stride, alpha, beta);
     chroma_eq4_h_one(cr_p1, stride, alpha, beta);
 }
@@ -329,8 +360,9 @@ fn chroma_eq4_v_one(p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
 // ---------------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
-mod sse2 {
+pub(crate) mod sse2 {
     use std::arch::x86_64::*;
+    use crate::pack::{packus128, packus128_vex, packus256};
 
     #[inline(always)]
     unsafe fn ld(p: *const u8) -> __m128i {
@@ -338,7 +370,7 @@ mod sse2 {
     }
     #[inline(always)]
     unsafe fn st(p: *mut u8, v: __m128i) {
-        _mm_storel_epi64(p as *mut __m128i, _mm_packus_epi16(v, v));
+        _mm_storel_epi64(p as *mut __m128i, packus128(v, v));
     }
     // (NULL ARM, callgrind: storing two rows from ONE `packus` - low half and
     // high half, so no half of the pack is dead - moved the total by +1,741 Ir.
@@ -578,10 +610,10 @@ mod sse2 {
     #[target_feature(enable = "avx2")]
     unsafe fn luma_lt4_v_avx2(p3: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
         let base = p3.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let ld16 = |p: *const u8| _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i));
         let st16 = |p: *mut u8, v: __m256i| {
-            let pk = _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let pk = packus128_vex(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
             _mm_storeu_si128(p as *mut __m128i, pk);
         };
         // tc per 4-column group across 16 lanes: [t0 x4, t1 x4, t2 x4, t3 x4].
@@ -615,8 +647,8 @@ mod sse2 {
         let base = p3.as_mut_ptr();
         let tcs = tc_lanes4_pair(tc);
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np1, np0, nq0, nq1) = lt4_core(
                 ld(r(1)), ld(r(2)), ld(r(3)), ld(r(4)), ld(r(5)), ld(r(6)),
                 a, b, if half == 0 { tcs.0 } else { tcs.1 },
@@ -625,13 +657,23 @@ mod sse2 {
         }
     }
 
+    /// 16 columns at once where the CPU has AVX2; two 8-column halves otherwise.
     #[inline(always)]
     pub unsafe fn luma_eq4_v(p3: &mut [u8], stride: usize, alpha: i32, beta: i32) {
+        if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
+            luma_eq4_v_avx2(p3.as_mut_ptr(), stride, alpha, beta)
+        } else {
+            luma_eq4_v_sse2(p3, stride, alpha, beta)
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn luma_eq4_v_sse2(p3: &mut [u8], stride: usize, alpha: i32, beta: i32) {
         let (a, b) = (_mm_set1_epi16(alpha as i16), _mm_set1_epi16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np2, np1, np0, nq0, nq1, nq2) = eq4_core(
                 ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)),
                 ld(r(4)), ld(r(5)), ld(r(6)), ld(r(7)), a, b,
@@ -654,7 +696,7 @@ mod sse2 {
         // tc = tc0 + ap + aq can climb back to >= 0, so its `live` mask is
         // load-bearing. Removing it there fails `luma_v_matches_scalar`.
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         // chroma tc is tc0+1 and both p1/q1 are untouched, so lt4_core's p1/q1 outputs
         // are discarded; feeding p1/q1 as the p2/q2 slots keeps ap/aq inert (they only
         // gate the discarded outputs).
@@ -679,7 +721,7 @@ mod sse2 {
     pub unsafe fn chroma_eq4_v(p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
         let (a, b) = (_mm_set1_epi16(alpha as i16), _mm_set1_epi16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
         // WIN: (beta > d1) & (beta > d2) == beta > max(d1, d2). One compare and
         // one AND become one max. Both diffs are >= 0 and < 256, so signed max
@@ -744,7 +786,7 @@ mod sse2 {
             // stride multiples; the loads now do the same.
             let hb = base.add(h * 8 * stride);
             let rows: [__m128i; 8] = core::array::from_fn(|i| {
-                _mm_loadl_epi64(hb.add(i * stride) as *const __m128i)
+                _mm_loadl_epi64(crate::rows::at(hb, i, stride) as *const __m128i)
             });
             let mut v = transpose8(rows);
             // v[0] = (p3 | p2), v[1] = (p1 | p0), v[2] = (q0 | q1), v[3] = (q2 | q3)
@@ -754,10 +796,10 @@ mod sse2 {
             let (q0, q1, q2, q3) = (lo(v[2]), hi(v[2]), lo(v[3]), hi(v[3]));
             if EQ4 {
                 let (np2, np1, np0, nq0, nq1, nq2) = eq4_core(p3, p2, p1, p0, q0, q1, q2, q3, av, bv);
-                v[0] = _mm_packus_epi16(p3, np2);
-                v[1] = _mm_packus_epi16(np1, np0);
-                v[2] = _mm_packus_epi16(nq0, nq1);
-                v[3] = _mm_packus_epi16(nq2, q3);
+                v[0] = packus128(p3, np2);
+                v[1] = packus128(np1, np0);
+                v[2] = packus128(nq0, nq1);
+                v[3] = packus128(nq2, q3);
             } else {
                 let (np1, np0, nq0, nq1) = lt4_core(p2, p1, p0, q0, q1, q2, av, bv, tcv);
                 // WIN: only p1,p0,q0,q1 change. We are transposed here, so each LANE
@@ -775,21 +817,341 @@ mod sse2 {
             ]);
             for (k, w) in back.iter().enumerate() {
                 let r = k * 2;
-                _mm_storel_epi64(hb.add(r * stride) as *mut __m128i, *w);
-                _mm_storel_epi64(hb.add((r + 1) * stride) as *mut __m128i, _mm_srli_si128::<8>(*w));
+                _mm_storel_epi64(crate::rows::at(hb, r, stride) as *mut __m128i, *w);
+                _mm_storel_epi64(crate::rows::at(hb, r + 1, stride) as *mut __m128i, _mm_srli_si128::<8>(*w));
             }
         }
     }
 
-    #[inline(always)]
-    pub unsafe fn luma_lt4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
-        luma_h_regs::<false>(p4, stride, alpha, beta, tc);
+    /// Eight 8-byte rows and the eight below them, `[row i | row i + 8]` per
+    /// register, transposed in lane: `v[k]` holds columns 2k (low 8 bytes of
+    /// each lane) and 2k+1 (high 8), rows 0..8 in lane 0 and 8..16 in lane 1.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; 16 bytes are readable at every row `i * stride`, `i < 16`
+    /// (the upper row of each pair is loaded as a 16-byte memory operand).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose16x8(base: *const u8, stride: usize) -> [__m256i; 4] {
+        let lower = crate::rows::at(base, 8, stride);
+        let y: [__m256i; 8] = core::array::from_fn(|i| {
+            let a = _mm_loadl_epi64(crate::rows::at(base, i, stride) as *const __m128i);
+            let b = _mm_loadu_si128(crate::rows::at(lower, i, stride) as *const __m128i);
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b)
+        });
+        let t0 = _mm256_unpacklo_epi8(y[0], y[1]);
+        let t1 = _mm256_unpacklo_epi8(y[2], y[3]);
+        let t2 = _mm256_unpacklo_epi8(y[4], y[5]);
+        let t3 = _mm256_unpacklo_epi8(y[6], y[7]);
+        let (u0, u1) = (_mm256_unpacklo_epi16(t0, t1), _mm256_unpackhi_epi16(t0, t1));
+        let (u2, u3) = (_mm256_unpacklo_epi16(t2, t3), _mm256_unpackhi_epi16(t2, t3));
+        [
+            _mm256_unpacklo_epi32(u0, u2), _mm256_unpackhi_epi32(u0, u2),
+            _mm256_unpacklo_epi32(u1, u3), _mm256_unpackhi_epi32(u1, u3),
+        ]
     }
 
+    /// Vertical luma edge, bS<4, AVX2: all 16 rows in ONE pass (vein D7).
+    ///
+    /// The SSE form transposed, filtered and stored two 8-row halves, so the
+    /// filter core ran twice. The same transpose network works in lane on
+    /// `[row i | row i + 8]`, the core runs once on 16 lanes, and the four
+    /// changed columns go back as sixteen 4-byte stores. Lane k is row k, as in
+    /// `luma_lt4_v_avx2` lane k is column k, so the tc lanes are the same.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; `p4` holds 15 rows at `stride` plus 16 bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn luma_lt4_h_avx2(p4: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
+        let base = p4.as_mut_ptr();
+        let v = transpose16x8(base, stride);
+        let z = _mm256_setzero_si256();
+        let lo = |x: __m256i| _mm256_unpacklo_epi8(x, z);
+        let hi = |x: __m256i| _mm256_unpackhi_epi8(x, z);
+        let t4 = _mm_cvtsi32_si128(i32::from_le_bytes([tc[0] as u8, tc[1] as u8, tc[2] as u8, tc[3] as u8]));
+        let spread = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        let tcv = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(t4, spread));
+        let (a, b) = (_mm256_set1_epi16(alpha as i16), _mm256_set1_epi16(beta as i16));
+        // v[0] = (p3 | p2), v[1] = (p1 | p0), v[2] = (q0 | q1), v[3] = (q2 | q3)
+        let (np1, np0, nq0, nq1) =
+            lt4_core256(hi(v[0]), lo(v[1]), hi(v[1]), lo(v[2]), hi(v[2]), lo(v[3]), a, b, tcv);
+        // Clip1, then interleave the four columns into one dword per row.
+        let pair = _mm256_setr_epi8(
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+        );
+        let p = _mm256_shuffle_epi8(packus256(np1, np0), pair);
+        let q = _mm256_shuffle_epi8(packus256(nq0, nq1), pair);
+        let (r03, r47) = (_mm256_unpacklo_epi16(p, q), _mm256_unpackhi_epi16(p, q));
+        let put4 = |d: *mut u8, x: __m128i| {
+            d.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(x));
+            d.add(stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<1>(x));
+            crate::rows::at(d, 2, stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(x));
+            crate::rows::at(d, 3, stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(x));
+        };
+        let d = base.add(2);
+        put4(d, _mm256_castsi256_si128(r03));
+        put4(crate::rows::at(d, 4, stride), _mm256_castsi256_si128(r47));
+        put4(crate::rows::at(d, 8, stride), _mm256_extracti128_si256::<1>(r03));
+        put4(crate::rows::at(d, 12, stride), _mm256_extracti128_si256::<1>(r47));
+    }
+
+    /// AVX2 where the CPU has it and the window leaves room for its 16-byte row
+    /// loads (the last rows of a plane may not); two 8-row halves otherwise.
+    #[inline(always)]
+    pub unsafe fn luma_lt4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32, tc: &[i8; 4]) {
+        if (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
+            && p4.len() >= 15 * stride + 16
+        {
+            luma_lt4_h_avx2(p4, stride, alpha, beta, tc)
+        } else {
+            luma_h_regs::<false>(p4, stride, alpha, beta, tc);
+        }
+    }
+
+    /// `eq4_core` on 16 i16 lanes: the same operations in the same order.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eq4_core256(
+        p3: __m256i, p2: __m256i, p1: __m256i, p0: __m256i,
+        q0: __m256i, q1: __m256i, q2: __m256i, q3: __m256i,
+        alpha: i32, beta: i32,
+    ) -> [__m256i; 6] {
+        let ad = |a: __m256i, b: __m256i| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
+        let add = |a: __m256i, b: __m256i| _mm256_add_epi16(a, b);
+        let dbl = |a: __m256i| _mm256_add_epi16(a, a);
+        let (al, be) = (_mm256_set1_epi16(alpha as i16), _mm256_set1_epi16(beta as i16));
+        let two = _mm256_set1_epi16(2);
+        let dpq = ad(p0, q0);
+        let m = _mm256_and_si256(
+            _mm256_cmpgt_epi16(al, dpq),
+            _mm256_cmpgt_epi16(be, _mm256_max_epi16(ad(p1, p0), ad(q1, q0))),
+        );
+        // strong = |p0-q0| < (alpha>>2) + 2
+        let strong = _mm256_cmpgt_epi16(_mm256_set1_epi16(((alpha >> 2) + 2) as i16), dpq);
+        let sp = _mm256_and_si256(strong, _mm256_cmpgt_epi16(be, ad(p2, p0)));
+        let sq = _mm256_and_si256(strong, _mm256_cmpgt_epi16(be, ad(q2, q0)));
+        // Shared sums: c = p0 + q0 + 2; every strong output is built from them.
+        let c = add(add(p0, q0), two);
+        let (tp, tq) = (add(add(p2, p1), c), add(add(q2, q1), c));
+        // p1' = (p2+p1+p0+q0+2)>>2
+        let p1s = _mm256_srai_epi16::<2>(tp);
+        let q1s = _mm256_srai_epi16::<2>(tq);
+        // p0' = (p2 + 2p1 + 2p0 + 2q0 + q1 + 4)>>3 = (tp + p1 + p0 + q0 + q1 + 2)>>3
+        let inner = add(add(p1, q1), c);
+        let p0s = _mm256_srai_epi16::<3>(add(tp, inner));
+        let q0s = _mm256_srai_epi16::<3>(add(tq, inner));
+        // p2' = (2p3 + 3p2 + p1 + p0 + q0 + 4)>>3 = (2(p3+p2) + tp + 2)>>3
+        let p2s = _mm256_srai_epi16::<3>(add(add(dbl(add(p3, p2)), tp), two));
+        let q2s = _mm256_srai_epi16::<3>(add(add(dbl(add(q3, q2)), tq), two));
+        // weak: p0' = (2p1 + p0 + q1 + 2)>>2
+        let w = add(add(p1, q1), two);
+        let p0w = _mm256_srai_epi16::<2>(add(add(w, p1), p0));
+        let q0w = _mm256_srai_epi16::<2>(add(add(w, q1), q0));
+        let sel = |k: __m256i, a: __m256i, b: __m256i| _mm256_blendv_epi8(b, a, k);
+        let (mp, mq) = (_mm256_and_si256(m, sp), _mm256_and_si256(m, sq));
+        [
+            sel(mp, p2s, p2),
+            sel(mp, p1s, p1),
+            sel(m, sel(sp, p0s, p0w), p0),
+            sel(m, sel(sq, q0s, q0w), q0),
+            sel(mq, q1s, q1),
+            sel(mq, q2s, q2),
+        ]
+    }
+
+    /// Horizontal luma edge, bS==4, AVX2: 16 columns in one pass.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; `base` starts 7 rows at `stride` plus 16 bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn luma_eq4_v_avx2(base: *mut u8, stride: usize, alpha: i32, beta: i32) {
+        let r = |k: usize| crate::rows::at(base, k, stride);
+        let ld = |k: usize| _mm256_cvtepu8_epi16(_mm_loadu_si128(r(k) as *const __m128i));
+        let o = eq4_core256(ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6), ld(7), alpha, beta);
+        for (k, v) in o.into_iter().enumerate() {
+            let pk = packus128_vex(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            _mm_storeu_si128(r(k + 1) as *mut __m128i, pk);
+        }
+    }
+
+    /// Vertical luma edge, bS==4, AVX2: 16 rows in one pass, transposed in lane.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; `base` starts 15 rows at `stride` plus 16 bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn luma_eq4_h_avx2(base: *mut u8, stride: usize, alpha: i32, beta: i32) {
+        let v = transpose16x8(base, stride);
+        let z = _mm256_setzero_si256();
+        let lo = |x: __m256i| _mm256_unpacklo_epi8(x, z);
+        let hi = |x: __m256i| _mm256_unpackhi_epi8(x, z);
+        let (p3, q3) = (lo(v[0]), hi(v[3]));
+        let [p2, p1, p0, q0, q1, q2] = eq4_core256(
+            p3, hi(v[0]), lo(v[1]), hi(v[1]), lo(v[2]), hi(v[2]), lo(v[3]), q3, alpha, beta,
+        );
+        // Columns back to rows: interleave bytes, then words, then dwords.
+        let pair = _mm256_setr_epi8(
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+        );
+        let two = |a: __m256i, b: __m256i| _mm256_shuffle_epi8(packus256(a, b), pair);
+        let (a, b, c, d) = (two(p3, p2), two(p1, p0), two(q0, q1), two(q2, q3));
+        let (ab0, ab1) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
+        let (cd0, cd1) = (_mm256_unpacklo_epi16(c, d), _mm256_unpackhi_epi16(c, d));
+        let rows = [
+            _mm256_unpacklo_epi32(ab0, cd0), _mm256_unpackhi_epi32(ab0, cd0),
+            _mm256_unpacklo_epi32(ab1, cd1), _mm256_unpackhi_epi32(ab1, cd1),
+        ];
+        let put2 = |d: *mut u8, x: __m128i| {
+            _mm_storel_epi64(d as *mut __m128i, x);
+            crate::pack::storeh_pd(d.add(stride) as *mut f64, _mm_castsi128_pd(x));
+        };
+        for (k, w) in rows.into_iter().enumerate() {
+            let d = crate::rows::at(base, 2 * k, stride);
+            put2(d, _mm256_castsi256_si128(w));
+            put2(crate::rows::at(d, 8, stride), _mm256_extracti128_si256::<1>(w));
+        }
+    }
+
+    /// See `luma_lt4_h`: the same two conditions pick the 256-bit form.
     #[inline(always)]
     pub unsafe fn luma_eq4_h(p4: &mut [u8], stride: usize, alpha: i32, beta: i32) {
-        luma_h_regs::<true>(p4, stride, alpha, beta, &[0; 4]);
+        if (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
+            && p4.len() >= 15 * stride + 16
+        {
+            luma_eq4_h_avx2(p4.as_mut_ptr(), stride, alpha, beta)
+        } else {
+            luma_h_regs::<true>(p4, stride, alpha, beta, &[0; 4]);
+        }
     }
+
+    // -- chroma, both planes at once (vein D8) ------------------------------------
+    //
+    // Cb and Cr share alpha, beta and tc, and an 8-sample edge fills only half of
+    // a 16-lane register: Cb in lane 0, Cr in lane 1, one pass of the filter.
+
+    /// The bS<4 chroma filter on 16 lanes: `chroma_lt4_v`'s arithmetic.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn chroma_lt4_core256(
+        p1: __m256i, p0: __m256i, q0: __m256i, q1: __m256i, alpha: i32, beta: i32, tc: &[i8; 4],
+    ) -> (__m256i, __m256i) {
+        let ad = |a: __m256i, b: __m256i| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
+        let t4 = _mm_cvtsi32_si128(i32::from_le_bytes([tc[0] as u8, tc[1] as u8, tc[2] as u8, tc[3] as u8]));
+        // [t0 t0 t1 t1 t2 t2 t3 t3] for each plane; the tc are never negative here.
+        let spread = _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3);
+        let tcv = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(t4, spread));
+        let (a, b) = (_mm256_set1_epi16(alpha as i16), _mm256_set1_epi16(beta as i16));
+        let m = _mm256_and_si256(
+            _mm256_cmpgt_epi16(a, ad(p0, q0)),
+            _mm256_cmpgt_epi16(b, _mm256_max_epi16(ad(p1, p0), ad(q1, q0))),
+        );
+        let d = _mm256_srai_epi16::<3>(_mm256_add_epi16(
+            _mm256_add_epi16(_mm256_slli_epi16::<2>(_mm256_sub_epi16(q0, p0)), _mm256_sub_epi16(p1, q1)),
+            _mm256_set1_epi16(4),
+        ));
+        let neg = _mm256_sub_epi16(_mm256_setzero_si256(), tcv);
+        let delta = _mm256_and_si256(_mm256_min_epi16(_mm256_max_epi16(d, neg), tcv), m);
+        (_mm256_add_epi16(p0, delta), _mm256_sub_epi16(q0, delta))
+    }
+
+    /// The bS==4 chroma filter on 16 lanes: `chroma_eq4_v`'s arithmetic.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn chroma_eq4_core256(
+        p1: __m256i, p0: __m256i, q0: __m256i, q1: __m256i, alpha: i32, beta: i32,
+    ) -> (__m256i, __m256i) {
+        let ad = |a: __m256i, b: __m256i| _mm256_abs_epi16(_mm256_sub_epi16(a, b));
+        let (a, b) = (_mm256_set1_epi16(alpha as i16), _mm256_set1_epi16(beta as i16));
+        let m = _mm256_and_si256(
+            _mm256_cmpgt_epi16(a, ad(p0, q0)),
+            _mm256_cmpgt_epi16(b, _mm256_max_epi16(ad(p1, p0), ad(q1, q0))),
+        );
+        let s = _mm256_add_epi16(_mm256_add_epi16(p1, q1), _mm256_set1_epi16(2));
+        let np0 = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(s, p1), p0));
+        let nq0 = _mm256_srai_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(s, q1), q0));
+        (_mm256_blendv_epi8(p0, np0, m), _mm256_blendv_epi8(q0, nq0, m))
+    }
+
+    /// Horizontal chroma edge of both planes. `EQ4` picks the filter.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; each plane holds 3 rows at `stride` plus 8 bytes.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn chroma_v_pair<const EQ4: bool>(
+        u: *mut u8, v: *mut u8, stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
+    ) {
+        let ld = |k: usize| {
+            let a = _mm_loadl_epi64(crate::rows::at(u, k, stride) as *const __m128i);
+            _mm256_cvtepu8_epi16(_mm_castpd_si128(crate::pack::loadh_pd(_mm_castsi128_pd(a), crate::rows::at(v, k, stride) as *const f64)))
+        };
+        let (p1, p0, q0, q1) = (ld(0), ld(1), ld(2), ld(3));
+        let (np0, nq0) = if EQ4 {
+            chroma_eq4_core256(p1, p0, q0, q1, alpha, beta)
+        } else {
+            chroma_lt4_core256(p1, p0, q0, q1, alpha, beta, tc)
+        };
+        // packus works in lane: lane 0 = Cb (p0 | q0), lane 1 = Cr (p0 | q0).
+        let w = packus256(np0, nq0);
+        let (wu, wv) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
+        for (p, x) in [(u, wu), (v, wv)] {
+            _mm_storel_epi64(p.add(stride) as *mut __m128i, x);
+            crate::pack::storeh_pd(crate::rows::at(p, 2, stride) as *mut f64, _mm_castsi128_pd(x));
+        }
+    }
+
+    /// Vertical chroma edge of both planes. `EQ4` picks the filter.
+    ///
+    /// # Safety
+    /// The CPU has AVX2; each plane holds 7 rows at `stride` plus 4 bytes.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn chroma_h_pair<const EQ4: bool>(
+        u: *mut u8, v: *mut u8, stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
+    ) {
+        // Four 4-byte rows from `p`, one per dword.
+        let ld4 = |p: *const u8| {
+            let g = |k: usize| crate::rows::at(p, k, stride).cast::<i32>().read_unaligned();
+            let x = _mm_cvtsi32_si128(g(0));
+            let x = _mm_insert_epi32::<1>(x, g(1));
+            let x = _mm_insert_epi32::<2>(x, g(2));
+            _mm_insert_epi32::<3>(x, g(3))
+        };
+        let two = |a: __m128i, b: __m128i| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+        // A 4x4 byte transpose per lane: each dword becomes one column.
+        let cols = _mm256_setr_epi8(
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        );
+        let top = _mm256_shuffle_epi8(two(ld4(u), ld4(v)), cols);
+        let bot = _mm256_shuffle_epi8(two(ld4(crate::rows::at(u, 4, stride)), ld4(crate::rows::at(v, 4, stride))), cols);
+        let (p, q) = (_mm256_unpacklo_epi32(top, bot), _mm256_unpackhi_epi32(top, bot));
+        let z = _mm256_setzero_si256();
+        let (p1, p0) = (_mm256_unpacklo_epi8(p, z), _mm256_unpackhi_epi8(p, z));
+        let (q0, q1) = (_mm256_unpacklo_epi8(q, z), _mm256_unpackhi_epi8(q, z));
+        let (np0, nq0) = if EQ4 {
+            chroma_eq4_core256(p1, p0, q0, q1, alpha, beta)
+        } else {
+            chroma_lt4_core256(p1, p0, q0, q1, alpha, beta, tc)
+        };
+        // Only the two middle columns change: one 2-byte store per row.
+        let pair = _mm256_setr_epi8(
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+            0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+        );
+        let w = _mm256_shuffle_epi8(packus256(np0, nq0), pair);
+        macro_rules! put {
+            ($p:expr, $x:expr, $($r:literal)*) => {$(
+                crate::rows::at($p, $r, stride).add(1).cast::<u16>().write_unaligned(_mm_extract_epi16::<$r>($x) as u16);
+            )*};
+        }
+        let (wu, wv) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
+        put!(u, wu, 0 1 2 3 4 5 6 7);
+        put!(v, wv, 0 1 2 3 4 5 6 7);
+    }
+
 
     // -- chroma vertical edges -------------------------------------------------------
     //
@@ -805,7 +1167,7 @@ mod sse2 {
     unsafe fn transpose_8x4(src: *const u8, stride: usize) -> (__m128i, __m128i) {
         let mut a = [_mm_setzero_si128(); 8];
         for (i, slot) in a.iter_mut().enumerate() {
-            *slot = _mm_cvtsi32_si128(src.add(i * stride).cast::<u32>().read_unaligned() as i32);
+            *slot = _mm_cvtsi32_si128(crate::rows::at(src, i, stride).cast::<u32>().read_unaligned() as i32);
         }
         let t0 = _mm_unpacklo_epi8(a[0], a[1]);
         let t1 = _mm_unpacklo_epi8(a[2], a[3]);
@@ -829,11 +1191,11 @@ mod sse2 {
         // LLVM rewrites either shape's saturating pack as max(0) + min(255) in
         // front of a truncating pack; the clamp is the real Clip1, so only the
         // second saturation is redundant, and source order cannot remove it.)
-        let a = _mm_packus_epi16(c1, c2); // [col1 x8 | col2 x8]
+        let a = packus128(c1, c2); // [col1 x8 | col2 x8]
         let inter = _mm_unpacklo_epi8(a, _mm_srli_si128::<8>(a)); // (col1,col2) per row
         macro_rules! put {
             ($r:expr) => {
-                dst.add($r * stride + 1)
+                crate::rows::at(dst, $r, stride).add(1)
                     .cast::<u16>()
                     .write_unaligned(_mm_extract_epi16::<$r>(inter) as u16)
             };
@@ -842,8 +1204,8 @@ mod sse2 {
     }
 
     unsafe fn store_8x4(dst: *mut u8, stride: usize, c0: __m128i, c1: __m128i, c2: __m128i, c3: __m128i) {
-        let a = _mm_packus_epi16(c0, c1); // [col0 x8 | col1 x8]
-        let b = _mm_packus_epi16(c2, c3); // [col2 x8 | col3 x8]
+        let a = packus128(c0, c1); // [col0 x8 | col1 x8]
+        let b = packus128(c2, c3); // [col2 x8 | col3 x8]
         let lo = _mm_unpacklo_epi8(a, _mm_srli_si128::<8>(a)); // (col0,col1) per row
         let hi = _mm_unpacklo_epi8(b, _mm_srli_si128::<8>(b)); // (col2,col3) per row
         let r03 = _mm_unpacklo_epi16(lo, hi); // rows 0..3, 4 bytes each
@@ -856,7 +1218,7 @@ mod sse2 {
                 2 => _mm_cvtsi128_si32(_mm_srli_si128::<8>(src)),
                 _ => _mm_cvtsi128_si32(_mm_srli_si128::<12>(src)),
             };
-            dst.add(r * stride).cast::<u32>().write_unaligned(lane as u32);
+            crate::rows::at(dst, r, stride).cast::<u32>().write_unaligned(lane as u32);
         }
     }
 
@@ -1241,8 +1603,8 @@ mod arm {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np1, np0, nq0, nq1) = lt4_core(
                 ld(r(1)), ld(r(2)), ld(r(3)), ld(r(4)), ld(r(5)), ld(r(6)),
                 a, b, tc_lanes(tc, 4, half * 2),
@@ -1256,8 +1618,8 @@ mod arm {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p3.as_mut_ptr();
         for half in 0..2 {
-            let c = base.add(half * 8);
-            let r = |k: usize| c.add(k * stride);
+            let c = crate::rows::at(base, half, 8);
+            let r = |k: usize| crate::rows::at(c, k, stride);
             let (np2, np1, np0, nq0, nq1, nq2) = eq4_core(
                 ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)),
                 ld(r(4)), ld(r(5)), ld(r(6)), ld(r(7)), a, b,
@@ -1279,7 +1641,7 @@ mod arm {
         // load-bearing. Removing it there fails `luma_v_matches_scalar`.
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         // tcv is ALREADY tc0+1 (caller-applied); 0 marks bS==0.
         let tcv = tc_lanes(tc, 2, 0);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
@@ -1300,7 +1662,7 @@ mod arm {
     pub unsafe fn chroma_eq4_v(p1: &mut [u8], stride: usize, alpha: i32, beta: i32) {
         let (a, b) = (vdupq_n_s16(alpha as i16), vdupq_n_s16(beta as i16));
         let base = p1.as_mut_ptr();
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let (p1v, p0v, q0v, q1v) = (ld(r(0)), ld(r(1)), ld(r(2)), ld(r(3)));
         // WIN (NEON twin): same folded beta compare as the SSE2 path.
         let dmax = vmaxq_s16(absdiff(p1v, p0v), absdiff(q1v, q0v));
@@ -1344,7 +1706,7 @@ mod arm {
         for h in 0..2 {
             let mut a = [vdupq_n_u8(0); 8];
             for (i, slot) in a.iter_mut().enumerate() {
-                *slot = vcombine_u8(vld1_u8(src.add((h * 8 + i) * stride)), vdup_n_u8(0));
+                *slot = vcombine_u8(vld1_u8(crate::rows::at(src, h * 8 + i, stride)), vdup_n_u8(0));
             }
             let t0 = vzip1q_u8(a[0], a[1]);
             let t1 = vzip1q_u8(a[2], a[3]);
@@ -1361,7 +1723,7 @@ mod arm {
                 vreinterpretq_u8_u32(vzip2q_u32(vreinterpretq_u32_u8(u1), vreinterpretq_u32_u8(u3))),
             ];
             for (k, vk) in v.iter().enumerate() {
-                let d = dst.add((k * 2) * 16 + h * 8);
+                let d = crate::rows::at(crate::rows::at(dst, k * 2, 16), h, 8);
                 vst1_u8(d, vget_low_u8(*vk));
                 vst1_u8(d.add(16), vget_high_u8(*vk));
             }
@@ -1374,7 +1736,7 @@ mod arm {
         for h in 0..2 {
             let mut a = [vdupq_n_u8(0); 8];
             for (i, slot) in a.iter_mut().enumerate() {
-                *slot = vcombine_u8(vld1_u8(src.add(i * 16 + h * 8)), vdup_n_u8(0));
+                *slot = vcombine_u8(vld1_u8(crate::rows::at(crate::rows::at(src, i, 16), h, 8)), vdup_n_u8(0));
             }
             let t0 = vzip1q_u8(a[0], a[1]);
             let t1 = vzip1q_u8(a[2], a[3]);
@@ -1392,8 +1754,8 @@ mod arm {
             ];
             for (k, vk) in v.iter().enumerate() {
                 let r = h * 8 + k * 2;
-                vst1_u8(dst.add(r * stride), vget_low_u8(*vk));
-                vst1_u8(dst.add((r + 1) * stride), vget_high_u8(*vk));
+                vst1_u8(crate::rows::at(dst, r, stride), vget_low_u8(*vk));
+                vst1_u8(crate::rows::at(dst, r + 1, stride), vget_high_u8(*vk));
             }
         }
     }
@@ -1403,7 +1765,7 @@ mod arm {
     unsafe fn transpose_8x4(src: *const u8, stride: usize) -> (uint8x16_t, uint8x16_t) {
         let mut a = [vdupq_n_u8(0); 8];
         for (i, slot) in a.iter_mut().enumerate() {
-            let w = src.add(i * stride).cast::<u32>().read_unaligned();
+            let w = crate::rows::at(src, i, stride).cast::<u32>().read_unaligned();
             *slot = vreinterpretq_u8_u32(vsetq_lane_u32::<0>(w, vdupq_n_u32(0)));
         }
         let t0 = vzip1q_u8(a[0], a[1]);
@@ -1427,7 +1789,7 @@ mod arm {
         let inter = vreinterpretq_u16_u8(vzip1q_u8(a, hi64(a, a)));
         macro_rules! put {
             ($r:expr) => {
-                dst.add($r * stride + 1)
+                crate::rows::at(dst, $r, stride).add(1)
                     .cast::<u16>()
                     .write_unaligned(vgetq_lane_u16::<$r>(inter))
             };
@@ -1449,7 +1811,7 @@ mod arm {
             vgetq_lane_u32::<2>(r47), vgetq_lane_u32::<3>(r47),
         ];
         for (r, w) in words.into_iter().enumerate() {
-            dst.add(r * stride).cast::<u32>().write_unaligned(w);
+            crate::rows::at(dst, r, stride).cast::<u32>().write_unaligned(w);
         }
     }
 
