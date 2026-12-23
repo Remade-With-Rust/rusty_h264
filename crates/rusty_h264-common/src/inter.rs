@@ -2156,9 +2156,9 @@ pub fn weight_rows(p: &mut [u8], stride: usize, width: usize, rows: usize, w: i3
     for y in 0..rows {
         for s in &mut p[y * stride..][..width] {
             let v = if denom >= 1 {
-                ((*s as i32 * w + (1 << (denom - 1))) >> denom) + o
+                ((*s as i32).wrapping_mul(w).wrapping_add(1 << (denom - 1)) >> denom).wrapping_add(o)
             } else {
-                *s as i32 * w + o
+                (*s as i32).wrapping_mul(w).wrapping_add(o)
             };
             *s = v.clamp(0, 255) as u8;
         }

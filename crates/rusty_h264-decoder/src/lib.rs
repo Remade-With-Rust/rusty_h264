@@ -1247,14 +1247,16 @@ impl PocState {
                     (self.prev_msb, self.prev_lsb)
                 };
                 let lsb = poc_lsb as i32;
+                // Wraps: 2^31 is months of video without an IDR picture, and only the
+                // differences between nearby pictures matter.
                 let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
-                    prev_msb + max_lsb
+                    prev_msb.wrapping_add(max_lsb)
                 } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
-                    prev_msb - max_lsb
+                    prev_msb.wrapping_sub(max_lsb)
                 } else {
                     prev_msb
                 };
-                let top = msb + lsb;
+                let top = msb.wrapping_add(lsb);
                 let poc = top.min(top.saturating_add(delta[1]));
                 if nal_ref_idc != 0 {
                     self.prev_msb = msb;
@@ -1689,12 +1691,14 @@ impl Decoder {
             deblock = disable_deblocking_filter_idc != 1;
             deblock_idc2 = disable_deblocking_filter_idc == 2;
             if disable_deblocking_filter_idc != 1 {
-                // FilterOffset = slice_*_offset_div2 × 2 (spec §7.4.3).
-                filter_offset_a = r.read_se()? * 2;
-                filter_offset_b = r.read_se()? * 2;
+                // FilterOffset = slice_*_offset_div2 × 2 (spec §7.4.3), -6..=6 before
+                // doubling. It is added to a QP and clipped to 0..=51, so nothing
+                // past 64 changes a result, and a damaged header cannot overflow.
+                filter_offset_a = r.read_se()?.clamp(-64, 64) * 2;
+                filter_offset_b = r.read_se()?.clamp(-64, 64) * 2;
             }
         }
-        let slice_qp = (pps.pic_init_qp + slice_qp_delta).clamp(0, 51) as u8;
+        let slice_qp = pps.pic_init_qp.saturating_add(slice_qp_delta).clamp(0, 51) as u8;
 
         // Synthesize placeholder short-term references for any gap in frame_num
         // (spec §8.2.5.2) so the DPB / PicNum mapping stays correct.
@@ -3093,6 +3097,70 @@ mod tests {
             Sps::parse(&w.into_bytes()).unwrap_err(),
             DecodeError::Unsupported("crop exceeds frame")
         );
+    }
+
+    /// Header values at the ends of what an Exp-Golomb code holds: an error or a clipped
+    /// value, never an overflow (this suite also runs with overflow checks on).
+    #[test]
+    fn header_extremes_cannot_overflow() {
+        use rusty_h264_common::BitWriter;
+        // log2_max_frame_num_minus4 = 2^32 - 2: plus 4 wraps to a valid-looking 2.
+        let mut w = BitWriter::new();
+        for v in [66, 0, 30] {
+            w.write_bits(v, 8);
+        }
+        w.write_ue(0);
+        w.write_ue(u32::MAX - 1);
+        w.rbsp_trailing_bits();
+        assert_eq!(
+            Sps::parse(&w.into_bytes()).unwrap_err(),
+            DecodeError::Unsupported("invalid log2_max_frame_num")
+        );
+        // pic_init_qp_minus26 and a scaling-list delta of 2^31 - 1.
+        let mut w = BitWriter::new();
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bits(0, 2);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bits(0, 3);
+        w.write_se(i32::MAX);
+        w.write_se(0);
+        w.write_se(0);
+        w.write_bits(0, 3);
+        w.write_bits(0b01, 2); // no 8x8 transform; scaling matrices
+        w.write_bit(true);
+        w.write_se(i32::MAX); // 8 + 2^31 - 1 is 7 modulo 256
+        for _ in 1..16 {
+            w.write_se(0);
+        }
+        w.write_bits(0, 5);
+        w.write_se(0);
+        w.rbsp_trailing_bits();
+        let pps = Pps::parse(&w.into_bytes()).unwrap();
+        assert_eq!(pps.pic_init_qp, i32::MAX);
+        assert_eq!(pps.scaling_4x4[0], [7; 16]);
+        // Type 0 picture order: the high part wraps instead of overflowing.
+        let mut p = PocState {
+            prev_msb: i32::MAX - 15,
+            prev_lsb: 15,
+            ..Default::default()
+        };
+        let mut w = BitWriter::new();
+        for v in [66, 0, 30] {
+            w.write_bits(v, 8);
+        }
+        for v in [0, 0, 0, 0, 1] {
+            w.write_ue(v); // ..., picture order type 0 with a 4-bit low part, ...
+        }
+        w.write_bit(false);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bits(0b1100, 4);
+        w.rbsp_trailing_bits();
+        let sps = ActiveSps::parse(&w.into_bytes()).unwrap();
+        assert_eq!(p.compute_poc(&sps, false, 1, 1, 0, [0; 2]), i32::MIN);
     }
 
     #[test]

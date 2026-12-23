@@ -207,7 +207,7 @@ mod x86 {
         let base = e.sub(4);
         // [row i | row i + 8], the eight samples in the upper half of each lane.
         let r: [__m256i; 8] = core::array::from_fn(|i| {
-            let lo = _mm_castpd_si128(_mm_loadh_pd(_mm_setzero_pd(), crate::rows::at(base, i, s).cast()));
+            let lo = _mm_castpd_si128(crate::pack::loadh_pd(_mm_setzero_pd(), crate::rows::at(base, i, s).cast()));
             let hi = _mm_loadu_si128(crate::rows::at(base, i + 8, s).sub(8).cast());
             _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1)
         });
@@ -258,15 +258,15 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     unsafe fn chroma_h_edge(u: *mut u8, v: *mut u8, s: usize, a: __m128i, b: __m128i, t: __m128i) {
         let both = |u: *const u8, v: *const u8| {
-            _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(u.cast())), v.cast()))
+            _mm_castpd_si128(crate::pack::loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(u.cast())), v.cast()))
         };
         let (p1, p0) = (both(crate::rows::before(u, 2, s), crate::rows::before(v, 2, s)), both(u.sub(s), v.sub(s)));
         let (q0, q1) = (both(u, v), both(u.add(s), v.add(s)));
         if let Some((p0, q0)) = chroma(p1, p0, q0, q1, a, b, t) {
             _mm_storel_epi64(u.sub(s).cast(), p0);
-            _mm_storeh_pd(v.sub(s).cast(), _mm_castsi128_pd(p0));
+            crate::pack::storeh_pd(v.sub(s).cast(), _mm_castsi128_pd(p0));
             _mm_storel_epi64(u.cast(), q0);
-            _mm_storeh_pd(v.cast(), _mm_castsi128_pd(q0));
+            crate::pack::storeh_pd(v.cast(), _mm_castsi128_pd(q0));
         }
     }
 

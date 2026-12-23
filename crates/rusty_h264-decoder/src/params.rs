@@ -59,7 +59,8 @@ fn parse_scaling_list(r: &mut BitReader, out: &mut [u8], size: usize) -> Result<
     for (j, slot) in out.iter_mut().enumerate().take(size) {
         if next_scale != 0 {
             let delta = r.read_se()?;
-            next_scale = (last_scale + delta + 256).rem_euclid(256);
+            // Modulo 256, so a wrap modulo 2^32 changes nothing.
+            next_scale = last_scale.wrapping_add(delta).rem_euclid(256);
             if j == 0 && next_scale == 0 {
                 use_default = true;
             }
@@ -269,7 +270,7 @@ impl ActiveSps {
         // Spec §7.4.2.1.1: log2_max_frame_num_minus4 ∈ [0,12] → log2_max_frame_num ≤ 16.
         // Reject anything larger: an attacker-inflated value makes MaxFrameNum = 1<<n
         // billions, which would drive the frame-num-gap loop unbounded.
-        let log2_max_frame_num = r.read_ue()? + 4;
+        let log2_max_frame_num = r.read_ue()?.saturating_add(4);
         if log2_max_frame_num > 16 {
             return Err(DecodeError::Unsupported("invalid log2_max_frame_num"));
         }
@@ -277,7 +278,7 @@ impl ActiveSps {
         let mut log2_max_pic_order_cnt_lsb = 0;
         let mut delta_pic_order_always_zero = false;
         if pic_order_cnt_type == 0 {
-            log2_max_pic_order_cnt_lsb = r.read_ue()? + 4;
+            log2_max_pic_order_cnt_lsb = r.read_ue()?.saturating_add(4);
             if log2_max_pic_order_cnt_lsb > 16 {
                 return Err(DecodeError::Unsupported(
                     "invalid log2_max_pic_order_cnt_lsb",
@@ -424,7 +425,7 @@ impl Pps {
         let num_ref_idx_l1_default = r.read_ue()? + 1;
         let weighted_pred = r.read_bit()?;
         let weighted_bipred_idc = r.read_bits(2)? as u8;
-        let pic_init_qp = 26 + r.read_se()?;
+        let pic_init_qp = r.read_se()?.saturating_add(26);
         let _pic_init_qs = r.read_se()?;
         let chroma_qp_index_offset = r.read_se()?;
         let deblocking_filter_control_present_flag = r.read_bit()?;

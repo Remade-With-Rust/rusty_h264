@@ -109,7 +109,7 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn two_q(a: *const u8, b: *const u8) -> __m128i {
-        _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(a as *const f64), b as *const f64))
+        _mm_castpd_si128(crate::pack::loadh_pd(crate::pack::load_sd(a as *const f64), b as *const f64))
     }
 
     /// Store rows `y` and `y + 1` of one plane.
@@ -118,8 +118,8 @@ mod avx2 {
     unsafe fn put8<const A: bool>(d: *mut u8, ds: usize, o: __m128i) {
         let e = d.add(ds);
         let o = _mm_castsi128_pd(if A { _mm_avg_epu8(o, two_q(d, e)) } else { o });
-        _mm_storel_pd(d as *mut f64, o);
-        _mm_storeh_pd(e as *mut f64, o);
+        crate::pack::storel_pd(d as *mut f64, o);
+        crate::pack::storeh_pd(e as *mut f64, o);
     }
 
     /// Two filtered rows of both planes, as 16-bit sums, rounded, packed and stored.

@@ -325,9 +325,9 @@ unsafe fn mc_chroma_pair_w8_avx2(
         r0 = r2;
         let (ou, ov) = (_mm256_castsi256_si128(o), _mm256_extracti128_si256::<1>(o));
         _mm_storel_epi64(pu as *mut __m128i, ou);
-        _mm_storeh_pd(pu.add(ds) as *mut f64, _mm_castsi128_pd(ou));
+        crate::pack::storeh_pd(pu.add(ds) as *mut f64, _mm_castsi128_pd(ou));
         _mm_storel_epi64(pv as *mut __m128i, ov);
-        _mm_storeh_pd(pv.add(ds) as *mut f64, _mm_castsi128_pd(ov));
+        crate::pack::storeh_pd(pv.add(ds) as *mut f64, _mm_castsi128_pd(ov));
         pu = pu.wrapping_add(2 * ds);
         pv = pv.wrapping_add(2 * ds);
     }
@@ -360,7 +360,7 @@ unsafe fn mc_chroma_pair_w4_sse41(
     let (mut pu, mut pv) = (du.as_mut_ptr(), dv.as_mut_ptr());
     let row = |u: *const u8, v: *const u8| -> __m128i {
         let x = _mm_castsi128_pd(_mm_loadl_epi64(u as *const __m128i));
-        _mm_shuffle_epi8(_mm_castpd_si128(_mm_loadh_pd(x, v as *const f64)), pairs)
+        _mm_shuffle_epi8(_mm_castpd_si128(crate::pack::loadh_pd(x, v as *const f64)), pairs)
     };
     let tap = |a: __m128i, b: __m128i| {
         let s = _mm_add_epi16(_mm_maddubs_epi16(a, wab), _mm_maddubs_epi16(b, wcd));

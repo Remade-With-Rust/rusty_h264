@@ -1007,7 +1007,7 @@ pub(crate) mod sse2 {
         ];
         let put2 = |d: *mut u8, x: __m128i| {
             _mm_storel_epi64(d as *mut __m128i, x);
-            _mm_storeh_pd(d.add(stride) as *mut f64, _mm_castsi128_pd(x));
+            crate::pack::storeh_pd(d.add(stride) as *mut f64, _mm_castsi128_pd(x));
         };
         for (k, w) in rows.into_iter().enumerate() {
             let d = crate::rows::at(base, 2 * k, stride);
@@ -1086,7 +1086,7 @@ pub(crate) mod sse2 {
     ) {
         let ld = |k: usize| {
             let a = _mm_loadl_epi64(crate::rows::at(u, k, stride) as *const __m128i);
-            _mm256_cvtepu8_epi16(_mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(a), crate::rows::at(v, k, stride) as *const f64)))
+            _mm256_cvtepu8_epi16(_mm_castpd_si128(crate::pack::loadh_pd(_mm_castsi128_pd(a), crate::rows::at(v, k, stride) as *const f64)))
         };
         let (p1, p0, q0, q1) = (ld(0), ld(1), ld(2), ld(3));
         let (np0, nq0) = if EQ4 {
@@ -1099,7 +1099,7 @@ pub(crate) mod sse2 {
         let (wu, wv) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
         for (p, x) in [(u, wu), (v, wv)] {
             _mm_storel_epi64(p.add(stride) as *mut __m128i, x);
-            _mm_storeh_pd(crate::rows::at(p, 2, stride) as *mut f64, _mm_castsi128_pd(x));
+            crate::pack::storeh_pd(crate::rows::at(p, 2, stride) as *mut f64, _mm_castsi128_pd(x));
         }
     }
 

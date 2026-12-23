@@ -132,3 +132,52 @@ mod tests {
         }
     }
 }
+
+// Halves of a register to and from memory of ANY alignment. `_mm_load_sd` and its kin
+// take a pointer to an ALIGNED `f64` and dereference it, which is undefined behaviour on
+// a row of samples, although the instructions they name accept any address (found by
+// Miri). These are the same operations through unaligned reads and writes, and compile
+// to the same instructions.
+
+/// `[*p, 0]`.
+///
+/// # Safety
+/// `p` is valid for a read of 8 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_sd(p: *const f64) -> __m128d {
+    // SAFETY: the caller's contract; SSE2 is baseline on x86-64.
+    unsafe { _mm_set_sd(p.read_unaligned()) }
+}
+
+/// `v` with its upper half replaced by `*p`.
+///
+/// # Safety
+/// `p` is valid for a read of 8 bytes.
+#[inline(always)]
+pub(crate) unsafe fn loadh_pd(v: __m128d, p: *const f64) -> __m128d {
+    // SAFETY: the caller's contract; SSE2 is baseline on x86-64.
+    unsafe {
+        let hi = p.read_unaligned();
+        _mm_loadh_pd(v, &hi)
+    }
+}
+
+/// Stores the lower half of `v`.
+///
+/// # Safety
+/// `p` is valid for a write of 8 bytes.
+#[inline(always)]
+pub(crate) unsafe fn storel_pd(p: *mut f64, v: __m128d) {
+    // SAFETY: the caller's contract; SSE2 is baseline on x86-64.
+    unsafe { p.write_unaligned(_mm_cvtsd_f64(v)) }
+}
+
+/// Stores the upper half of `v`.
+///
+/// # Safety
+/// `p` is valid for a write of 8 bytes.
+#[inline(always)]
+pub(crate) unsafe fn storeh_pd(p: *mut f64, v: __m128d) {
+    // SAFETY: the caller's contract; SSE2 is baseline on x86-64.
+    unsafe { p.write_unaligned(_mm_cvtsd_f64(_mm_unpackhi_pd(v, v))) }
+}

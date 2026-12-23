@@ -256,11 +256,11 @@ mod x86 {
             for r in 0..2 {
                 let x = crate::rows::at(p, half * 4 + r * 2, stride);
                 let y = x.add(stride);
-                let v = _mm_loadh_pd(_mm_load_sd(x as *const f64), y as *const f64);
+                let v = crate::pack::loadh_pd(crate::pack::load_sd(x as *const f64), y as *const f64);
                 let v = _mm_subs_epu8(_mm_adds_epu8(_mm_castpd_si128(v), a), s);
                 let v = _mm_castsi128_pd(v);
-                _mm_storel_pd(x as *mut f64, v);
-                _mm_storeh_pd(y as *mut f64, v);
+                crate::pack::storel_pd(x as *mut f64, v);
+                crate::pack::storeh_pd(y as *mut f64, v);
             }
         }
     }
@@ -294,11 +294,11 @@ mod arm {
     /// One row: 4 x i16 residual + 4 prediction bytes, saturating, 4 bytes out.
     #[inline(always)]
     unsafe fn add_row(res: int16x4_t, p: *const u8, r: *mut u8) {
-        let pb = vreinterpret_u8_u32(vld1_dup_u32(p as *const u32));
+        let pb = vreinterpret_u8_u32(vdup_n_u32((p as *const u32).read_unaligned()));
         let p16 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(pb)));
         let s = vqadd_s16(res, p16);
         let o = vqmovun_s16(vcombine_s16(s, s));
-        vst1_lane_u32::<0>(r as *mut u32, vreinterpret_u32_u8(o));
+        (r as *mut u32).write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(o)));
     }
 
     pub(super) unsafe fn idct4x4_add_neon(coeffs: &[i32; 16], pred: &[u8], p_off: usize, p_stride: usize, rec: &mut [u8], r_off: usize, r_stride: usize) {

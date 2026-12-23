@@ -190,7 +190,7 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     unsafe fn l8x2(p: *const u8, q: *const u8) -> __m128i {
         let lo = _mm_castsi128_pd(_mm_loadl_epi64(p as *const __m128i));
-        _mm_castpd_si128(_mm_loadh_pd(lo, q as *const f64))
+        _mm_castpd_si128(crate::pack::loadh_pd(lo, q as *const f64))
     }
 
     /// The low eight bytes of `v` filling the low half, the high eight the high half.

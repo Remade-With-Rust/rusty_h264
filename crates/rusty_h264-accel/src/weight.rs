@@ -9,13 +9,13 @@
 //! scalar form outside it. Implicit: see [`bi_weight`].
 
 /// `((s * w + round) >> denom) + o`, clipped: the oracle, and the fallback for
-/// weights no conforming stream carries.
+/// weights no conforming stream carries, on which it wraps.
 #[inline(always)]
 fn weight_sample(s: u8, w: i32, o: i32, denom: i32) -> u8 {
     let v = if denom >= 1 {
-        ((s as i32 * w + (1 << (denom - 1))) >> denom) + o
+        ((s as i32).wrapping_mul(w).wrapping_add(1 << (denom - 1)) >> denom).wrapping_add(o)
     } else {
-        s as i32 * w + o
+        (s as i32).wrapping_mul(w).wrapping_add(o)
     };
     v.clamp(0, 255) as u8
 }
@@ -89,11 +89,11 @@ unsafe fn weight_rows_avx2(mut p: *mut u8, stride: usize, width: usize, rows: us
         },
         8 => loop {
             let q = p.add(stride);
-            let x = _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(p as *const f64), q as *const f64));
+            let x = _mm_castpd_si128(crate::pack::loadh_pd(crate::pack::load_sd(p as *const f64), q as *const f64));
             let v = f(_mm256_cvtepu8_epi16(x));
             let v = _mm_castsi128_pd(packus128_vex(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v)));
-            _mm_storel_pd(p as *mut f64, v);
-            _mm_storeh_pd(q as *mut f64, v);
+            crate::pack::storel_pd(p as *mut f64, v);
+            crate::pack::storeh_pd(q as *mut f64, v);
             left -= 1;
             if left == 0 {
                 break;
@@ -222,10 +222,10 @@ unsafe fn bi_weight_onto_avx2(mut p: *mut u8, ps: usize, mut q: *const u8, qs: u
                 _mm_storeu_si128(p1 as *mut __m128i, _mm256_extracti128_si256::<1>(o));
             }
             8 => {
-                let two = |x: *const u8, y: *const u8| _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(x as *const f64), y as *const f64));
+                let two = |x: *const u8, y: *const u8| _mm_castpd_si128(crate::pack::loadh_pd(crate::pack::load_sd(x as *const f64), y as *const f64));
                 let o = _mm_castsi128_pd(f(two(p, p1), two(q, q1)));
-                _mm_storel_pd(p as *mut f64, o);
-                _mm_storeh_pd(p1 as *mut f64, o);
+                crate::pack::storel_pd(p as *mut f64, o);
+                crate::pack::storeh_pd(p1 as *mut f64, o);
             }
             _ => {
                 let two = |x: *const u8, y: *const u8| {
