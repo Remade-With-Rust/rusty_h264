@@ -52,7 +52,7 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
     trust entry, and a `vet` job enforces it per PR. Four trust entries without
     an owner precedent are marked PROPOSED.
   - **Miri on every published crate**, per PR (was `-common` only). The first
-    run of `rusty_h264-accel` found real UB, fixed below.
+    run of `rusty_h264-accel` found two real faults, fixed in 0.18.1.
   - **Continuous fuzzing**: `fuzz-campaign.yml` runs each decoder entry point
     for 30 minutes daily under ASan with overflow checks, carrying the corpus
     between runs.
@@ -90,21 +90,6 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
   motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
   (overflow-checked) on a vector of -32768; it is now a range test. No
   conforming stream can carry such a vector, so decoded output is unchanged.
-- **`rusty_h264-accel`: out-of-bounds pointer arithmetic in `avg_2d` (AVX2).**
-  After the last row the kernel advanced each plane pointer by a full stride,
-  past the end of any plane whose final row is shorter than the stride. That is
-  undefined behaviour even though nothing was read there; no out-of-bounds
-  load or store occurred and output never changed. Found by Miri; regression
-  test `avg2d::tests::avg_2d_last_row_tight`.
-- **`rusty_h264-accel`: SSSE3/SSE4.1 instructions behind an SSE2-only
-  dispatch.** Chroma MC (`pmaddubsw`/`pmulhrsw`), luma MC rounding
-  (`pmulhrsw`) and three deblocking helpers (`pabsw`, `pblendvb`, `pmovsxbw`)
-  ran unconditionally on x86-64 because "the build is x86-64-v3" -- true only
-  inside this workspace. Anyone building the published crate for plain x86-64
-  got undefined behaviour and, on a CPU without SSSE3/SSE4.1, an
-  illegal-instruction crash on the first P-frame or deblocked edge. Each op is
-  now behind `cfg(target_feature)` with an exact SSE2 equivalent; this
-  workspace's v3 build is unchanged. Found by Miri on the baseline build.
 
 ## [0.19.0] - 2026-12-20
 
