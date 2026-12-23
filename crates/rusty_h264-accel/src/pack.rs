@@ -101,38 +101,6 @@ pub(crate) fn packus128(a: __m128i, b: __m128i) -> __m128i {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn matches_intrinsics() {
-        let avx2 = std::is_x86_feature_detected!("avx2");
-        for base in (0..=u16::MAX).step_by(8) {
-            let v: [i16; 16] = core::array::from_fn(|i| base.wrapping_add(i as u16) as i16);
-            let w: [i16; 16] = core::array::from_fn(|i| v[15 - i].wrapping_mul(-7));
-            // SAFETY: fixed-size arrays of 32 bytes; AVX2 is tested before its use.
-            unsafe {
-                let (a, b) = (_mm_loadu_si128(v.as_ptr().cast()), _mm_loadu_si128(w.as_ptr().cast()));
-                let eq = |x: __m128i, y: __m128i| _mm_movemask_epi8(_mm_cmpeq_epi8(x, y)) == 0xFFFF;
-                let want = _mm_packus_epi16(a, b);
-                assert!(eq(packus128(a, b), want), "{base}");
-                if avx2 {
-                    assert!(eq(packus128_vex(a, b), want), "{base}");
-                    let (a, b) = (_mm256_loadu_si256(v.as_ptr().cast()), _mm256_loadu_si256(w.as_ptr().cast()));
-                    for (x, y) in [
-                        (packus256(a, b), _mm256_packus_epi16(a, b)),
-                        (packs256(a, b), _mm256_packs_epi16(a, b)),
-                    ] {
-                        assert!(eq(_mm256_castsi256_si128(x), _mm256_castsi256_si128(y)), "{base}");
-                        assert!(eq(_mm256_extracti128_si256::<1>(x), _mm256_extracti128_si256::<1>(y)), "{base}");
-                    }
-                }
-            }
-        }
-    }
-}
-
 // Halves of a register to and from memory of ANY alignment. `_mm_load_sd` and its kin
 // take a pointer to an ALIGNED `f64` and dereference it, which is undefined behaviour on
 // a row of samples, although the instructions they name accept any address (found by
@@ -180,4 +148,36 @@ pub(crate) unsafe fn storel_pd(p: *mut f64, v: __m128d) {
 pub(crate) unsafe fn storeh_pd(p: *mut f64, v: __m128d) {
     // SAFETY: the caller's contract; SSE2 is baseline on x86-64.
     unsafe { p.write_unaligned(_mm_cvtsd_f64(_mm_unpackhi_pd(v, v))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_intrinsics() {
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        for base in (0..=u16::MAX).step_by(8) {
+            let v: [i16; 16] = core::array::from_fn(|i| base.wrapping_add(i as u16) as i16);
+            let w: [i16; 16] = core::array::from_fn(|i| v[15 - i].wrapping_mul(-7));
+            // SAFETY: fixed-size arrays of 32 bytes; AVX2 is tested before its use.
+            unsafe {
+                let (a, b) = (_mm_loadu_si128(v.as_ptr().cast()), _mm_loadu_si128(w.as_ptr().cast()));
+                let eq = |x: __m128i, y: __m128i| _mm_movemask_epi8(_mm_cmpeq_epi8(x, y)) == 0xFFFF;
+                let want = _mm_packus_epi16(a, b);
+                assert!(eq(packus128(a, b), want), "{base}");
+                if avx2 {
+                    assert!(eq(packus128_vex(a, b), want), "{base}");
+                    let (a, b) = (_mm256_loadu_si256(v.as_ptr().cast()), _mm256_loadu_si256(w.as_ptr().cast()));
+                    for (x, y) in [
+                        (packus256(a, b), _mm256_packus_epi16(a, b)),
+                        (packs256(a, b), _mm256_packs_epi16(a, b)),
+                    ] {
+                        assert!(eq(_mm256_castsi256_si128(x), _mm256_castsi256_si128(y)), "{base}");
+                        assert!(eq(_mm256_extracti128_si256::<1>(x), _mm256_extracti128_si256::<1>(y)), "{base}");
+                    }
+                }
+            }
+        }
+    }
 }
