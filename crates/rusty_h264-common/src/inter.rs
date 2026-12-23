@@ -983,12 +983,11 @@ pub fn pad_plane_into(mut f: Vec<u8>, src: &[u8], w: usize, h: usize, pad: usize
         f.resize(pw * ph, 0);
         return f;
     }
-    let rows = src[..w * h].chunks_exact(w).enumerate();
-    for (y, row) in rows {
+    for row in src[..w * h].chunks_exact(w) {
         f.resize(f.len() + pad, row[0]);
         f.extend_from_slice(row);
         f.resize(f.len() + pad, row[w - 1]);
-        if y == 0 {
+        if f.len() == pw {
             // The margin above repeats the first row...
             (0..pad).for_each(|_| f.extend_from_within(..pw));
         }

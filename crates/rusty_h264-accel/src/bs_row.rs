@@ -68,6 +68,7 @@ fn intra_strengths(left: bool, top: bool, t8: bool) -> &'static Strengths {
 }
 
 /// The grids are long enough for the row, and the per-macroblock inputs match.
+#[inline(always)]
 fn fits(g: &BsRow, n: usize) -> bool {
     let Some(end) = (g.row * 4 + 3).checked_mul(g.w4).and_then(|v| v.checked_add(n * 4)) else {
         return false;

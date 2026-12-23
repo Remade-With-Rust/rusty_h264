@@ -1018,7 +1018,6 @@ pub fn add_residual_4x4(res: &[i32; 16], pred: &[i32; 16]) -> [u8; 16] {
 /// samples p[0..15,-1] (8..15 substituted by the caller when no top-right),
 /// `left` the 8 samples p[-1,0..7], `corner` is p[-1,-1]; `avail_corner` is the
 /// above-left neighbor's availability. Returns 64 predicted samples (raster).
-#[allow(clippy::needless_range_loop)] // filter loops read neighbors p[k-1..k+1]
 pub fn intra8x8_pred(
     mode: u8,
     avail_top: bool,
@@ -1029,6 +1028,25 @@ pub fn intra8x8_pred(
     corner: u8,
 ) -> [u8; 64] {
     let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
+    #[cfg(accel)]
+    if let Some(p) = rusty_h264_accel::intra8x8(mode, avail_top, avail_left, avail_corner, top, left, corner) {
+        return p;
+    }
+    intra8x8_scalar(mode, avail_top, avail_left, avail_corner, top, left, corner)
+}
+
+/// The per-sample formulas of the spec: [`intra8x8_pred`] where there is no kernel, and
+/// the kernel's oracle.
+#[allow(clippy::needless_range_loop)] // filter loops read neighbors p[k-1..k+1]
+fn intra8x8_scalar(
+    mode: u8,
+    avail_top: bool,
+    avail_left: bool,
+    avail_corner: bool,
+    top: &[u8; 16],
+    left: &[u8; 8],
+    corner: u8,
+) -> [u8; 64] {
     // ---- reference sample filtering (§8.3.2.2.1) ----
     let t = |k: usize| top[k] as i32;
     let l = |k: usize| left[k] as i32;
@@ -1429,6 +1447,35 @@ mod reconstruct_8x8_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every mode and availability over noise and the two extremes.
+    #[test]
+    fn intra8x8_matches_the_spec_formulas() {
+        let mut s = 0x1357_9BDFu32;
+        let mut next = |round: u32| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match round % 3 {
+                0 => (s >> 16) as u8,
+                1 => ((s >> 31) * 255) as u8,
+                _ => 255 - (s >> 30) as u8,
+            }
+        };
+        for round in 0..if cfg!(miri) { 3 } else { 600 } {
+            let top: [u8; 16] = core::array::from_fn(|_| next(round));
+            let left: [u8; 8] = core::array::from_fn(|_| next(round));
+            let corner = next(round);
+            for mode in 0..=9u8 {
+                for a in 0..8 {
+                    let (t, l, c) = (a & 1 != 0, a & 2 != 0, a & 4 != 0);
+                    assert_eq!(
+                        intra8x8_pred(mode, t, l, c, &top, &left, corner),
+                        intra8x8_scalar(mode, t, l, c, &top, &left, corner),
+                        "mode {mode} top {t} left {l} corner {c}"
+                    );
+                }
+            }
+        }
+    }
 
     /// The Intra_4x4 nine-at-once form against the per-mode one, over every mode
     /// whose neighbours exist.

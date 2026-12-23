@@ -225,6 +225,8 @@ pub use transform_quant::{
 };
 #[cfg(target_arch = "x86_64")]
 mod pack;
+mod intra8;
+pub use intra8::intra8x8;
 mod intra4;
 pub use intra4::{i4_edges, intra4x4, intra4x4_block, I4Add, I4Edges};
 mod weight;

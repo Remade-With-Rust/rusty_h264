@@ -1336,7 +1336,7 @@ impl FrameDecoder {
         !self.constrained_intra
             || !self
                 .inter_y
-                .get(nby * ((Ix(self.mb_w) * 4).0) + nbx)
+                .get((Ix(nby) * (Ix(self.mb_w) * 4) + nbx).0)
                 .copied()
                 .unwrap_or(true)
     }
@@ -2159,7 +2159,7 @@ impl FrameDecoder {
     }
 
     /// Slice form of [`Self::top_y_px`] for the contiguous 16-wide I16 gather.
-    #[inline]
+    #[inline(always)]
     fn top_y_row(&self, py: usize, x: usize, n: usize) -> &[u8] {
         if py % 16 == 0 && self.flt_rows * 16 >= py {
             &self.bak_y[x..][..n]
@@ -2649,7 +2649,7 @@ impl FrameDecoder {
         let b_records = self.edc_tx.is_some();
         let b_refs_ok = !self.refs.is_empty() && !self.refs1.is_empty();
         // Loop-invariant: the lowest `addr` whose top neighbour is in this slice.
-        let top_lim = first_mb + mbw;
+        let top_lim = (Ix(first_mb) + mbw).0;
         // Reused across macroblocks: MC overwrites every byte it reads back (all
         // B layouts cover the full macroblock), so the per-MB 384-byte zero-init
         // these used to pay was dead. Byte-identity is the guard.
@@ -2733,7 +2733,7 @@ impl FrameDecoder {
                         let eos = e.decode_terminate(data);
                         cab.commit(e);
                         addr += 1;
-                        mbx += 1;
+                        mbx = (Ix(mbx) + 1).0;
                         if eos || addr >= total {
                             break;
                         }
@@ -3102,7 +3102,7 @@ impl FrameDecoder {
                             }
                             let eos = cab.decode_terminate();
                             addr += 1;
-                            mbx += 1;
+                            mbx = (Ix(mbx) + 1).0;
                             if eos || addr >= total {
                                 break;
                             }
@@ -3589,7 +3589,7 @@ impl FrameDecoder {
                                         let base = b + (sy / 4) * 2 + sx / 4;
                                         let step = if w4b == 2 { 1 } else { 2 };
                                         let zb = [base, base + step, base + 2, base + 3];
-                                        let n = w4b * h4b;
+                                        let n = (Ix(w4b) * h4b).0;
                                         parse_mvd_partition(
                                             &mut cab,
                                             zb[0],
@@ -4348,7 +4348,7 @@ impl FrameDecoder {
 
                     let eos = cab.decode_terminate();
                     addr += 1;
-                    mbx += 1;
+                    mbx = (Ix(mbx) + 1).0;
                     if eos || addr >= total {
                         break;
                     }
@@ -5057,7 +5057,7 @@ impl FrameDecoder {
         while addr < total {
             if mbx == mbw_c {
                 mbx = 0;
-                mby += 1;
+                mby = (Ix(mby) + 1).0;
             }
             self.row_hook_at(addr, mby);
             if is_p || self.is_b {
@@ -5084,7 +5084,7 @@ impl FrameDecoder {
                     debug_assert!(addr < total);
                     if mbx == mbw_c {
                         mbx = 0;
-                        mby += 1;
+                        mby = (Ix(mby) + 1).0;
                     }
                     if self.is_b {
                         if !self.b_skip_hot(mbx, mby) {
@@ -5093,8 +5093,8 @@ impl FrameDecoder {
                         if let Some(p) = self.mb_qp.get_mut(addr) {
                             *p = self.cur_qp;
                         } // skip inherits QPy
-                        addr += 1;
-                        mbx += 1;
+                        addr = (Ix(addr) + 1).0;
+                        mbx = (Ix(mbx) + 1).0;
                         remaining -= 1;
                         continue;
                     }
@@ -5102,8 +5102,8 @@ impl FrameDecoder {
                     if let Some(p) = self.mb_qp.get_mut(addr) {
                         *p = self.cur_qp;
                     }
-                    addr += 1;
-                    mbx += 1;
+                    addr = (Ix(addr) + 1).0;
+                    mbx = (Ix(mbx) + 1).0;
                     remaining -= 1;
                     // Segment-wise remainder: forced (0,0) continuation holds
                     // exactly while skip_zero_next tracks addr (decode_p_skip
@@ -5117,7 +5117,7 @@ impl FrameDecoder {
                     {
                         if mbx == mbw_c {
                             mbx = 0;
-                            mby += 1;
+                            mby = (Ix(mby) + 1).0;
                         }
                         // Row segment: run to row end or run end.
                         let seg = remaining.min((Ix(mbw_c) - mbx).0);
@@ -5127,19 +5127,19 @@ impl FrameDecoder {
                             self.pz_push((Ix(mbx) + k).0, mby, recon);
                         }
                         edcstat::bump(&edcstat::SKIPMV_FORCED, seg as u64);
-                        self.route_skip_mbs += seg as u32;
+                        self.route_skip_mbs = self.route_skip_mbs.wrapping_add(seg as u32);
                         self.mb_qp[addr..][..seg].fill(self.cur_qp);
                         if !recon {
                             for k in 0..seg {
                                 self.edc_jobs.push(EdcJob::Skip {
-                                    mbx: mbx + k,
+                                    mbx: (Ix(mbx) + k).0,
                                     mby,
                                     mv: (0, 0),
                                 });
                             }
                         }
-                        addr += seg;
-                        mbx += seg;
+                        addr = (Ix(addr) + seg).0;
+                        mbx = (Ix(mbx) + seg).0;
                         remaining -= seg;
                         self.skip_zero_next = addr;
                     }
@@ -5156,7 +5156,7 @@ impl FrameDecoder {
             // iteration — wrap before the non-skip MB decodes.
             if mbx == mbw_c {
                 mbx = 0;
-                mby += 1;
+                mby = (Ix(mby) + 1).0;
             }
             if self.is_b {
                 // ORDER: B reconstructs inline (not seam-ready).
@@ -5173,8 +5173,8 @@ impl FrameDecoder {
             if let Some(p) = self.mb_qp.get_mut(addr) {
                 *p = if pcm { 0 } else { self.cur_qp };
             }
-            addr += 1;
-            mbx += 1;
+            addr = (Ix(addr) + 1).0;
+            mbx = (Ix(mbx) + 1).0;
             // CAVLC slice end: no more data after this macroblock.
             if !r.more_rbsp_data() {
                 break;
@@ -6165,12 +6165,12 @@ impl FrameDecoder {
             emit(x, y, w, h);
             return;
         }
-        if h > 1 && uniform(x, y, w, h / 2) && uniform(x, y + h / 2, w, h / 2) {
+        if h > 1 && uniform(x, y, w, h / 2) && uniform(x, (Ix(y) + h / 2).0, w, h / 2) {
             emit(x, y, w, h / 2);
             emit(x, y + h / 2, w, h / 2);
             return;
         }
-        if w > 1 && uniform(x, y, w / 2, h) && uniform(x + w / 2, y, w / 2, h) {
+        if w > 1 && uniform(x, y, w / 2, h) && uniform((Ix(x) + w / 2).0, y, w / 2, h) {
             emit(x, y, w / 2, h);
             emit(x + w / 2, y, w / 2, h);
             return;
@@ -6298,10 +6298,15 @@ impl FrameDecoder {
         // cz coalesce into one wider `b_mc`, BIT-IDENTICAL. A 16×16 direct MB paid
         // 16 bi-pred b_mc calls (~96 MC kernel entries) before this; typically 1 now.
         let (bx0, by0, bw, bh) = (px / 4, py / 4, rw / 4, rh / 4);
-        // MASKED at every use below. The loop bounds are the region's `bw`/`bh` in
-        // 4x4 units, which are always <= 4 for a macroblock but are RUNTIME values,
-        // so none of the eight indexes into this fixed 4x4 grid was provable.
-        let mut czg = [[false; 4]; 4]; // region-local, [dy][dx]
+        // colZeroFlag of the region's blocks, bit `dy * 4 + dx`; a rectangle of them is a
+        // mask, so "all the same" is two compares.
+        let block = |x: usize, y: usize| ((y & 3) << 2 | (x & 3)) as u32;
+        let area = |x: usize, y: usize, w: usize, h: usize| -> u16 {
+            let rows = 0x1111u32 & ((1u32 << ((h & 7) * 4)) - 1);
+            // `w` ones in each of `h` rows of four.
+            ((rows << (w & 7)).wrapping_sub(rows) << block(x, y)) as u16
+        };
+        let mut czg = 0u16;
                                        // colZeroFlag can only change a list whose ref is 0 AND whose predicted
                                        // MV is nonzero (it zeroes MVs; zeroing (0,0) is a no-op). When neither
                                        // list qualifies, skip the probing entirely: czg stays false, the
@@ -6309,51 +6314,38 @@ impl FrameDecoder {
                                        // is FEWER b_mc calls where the old czg would have split rects with
                                        // equal values (tiles of the same math, byte-identical).
         let cz_matters = (refi0 == 0 && mv0 != (0, 0)) || (refi1 == 0 && mv1 != (0, 0));
-        // Uniformity is KNOWN after the probe fill — when every probe agreed,
-        // the 16-bool coalesce scan and its recursion are skipped outright.
-        let mut cz_mixed = false;
         if cz_matters && !direct_zero && self.direct_8x8_inference {
             // Under direct_8x8_inference every 4×4 in an 8×8 shares one colZeroFlag
             // (col_block collapses to the MB-corner). Probe once per 8×8 — same
             // czg, fewer wait_motion_ready / meta locks on the live-ref path.
-            let mut oy = 0usize;
-            while oy < bh {
-                let h = (bh - oy).min(2);
-                let mut ox = 0usize;
-                while ox < bw {
-                    let w = (bw - ox).min(2);
+            for oy in (0..bh).step_by(2) {
+                for ox in (0..bw).step_by(2) {
                     let (colx, coly) = self.col_block((Ix(bx0) + ox).0, (Ix(by0) + oy).0);
-                    let cz = self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0);
-                    cz_mixed |= cz != czg[0][0] && !(ox == 0 && oy == 0);
-                    for dy in oy..oy + h {
-                        for dx in ox..ox + w {
-                            czg[dy & 3][dx & 3] = cz;
-                        }
+                    if self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0) {
+                        czg |= 0x33 << block(ox, oy);
                     }
-                    ox += w;
                 }
-                oy += h;
             }
         } else if cz_matters && !direct_zero {
             for dy in 0..bh {
                 for dx in 0..bw {
                     let (colx, coly) = self.col_block((Ix(bx0) + dx).0, (Ix(by0) + dy).0);
-                    let cz = self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0);
-                    cz_mixed |= cz != czg[0][0] && !(dx == 0 && dy == 0);
-                    czg[dy & 3][dx & 3] = cz;
+                    if self.col_zero((Ix(mb_x) * 4 + colx).0, (Ix(mb_y) * 4 + coly).0) {
+                        czg |= 1 << block(dx, dy);
+                    }
                 }
             }
         }
+        let uniform = |x: usize, y: usize, w: usize, h: usize| -> bool {
+            let a = area(x, y, w, h);
+            czg & a == 0 || czg & a == a
+        };
         let mut rects: [(usize, usize, usize, usize); 16] = [(0, 0, 0, 0); 16];
         let mut n = 0usize;
-        if !cz_mixed {
+        if uniform(0, 0, bw, bh) {
             rects[0] = (0, 0, bw, bh);
             n = 1;
         } else {
-            let uniform = |x: usize, y: usize, w: usize, h: usize| -> bool {
-                let t = czg[y & 3][x & 3];
-                (y..(Ix(y) + h).0).all(|dy| (x..(Ix(x) + w).0).all(|dx| czg[dy & 3][dx & 3] == t))
-            };
             Self::coalesce_region(0, 0, bw, bh, &uniform, &mut |x, y, w, h| {
                 rects[n & 15] = (x, y, w, h);
                 n = (Ix(n) + 1).0;
@@ -6374,7 +6366,7 @@ impl FrameDecoder {
                 if let Some(p) = self.mb_umot.get_mut((Ix(mb_y) * self.mb_w + mb_x).0) {
                     *p = true;
                 }
-                let cz = czg[0][0];
+                let cz = czg & 1 != 0;
                 let m0 = if refi0 == 0 && cz { (0, 0) } else { mv0 };
                 let m1 = if refi1 == 0 && cz { (0, 0) } else { mv1 };
                 let (a0, a1) = (refi0 >= 0, refi1 >= 0);
@@ -6396,7 +6388,7 @@ impl FrameDecoder {
             }
         }
         for &(x, y, w, h) in &rects[..n] {
-            let cz = czg[y & 3][x & 3];
+            let cz = czg >> block(x, y) & 1 != 0;
             let m0 = if refi0 == 0 && cz { (0, 0) } else { mv0 };
             let m1 = if refi1 == 0 && cz { (0, 0) } else { mv1 };
             let (lx, ly, lw, lh) = (((Ix(bx0) + x) * 4).0, ((Ix(by0) + y) * 4).0, (Ix(w) * 4).0, (Ix(h) * 4).0);
@@ -7289,7 +7281,7 @@ impl FrameDecoder {
                 && mb_x > 0
                 && mb_y > 0
                 && (Ix(mb_x) + 1).0 < self.mb_w
-                && addr_f - self.mb_w >= self.slice_first_mb
+                && (Ix(addr_f) - self.mb_w).0 >= self.slice_first_mb
                 && self.bzero.get(addr_f - 1).copied().unwrap_or(false)
                 && self
                     .bzero
@@ -7501,14 +7493,14 @@ impl FrameDecoder {
                     let n = self.mv_neighbors_list(pbx, pby, pwb, 0);
                     let pmv = predict_mv(n[0], n[1], n[2], refi[p & 3][0]);
                     let d = mvd0[i0 & 15];
-                    i0 += 1;
+                    i0 = (Ix(i0) + 1).0;
                     mv[0] = mv_sum(pmv, d);
                 }
                 if b_sub_uses(st, 1) {
                     let n = self.mv_neighbors_list(pbx, pby, pwb, 1);
                     let pmv = predict_mv(n[0], n[1], n[2], refi[p & 3][1]);
                     let d = mvd1[i1 & 15];
-                    i1 += 1;
+                    i1 = (Ix(i1) + 1).0;
                     mv[1] = mv_sum(pmv, d);
                 }
                 self.b_set_motion(
@@ -7618,7 +7610,7 @@ impl FrameDecoder {
             let refi = ref_idxs[part];
             let (b8x, b8y) = ((part % 2) * 8, (part / 2) * 8);
             for &(srx, sry, srw, srh) in sub_mb_partitions(sub_types[part]) {
-                let (px, py) = (b8x + srx, b8y + sry);
+                let (px, py) = ((Ix(b8x) + srx).0, (Ix(b8y) + sry).0);
                 let (pbx, pby) = ((Ix(mb_x) * 4 + px / 4).0 as isize, (Ix(mb_y) * 4 + py / 4).0 as isize);
                 let [a, b, c] = self.mv_neighbors_block(pbx, pby, (srw / 4) as isize);
                 let pmv = predict_mv(a, b, c, refi);
@@ -7639,7 +7631,7 @@ impl FrameDecoder {
                     }
                 }
                 regions[nreg & 15] = (px, py, srw, srh, refi, mv);
-                nreg += 1;
+                nreg = (Ix(nreg) + 1).0;
             }
         }
 
@@ -8673,16 +8665,16 @@ impl FrameDecoder {
 
         let top_mb_avail = mb_y > 0
             && self.nbr_in_slice(mb_x, mb_y - 1)
-            && self.intra_nbr_ok(mb_x * 4, mb_y * 4 - 1);
+            && self.intra_nbr_ok((Ix(mb_x) * 4).0, (Ix(mb_y) * 4 - 1).0);
         let left_mb_avail = mb_x > 0
             && self.nbr_in_slice(mb_x - 1, mb_y)
-            && self.intra_nbr_ok(mb_x * 4 - 1, mb_y * 4);
+            && self.intra_nbr_ok((Ix(mb_x) * 4 - 1).0, (Ix(mb_y) * 4).0);
         self.nnz_cache_load(mb_x, mb_y);
 
         let mut nnz_raster = [0u8; 16];
         for b8 in 0..4 {
             let (b8x, b8y) = (b8 % 2, b8 / 2);
-            let (bx, by) = (mb_x * 4 + b8x * 2, mb_y * 4 + b8y * 2);
+            let (bx, by) = ((Ix(mb_x) * 4 + Ix(b8x) * 2).0, (Ix(mb_y) * 4 + Ix(b8y) * 2).0);
 
             // residual: 8×8 CAVLC = four 4×4 sub-blocks, coeff k of sub-block s
             // mapping to 8×8 scan position 4·k + s (spec §7.3.5.3.2), stored at
@@ -11198,6 +11190,7 @@ fn parse_mvd_partition(
 
 /// `ref_idx_l0` (P) CABAC — mirror of the encoder `cb_ref_idx`. Unary, ctxIdxOffset
 /// 54: binIdx 0 → `ctx0` (condTermFlagA + 2·condTermFlagB), binIdx 1 → 4, binIdx ≥2 → 5.
+#[inline]
 pub fn parse_ref_idx_cabac(cab: &mut crate::cabac::Cabac, ctx0: usize) -> i8 {
     const B: usize = 54;
     let (data, mut e, ctx) = cab.view();
