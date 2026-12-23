@@ -4367,6 +4367,9 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", feature = "asm"))]
     #[test]
     fn two_list_masks_match_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return; // the kernel is AVX2 only
+        }
         let mut seed = 0x2545_F491u32;
         let mut rnd = move || {
             seed ^= seed << 13;

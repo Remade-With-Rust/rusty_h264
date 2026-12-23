@@ -1768,6 +1768,9 @@ mod tests {
     #[test]
     #[cfg(all(target_arch = "x86_64", feature = "asm"))]
     fn dequant_4x4_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return; // the kernel is AVX2 only
+        }
         let mut st = 0x2f6e_1c37u32;
         let mut rnd = || {
             st ^= st << 13;
