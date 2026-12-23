@@ -2986,7 +2986,8 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             ((seed >> 8) % n) as i32
         };
-        for _ in 0..20000 {
+        // Hours under Miri in full; the native run on every PR does them all.
+        for _ in 0..if cfg!(miri) { 200 } else { 20000 } {
             let (bw, bh) = ([4, 8, 16][next(3) as usize], [4, 8, 16][next(3) as usize]);
             let at = (
                 next((w - bw) as u32 / 4 + 1) as usize * 4,

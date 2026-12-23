@@ -1305,11 +1305,21 @@ mod tests {
         (a, b)
     }
 
+    /// Miri takes hours for the full sweeps: it checks memory accesses on a sample, and the
+    /// native run on every PR compares the values.
+    fn rounds(native: usize) -> usize {
+        if cfg!(miri) {
+            native / 25
+        } else {
+            native
+        }
+    }
+
     /// At 8 bits the 16-bit kernels must do what the 8-bit ones do.
     #[test]
     fn prediction_matches_the_8_bit_kernels() {
         let r = &mut Rng(1);
-        for round in 0..3000u32 {
+        for round in 0..rounds(3000) as u32 {
             // DC takes any neighbours, the other modes need theirs.
             let mode = (round % 9) as u8;
             let (a, b) = near(r, mode != 2);
@@ -1346,7 +1356,7 @@ mod tests {
             let a = pad_rows(&mut Vec::new(), (w, h, pad), |y| &src[y * w..][..w]);
             let b = pad_rows(&mut Vec::new(), (w, h, pad), |y| &deep[y * w..][..w]);
             let stride = w + 2 * pad;
-            for _ in 0..4000 {
+            for _ in 0..rounds(4000) {
                 let k = if pad == crate::LPAD { 4 } else { 2 };
                 let block = (k << r.below(3), k << r.below(3));
                 let win = Window {
@@ -1377,7 +1387,7 @@ mod tests {
     #[test]
     fn residuals_match_the_8_bit_kernels() {
         let r = &mut Rng(3);
-        for _ in 0..4000 {
+        for _ in 0..rounds(4000) {
             let pred: [u8; 256] = r.samples();
             let deep = widen(&pred);
             let qp = r.below(52) as u8;
@@ -1405,7 +1415,7 @@ mod tests {
     #[test]
     fn the_loop_filter_matches_the_8_bit_kernels() {
         let r = &mut Rng(4);
-        for round in 0..4000 {
+        for round in 0..rounds(4000) {
             let src: [u8; 1024] = r.samples();
             let (mut a, mut b) = (src, widen(&src));
             let dir = [EdgeDir::Vertical, EdgeDir::Horizontal][round % 2];
@@ -1433,7 +1443,7 @@ mod tests {
     #[test]
     fn whole_edges_match_single_lines() {
         let r = &mut Rng(6);
-        for round in 0..6000 {
+        for round in 0..rounds(6000) {
             let depth = 8 + r.below(7) as u8;
             let (top, spread) = (1 << depth, 1 + r.below(40 << (depth - 8)) as u32);
             let base = r.below((top - spread as i32).max(1) as u32);
@@ -1469,7 +1479,7 @@ mod tests {
     #[test]
     fn weights_match_the_8_bit_kernels() {
         let r = &mut Rng(5);
-        for _ in 0..4000 {
+        for _ in 0..rounds(4000) {
             let (x, y): ([u8; 64], [u8; 64]) = (r.samples(), r.samples());
             let d = r.below(8);
             let k = match r.below(3) {
