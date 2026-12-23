@@ -303,8 +303,8 @@ mod tests {
         for (width, stride, rows) in [(16, 16, 16), (16, 16, 8), (8, 16, 8), (8, 8, 8), (4, 16, 4), (4, 8, 4), (4, 8, 2), (2, 8, 2), (8, 8, 3)] {
             // Exact-length buffer: the last row ends at the last byte.
             let src = noise((rows - 1) * stride + width, (width * 31 + stride) as u32);
-            for denom in 0..=7 {
-                for w in (-128..=128).chain([-4000, 129, 700, 1 << 20]) {
+            for denom in (0..=7).step_by(if cfg!(miri) { 7 } else { 1 }) {
+                for w in (-128..=128).step_by(if cfg!(miri) { 128 } else { 1 }).chain([-4000, 129, 700, 1 << 20]) {
                     for o in [-128, -3, 0, 127, 128, 9000] {
                         let (mut a, mut b) = (src.clone(), src.clone());
                         weight_rows(&mut a, stride, width, rows, w, o, denom);
@@ -322,7 +322,7 @@ mod tests {
         for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4), (4, 2), (2, 4), (2, 2)] {
             for (ps, qs) in [(w, w), (37, 16)] {
                 let (p, q) = (noise((h - 1) * ps + w, 7 + w as u32), noise((h - 1) * qs + w, 90 + h as u32));
-                for w1 in -64..=128 {
+                for w1 in (-64..=128).step_by(if cfg!(miri) { 64 } else { 1 }) {
                     let w0 = 64 - w1;
                     let (mut a, mut b) = (p.clone(), p.clone());
                     bi_weight_onto(&mut a, ps, &q, qs, w, h, w0, w1);
@@ -342,7 +342,7 @@ mod tests {
     fn bi_weight_matches_scalar() {
         for n in [4usize, 8, 16, 32, 48, 64, 128, 256] {
             let (p, q) = (noise(n, 7 + n as u32), noise(n, 1000 + n as u32));
-            for w1 in -64..=128 {
+            for w1 in (-64..=128).step_by(if cfg!(miri) { 64 } else { 1 }) {
                 let w0 = 64 - w1;
                 let mut a = p.clone();
                 bi_weight(&mut a, &q, w0, w1);
