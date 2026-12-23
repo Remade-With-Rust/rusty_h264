@@ -76,6 +76,7 @@ pub fn hpel_fused(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut [u8], c:
 #[target_feature(enable = "avx2")]
 unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut [u8], c: &mut [u8]) {
     use std::arch::x86_64::*;
+    use crate::pack::packus256;
     let cl = |i: isize, hi: usize| i.clamp(0, hi as isize - 1) as usize;
     // Vertical 6-tap intermediates for this row: vt[j] covers column j-2 (clamped),
     // j in 0..pw+5. i16, exact (see module notes). +16 slack so the last vector
@@ -136,7 +137,7 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
         while x + 16 <= pw {
             let s = _mm256_loadu_si256(vt.as_ptr().add(2 + x) as *const __m256i);
             let r = _mm256_srai_epi16(_mm256_add_epi16(s, rnd16), 5);
-            let p = _mm256_packus_epi16(r, r); // saturate i16 -> u8 == clip_u8
+            let p = packus256(r, r); // saturate i16 -> u8 == clip_u8
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
                 v.as_mut_ptr().add(y0 + x) as *mut __m128i,
@@ -176,7 +177,7 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
                 _mm256_mullo_epi16(five, _mm256_sub_epi16(_mm256_slli_epi16(cd, 2), be)),
             );
             let r = _mm256_srai_epi16(_mm256_add_epi16(s, rnd16), 5);
-            let p = _mm256_packus_epi16(r, r);
+            let p = packus256(r, r);
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
                 h.as_mut_ptr().add(y0 + x) as *mut __m128i,
@@ -214,7 +215,7 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
             let rhi = sum(hi(af), hi(be), hi(cd));
             // packs i32->i16 within 128-lanes then reorder; packus i16->u8 clips.
             let r16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(rlo, rhi), 0b11011000);
-            let p = _mm256_packus_epi16(r16, r16);
+            let p = packus256(r16, r16);
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
                 c.as_mut_ptr().add(y0 + x) as *mut __m128i,

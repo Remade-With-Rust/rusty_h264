@@ -631,24 +631,29 @@ pub fn sad_avg(s: &[u8], ss: usize, a: &[u8], b: &[u8], rs: usize, w: usize, h: 
 // Off x86-64 `new` always declines, so the fields are never read there.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct SatdGrid<'a> {
-    src: &'a [u8],
-    ss: usize,
-    rf: &'a [u8],
-    rs: usize,
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    n: usize,
-    step: usize,
+    pub(crate) src: &'a [u8],
+    pub(crate) ss: usize,
+    pub(crate) rf: &'a [u8],
+    pub(crate) rs: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) n: usize,
+    pub(crate) step: usize,
+    /// The source block, loaded. INVARIANT: `w`x`h`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    tr: &'a crate::SatdSource,
 }
 
 impl<'a> SatdGrid<'a> {
     /// `None` off x86-64, without AVX2, for a shape other than 16x16/16x8/8x16/8x8,
     /// for `n` outside 1..=64, or when any block of the window would leave `rf`
-    /// (or the source block `src`) — the caller keeps its per-point path then.
+    /// (or the source block `src`) — the caller keeps its per-point path then. `tr` is
+    /// the same source block, loaded.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        tr: &'a crate::SatdSource,
         src: &'a [u8], ss: usize, rf: &'a [u8], rs: usize, w: usize, h: usize,
         x0: usize, y0: usize, n: usize, step: usize,
     ) -> Option<Self> {
@@ -657,12 +662,12 @@ impl<'a> SatdGrid<'a> {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (src, ss, rf, rs, x0, y0, step);
+            let _ = (tr, src, ss, rf, rs, x0, y0, step);
             None
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if !std::is_x86_feature_detected!("avx2") || src.len() < (h - 1) * ss + w {
+            if !tr.is(w, h) || !std::is_x86_feature_detected!("avx2") || src.len() < (h - 1) * ss + w {
                 return None;
             }
             let span = (n - 1).checked_mul(step)?;
@@ -672,13 +677,52 @@ impl<'a> SatdGrid<'a> {
             if rf.len() < need || w > rs {
                 return None;
             }
-            Some(SatdGrid { src, ss, rf, rs, w, h, x0, y0, n, step })
+            Some(SatdGrid { src, ss, rf, rs, w, h, x0, y0, n, step, tr })
         }
     }
 
     /// Points per axis.
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// The single point `(i, j)`: what [`SatdGrid::row`] writes at `out[i]`.
+    #[inline]
+    pub fn at(&self, i: usize, j: usize) -> i32 {
+        assert!(i < self.n && j < self.n);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as in `row`: `new` proved the block of every point inside `rf`, the
+        // source block inside `src`, and AVX2 present.
+        unsafe {
+            let at = (self.y0 + j * self.step) * self.rs + self.x0 + i * self.step;
+            (self.tr.one(self.rf.as_ptr().add(at), self.rs) >> 1) as i32
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("no grid is built off x86-64")
+    }
+
+    /// Twice [`SatdGrid::at`] for four points in one pass over the source block.
+    #[inline]
+    pub fn twice_at4(&self, p: [(usize, usize); 4]) -> Option<[u32; 4]> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let b = p.map(|(i, j)| {
+                assert!(i < self.n && j < self.n);
+                // SAFETY: as in `at`.
+                unsafe {
+                    let at = (self.y0 + j * self.step) * self.rs + self.x0 + i * self.step;
+                    self.rf.as_ptr().add(at)
+                }
+            });
+            // SAFETY: as in `at`: four blocks inside `rf`, the source block, AVX2; `new`
+            // admits only sides of 8 and 16.
+            Some(unsafe { self.tr.four(b, self.rs, u32::MAX) })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = p;
+            None
+        }
     }
 
     /// `out[i] = SATD(src, ref at (x0 + i*step, y0 + j*step))` for `i in 0..n`.
@@ -764,27 +808,6 @@ macro_rules! ssd_fn {
 
 ssd_fn!(ssd_16x16, 16);
 ssd_fn!(ssd_8x8, 8);
-
-/// `extern "C"` shims matching openh264's `WelsSampleSatd*` signature, so `MeCtx`'s
-/// function-pointer table can point at the portable kernels unchanged. Callers must
-/// have verified AVX2 (MeCtx::new does) — these go straight to the AVX2 path.
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod cshim {
-    macro_rules! shim {
-        ($name:ident, $inner:ident, $h:expr) => {
-            /// # Safety
-            /// AVX2 must be available and both operands must cover `$h` rows at their
-            /// strides. Matches `WelsSampleSatd*`'s contract exactly.
-            pub(crate) unsafe extern "C" fn $name(p1: *const u8, s1: i32, p2: *const u8, s2: i32) -> i32 {
-                super::x86::$inner(p1, s1 as usize, p2, s2 as usize, $h)
-            }
-        };
-    }
-    shim!(satd16x16, satd_w16, 16);
-    shim!(satd16x8, satd_w16, 8);
-    shim!(satd8x16, satd_w8, 16);
-    shim!(satd8x8, satd_w8, 8);
-}
 
 #[cfg(test)]
 mod tests {
@@ -993,7 +1016,11 @@ mod dispatch_tests {
         }
         for &(w, h) in &[(16usize, 16usize), (16, 8), (8, 16), (8, 8)] {
             let (x0, y0, n, step) = (3usize, 5usize, 17usize, 2usize);
-            let Some(g) = SatdGrid::new(&src, ss, &rf, rs, w, h, x0, y0, n, step) else {
+            let mut tr = crate::SatdSource::new(w, h);
+            // An unloaded transform is declined, never read.
+            assert!(SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, y0, n, step).is_none());
+            tr.load(&src, ss);
+            let Some(g) = SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, y0, n, step) else {
                 #[cfg(target_arch = "x86_64")]
                 assert!(!std::is_x86_feature_detected!("avx2"), "grid declined on an AVX2 host");
                 continue;
@@ -1010,10 +1037,16 @@ mod dispatch_tests {
                         _ => satd_8x8(&src, ss, b, rs),
                     };
                     assert_eq!(row[i], want, "{w}x{h} ({i},{j})");
+                    assert_eq!(g.at(i, j), want, "at {w}x{h} ({i},{j})");
+                }
+                for i in 0..n - 3 {
+                    let four = g.twice_at4([(i, j), (i + 1, j), (i + 2, j), (i + 3, j)]);
+                    let half = four.map(|v| v.map(|x| (x >> 1) as i32));
+                    assert_eq!(half.as_ref().map(|v| &v[..]), Some(&row[i..i + 4]), "{w}x{h} ({i},{j})");
                 }
             }
             // A window that would leave the reference by one sample is declined.
-            assert!(SatdGrid::new(&src, ss, &rf, rs, w, h, x0, 96 - h - 31, n, step).is_none());
+            assert!(SatdGrid::new(&tr, &src, ss, &rf, rs, w, h, x0, 96 - h - 31, n, step).is_none());
         }
     }
 

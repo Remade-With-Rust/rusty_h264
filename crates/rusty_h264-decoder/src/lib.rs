@@ -1896,6 +1896,7 @@ impl Decoder {
             deblock_idc2,
         );
         let first = first_mb_in_slice.min(pic.total_mb);
+        pic.fd.open_slice(first, is_p);
         pic.route_bits += r.data().len() as u64;
         let next = if cabac {
             // cabac_alignment_one_bit → the slice data is byte-aligned from here.
@@ -1911,6 +1912,7 @@ impl Decoder {
             mb16::MbError::Unsupported(s) => DecodeError::Unsupported(s),
         })?;
         pic.next_mb = next;
+        pic.fd.close_slice(next);
         pic.slice_count += 1;
         if crate::mb16::dump_mb_on() {
             eprintln!(
@@ -2134,9 +2136,8 @@ impl Decoder {
     /// drops the `Arc` and frees the planes. On any stream that marks
     /// adaptively (x264 does, for multi-ref and B-pyramid) the pool was
     /// therefore never fed, and `as_reference_pooled` missed on every single
-    /// lookup: a measured 10,080 of 10,080. Each miss is a padded plane that
-    /// `pad_plane_into` resizes -- so the allocator zeroes it -- and then
-    /// overwrites in full, which makes the zeroing pure waste.
+    /// lookup: a measured 10,080 of 10,080. Each miss is a fresh allocation of a
+    /// padded plane, whose pages all have to be mapped again.
     ///
     /// The two arms disagreeing was invisible to every gate: recycling cannot
     /// change decoded output, so byte-identity says nothing either way, and the

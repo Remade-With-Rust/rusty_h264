@@ -76,6 +76,52 @@ pub fn idct4x4_add(coeffs: &[i32; 16], pred: &[u8], p_off: usize, p_stride: usiz
     idct4x4_add_scalar(coeffs, pred, p_off, p_stride, rec, r_off, r_stride)
 }
 
+/// A 4x4 block of `rec` added to IN PLACE, for a target with no in-place kernel: the
+/// block is lifted out and handed to the two-buffer form as its prediction.
+#[inline]
+fn in_place<const N: usize>(rec: &mut [u8], off: usize, stride: usize, f: impl FnOnce(&[u8], &mut [u8])) {
+    let mut p = [0u8; 64];
+    for r in 0..N {
+        p[r * N..][..N].copy_from_slice(&rec[off + r * stride..][..N]);
+    }
+    f(&p, rec);
+}
+
+/// [`flat_add_4x4`] onto the prediction already in `rec`.
+#[inline]
+pub fn flat_add_4x4_at(rval: i32, rec: &mut [u8], off: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(off + 3 * stride + 4 <= rec.len());
+        crate::census::FLAT_ADD_4X4.base();
+        // SAFETY: the 4x4 window was just tested. The kernel reads two rows before it
+        // stores them, so source and destination may be the same block.
+        unsafe {
+            let p = rec.as_mut_ptr().add(off);
+            x86::flat_add_4x4_ptr(rval, p, stride, p, stride);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    in_place::<4>(rec, off, stride, |p, rec| flat_add_4x4(rval, p, 0, 4, rec, off, stride));
+}
+
+/// Four DC-only 4x4 residuals of an 8x8 block at once, onto the prediction already in
+/// `rec`: `dc` holds the flat values of the blocks in raster order. The chroma block of
+/// a macroblock that codes chroma DC and no AC.
+#[inline]
+pub fn flat_add_8x8_at(dc: [i32; 4], rec: &mut [u8], off: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(off + 7 * stride + 8 <= rec.len());
+        // SAFETY: the 8x8 window was just tested; SSE2 is part of x86-64.
+        unsafe { x86::flat_add_8x8_ptr(dc, rec.as_mut_ptr().add(off), stride) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (k, &v) in dc.iter().enumerate() {
+        flat_add_4x4_at(v, rec, off + (k >> 1) * 4 * stride + (k & 1) * 4, stride);
+    }
+}
+
 /// `rec[4x4] = clip(pred[4x4] + rval)` -- the DC-only residual.
 #[inline]
 pub fn flat_add_4x4(rval: i32, pred: &[u8], p_off: usize, p_stride: usize, rec: &mut [u8], r_off: usize, r_stride: usize) {
@@ -100,6 +146,7 @@ pub fn flat_add_4x4(rval: i32, pred: &[u8], p_off: usize, p_stride: usize, rec: 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
+    use crate::pack::packus128;
 
     /// 4x4 i32 transpose: rows in, columns out (8 shuffles).
     #[inline(always)]
@@ -136,7 +183,7 @@ mod x86 {
         let p8 = _mm_unpacklo_epi32(a, b); // 8 bytes: row a, row b
         let p16 = _mm_unpacklo_epi8(p8, zero);
         let s = _mm_adds_epi16(res, p16);
-        let o = _mm_packus_epi16(s, s);
+        let o = packus128(s, s);
         (ra as *mut i32).write_unaligned(_mm_cvtsi128_si32(o));
         (rb as *mut i32).write_unaligned(_mm_cvtsi128_si32(_mm_srli_si128::<4>(o)));
     }
@@ -163,14 +210,57 @@ mod x86 {
 
     #[inline(always)]
     pub(super) unsafe fn flat_add_4x4_sse2(rval: i32, pred: &[u8], p_off: usize, p_stride: usize, rec: &mut [u8], r_off: usize, r_stride: usize) {
+        flat_add_4x4_ptr(rval, pred.as_ptr().add(p_off), p_stride, rec.as_mut_ptr().add(r_off), r_stride);
+    }
+
+    /// # Safety
+    /// `pp` and `rp` are valid for four rows of four bytes at their strides; they may be
+    /// the same block.
+    #[inline(always)]
+    pub(super) unsafe fn flat_add_4x4_ptr(rval: i32, pp: *const u8, p_stride: usize, rp: *mut u8, r_stride: usize) {
         // Saturate the flat residual to i16 once; the saturating chain below then
         // lands on clamp(pred + rval, 0, 255) exactly.
         let v = _mm_set1_epi32(rval);
         let res = _mm_packs_epi32(v, v);
-        let pp = pred.as_ptr().add(p_off);
-        let rp = rec.as_mut_ptr().add(r_off);
         add2rows(res, pp, pp.add(p_stride), rp, rp.add(r_stride));
         add2rows(res, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+    }
+
+    /// A flat value as two byte masks: what to add and what to subtract, saturating.
+    /// `clip(p + v)` is `p + v` with a saturating byte add for `v >= 0` and a saturating
+    /// byte subtract below; one of the two is zero.
+    ///
+    /// # Safety
+    /// `p` is valid for eight rows of eight bytes at `stride`.
+    #[inline(always)]
+    pub(super) unsafe fn flat_add_8x8_ptr(dc: [i32; 4], p: *mut u8, stride: usize) {
+        // [d0, d1, d2, d3] saturated to bytes as +max(d, 0) and +max(-d, 0): a packed
+        // byte beyond 255 already sends every sample to its limit.
+        let d = _mm_loadu_si128(dc.as_ptr() as *const __m128i);
+        let w = _mm_packs_epi32(d, d);
+        let n = _mm_subs_epi16(_mm_setzero_si128(), w);
+        let b = packus128(w, n); // [+d0 +d1 +d2 +d3 (x2) | -d0 -d1 -d2 -d3 (x2)]
+        let spread = |v: __m128i| {
+            let v = _mm_unpacklo_epi8(v, v); // d0 d0 d1 d1 d2 d2 d3 d3 ...
+            _mm_unpacklo_epi16(v, v) // four of each: rows [d0 d1] | [d2 d3]
+        };
+        let (add, sub) = (spread(b), spread(_mm_srli_si128::<8>(b)));
+        for half in 0..2 {
+            let (a, s) = if half == 0 {
+                (_mm_unpacklo_epi64(add, add), _mm_unpacklo_epi64(sub, sub))
+            } else {
+                (_mm_unpackhi_epi64(add, add), _mm_unpackhi_epi64(sub, sub))
+            };
+            for r in 0..2 {
+                let x = p.add((half * 4 + r * 2) * stride);
+                let y = x.add(stride);
+                let v = _mm_loadh_pd(_mm_load_sd(x as *const f64), y as *const f64);
+                let v = _mm_subs_epu8(_mm_adds_epu8(_mm_castpd_si128(v), a), s);
+                let v = _mm_castsi128_pd(v);
+                _mm_storel_pd(x as *mut f64, v);
+                _mm_storeh_pd(y as *mut f64, v);
+            }
+        }
     }
 }
 
@@ -350,6 +440,47 @@ pub fn idct4x4_deq_add<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i3
     deq_add_composed::<AC>(scan, ls, add, sr, dc, pred, p_off, p_stride, rec, r_off, r_stride)
 }
 
+/// [`idct4x4_deq_add`] onto the prediction already in `rec`, with `ls` in zig-zag SCAN
+/// order (`ls[j]` is the factor of the `j`-th coefficient of the scan, in the `AC` form
+/// too, where `scan[j]` is coefficient `j + 1`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn idct4x4_deq_add_at<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32, rec: &mut [u8], off: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if cfg!(target_feature = "sse4.1") || std::is_x86_feature_detected!("sse4.1") {
+        assert!(rec.len().checked_sub(off).is_some_and(|room| stride < 1 << 30 && 3 * stride + 4 <= room));
+        crate::census::IDCT4X4_DEQ_ADD.base();
+        // SAFETY: SSE4.1 is present, AVX2 where its form is taken, and the 4x4 window
+        // was just tested; `scan` and `ls` are fixed arrays.
+        unsafe {
+            let p = rec.as_mut_ptr().add(off);
+            let res = if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
+                x86_fused::residual_from_scan::<AC>(scan, ls, add, sr, dc)
+            } else {
+                x86_fused::residual_from_scan_sse::<AC>(scan, ls, add, sr, dc)
+            };
+            x86_fused::add_onto(p, stride, res);
+        }
+        return;
+    }
+    let deq = deq_scan_to_raster::<AC>(scan, ls, add, sr, dc);
+    in_place::<4>(rec, off, stride, |p, rec| idct4x4_add(&deq, p, 0, 4, rec, off, stride));
+}
+
+/// Dequantized coefficients in raster order from levels and factors in scan order.
+#[inline]
+fn deq_scan_to_raster<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32) -> [i32; 16] {
+    let mut deq = [0i32; 16];
+    let first = AC as usize;
+    for ((&level, &l), &at) in scan.iter().zip(&ls[first..]).zip(&ZIG4[first..]) {
+        deq[at & 15] = level.wrapping_mul(l).wrapping_add(add) >> sr;
+    }
+    if AC {
+        deq[0] = dc;
+    }
+    deq
+}
+
 /// The fallback the dispatcher takes when this target has no FUSED kernel.
 ///
 /// It is a NAMED function rather than an inline tail in `idct4x4_deq_add` for one
@@ -373,6 +504,9 @@ fn deq_add_composed<const AC: bool>(
     let deq = deq_raster_from_scan::<AC>(scan, ls, add, sr, dc);
     idct4x4_add(&deq, pred, p_off, p_stride, rec, r_off, r_stride)
 }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_fused::residual_from_scan;
 
 #[cfg(target_arch = "x86_64")]
 mod x86_fused {
@@ -424,8 +558,121 @@ mod x86_fused {
         unscan::<false>(s0, s1, s2, s3)
     }
 
+    /// The residual of a 4x4 block, rows 0-1 and rows 2-3 as saturated 16-bit samples,
+    /// from dequantized levels in scan order. The un-scan goes straight to the columns
+    /// the first inverse pass wants, so there is no transpose in between.
+    ///
+    /// `AC`: the levels start at the second coefficient, so `s0` and `s1` hold
+    /// coefficients 1 to 8 (`s2` and `s3` hold 8 to 15 in both forms) and `dc` is the
+    /// first, already dequantized.
+    ///
+    /// # Safety
+    /// SSE2, part of x86-64.
+    #[inline(always)]
+    unsafe fn residual<const AC: bool>(s0: __m128i, s1: __m128i, s2: __m128i, s3: __m128i, dc: i32) -> (__m128i, __m128i) {
+        // Columns: coefficients [0 2 3 9] [1 4 8 10] [5 7 11 14] [6 12 13 15].
+        let (c0, c1, c2, c3) = if AC {
+            let c0 = shuf::<{ sh(1, 2, 1, 1) }>(s0, s2);
+            (
+                _mm_or_si128(_mm_slli_si128::<4>(c0), _mm_cvtsi32_si128(dc)),
+                shuf::<{ sh(0, 3, 0, 2) }>(s0, s2),
+                shuf::<{ sh(0, 2, 0, 2) }>(s1, shuf::<{ sh(3, 3, 2, 2) }>(s2, s3)),
+                shuf::<{ sh(0, 2, 1, 3) }>(shuf::<{ sh(1, 1, 0, 0) }>(s1, s3), s3),
+            )
+        } else {
+            (
+                shuf::<{ sh(0, 2, 0, 2) }>(s0, shuf::<{ sh(3, 3, 1, 1) }>(s0, s2)),
+                shuf::<{ sh(0, 2, 0, 2) }>(shuf::<{ sh(1, 1, 0, 0) }>(s0, s1), s2),
+                shuf::<{ sh(1, 3, 0, 2) }>(s1, shuf::<{ sh(3, 3, 2, 2) }>(s2, s3)),
+                shuf::<{ sh(0, 2, 1, 3) }>(shuf::<{ sh(2, 2, 0, 0) }>(s1, s3), s3),
+            )
+        };
+        let (a0, a1, a2, a3) = inv1d(c0, c1, c2, c3);
+        let (t0, t1, t2, t3) = transpose4(a0, a1, a2, a3);
+        let (o0, o1, o2, o3) = inv1d(t0, t1, t2, t3);
+        let k = _mm_set1_epi32(32);
+        let rnd = |v: __m128i| _mm_srai_epi32::<6>(_mm_add_epi32(v, k));
+        (_mm_packs_epi32(rnd(o0), rnd(o1)), _mm_packs_epi32(rnd(o2), rnd(o3)))
+    }
+
+    /// [`residual`] from levels and dequant factors both in scan order: dequantizing
+    /// before the un-scan takes two registers instead of four. In the `AC` form level
+    /// `j` belongs to coefficient `j + 1`, and `ls` is still indexed by coefficient.
+    ///
+    /// # Safety
+    /// AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn residual_from_scan<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32) -> (__m128i, __m128i) {
+        let (addv, cnt) = (_mm256_set1_epi32(add), _mm_cvtsi32_si128(sr));
+        let dq = |level: usize, coef: usize| {
+            let v = _mm256_loadu_si256(scan.as_ptr().add(level) as *const __m256i);
+            let l = _mm256_loadu_si256(ls.as_ptr().add(coef) as *const __m256i);
+            _mm256_sra_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v, l), addv), cnt)
+        };
+        let (lo, hi) = if AC { (dq(0, 1), dq(7, 8)) } else { (dq(0, 0), dq(8, 8)) };
+        residual::<AC>(
+            _mm256_castsi256_si128(lo),
+            _mm256_extracti128_si256::<1>(lo),
+            _mm256_castsi256_si128(hi),
+            _mm256_extracti128_si256::<1>(hi),
+            dc,
+        )
+    }
+
+    /// [`residual_from_scan`] in four-lane registers.
+    ///
+    /// # Safety
+    /// SSE4.1.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn residual_from_scan_sse<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32) -> (__m128i, __m128i) {
+        let (addv, cnt) = (_mm_set1_epi32(add), _mm_cvtsi32_si128(sr));
+        let dq = |level: usize, coef: usize| {
+            let v = _mm_loadu_si128(scan.as_ptr().add(level) as *const __m128i);
+            let l = _mm_loadu_si128(ls.as_ptr().add(coef) as *const __m128i);
+            _mm_sra_epi32(_mm_add_epi32(_mm_mullo_epi32(v, l), addv), cnt)
+        };
+        if AC {
+            residual::<true>(dq(0, 1), dq(4, 5), dq(7, 8), dq(11, 12), dc)
+        } else {
+            residual::<false>(dq(0, 0), dq(4, 4), dq(8, 8), dq(12, 12), dc)
+        }
+    }
+
+    /// Adds a residual onto the four rows of four samples at `p`.
+    ///
+    /// # Safety
+    /// SSE4.1; `p` is valid for the four rows.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    pub(super) unsafe fn add_onto(p: *mut u8, stride: usize, (r01, r23): (__m128i, __m128i)) {
+        let at = |r: usize| p.add(r * stride) as *mut i32;
+        let v = _mm_cvtsi32_si128(at(0).read_unaligned());
+        let v = _mm_insert_epi32::<1>(v, at(1).read_unaligned());
+        let v = _mm_insert_epi32::<2>(v, at(2).read_unaligned());
+        let v = _mm_insert_epi32::<3>(v, at(3).read_unaligned());
+        let lo = _mm_adds_epi16(r01, _mm_cvtepu8_epi16(v));
+        let hi = _mm_adds_epi16(r23, _mm_unpackhi_epi8(v, _mm_setzero_si128()));
+        let v = crate::pack::packus128(lo, hi);
+        at(0).write_unaligned(_mm_cvtsi128_si32(v));
+        at(1).write_unaligned(_mm_extract_epi32::<1>(v));
+        at(2).write_unaligned(_mm_extract_epi32::<2>(v));
+        at(3).write_unaligned(_mm_extract_epi32::<3>(v));
+    }
+
     #[target_feature(enable = "sse4.1")]
     pub(super) unsafe fn idct4x4_deq_add_sse<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32, pred: &[u8], p_off: usize, p_stride: usize, rec: &mut [u8], r_off: usize, r_stride: usize) {
+        idct4x4_deq_add_ptr::<AC>(scan, ls, add, sr, dc, pred.as_ptr().add(p_off), p_stride, rec.as_mut_ptr().add(r_off), r_stride);
+    }
+
+    /// # Safety
+    /// SSE4.1; `pp` and `rp` are valid for four rows of four bytes at their strides; they
+    /// may be the same block.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn idct4x4_deq_add_ptr<const AC: bool>(scan: &[i32; 16], ls: &[i32; 16], add: i32, sr: i32, dc: i32, pp: *const u8, p_stride: usize, rp: *mut u8, r_stride: usize) {
         let s = scan.as_ptr() as *const __m128i;
         let (s0, s1, s2, s3) = (_mm_loadu_si128(s), _mm_loadu_si128(s.add(1)), _mm_loadu_si128(s.add(2)), _mm_loadu_si128(s.add(3)));
         let (r0, r1, r2, r3) = unscan::<AC>(s0, s1, s2, s3);
@@ -447,10 +694,88 @@ mod x86_fused {
         let rnd = |v: __m128i| _mm_srai_epi32::<6>(_mm_add_epi32(v, k));
         let r01 = _mm_packs_epi32(rnd(o0), rnd(o1));
         let r23 = _mm_packs_epi32(rnd(o2), rnd(o3));
-        let pp = pred.as_ptr().add(p_off);
-        let rp = rec.as_mut_ptr().add(r_off);
         add2rows(r01, pp, pp.add(p_stride), rp, rp.add(r_stride));
         add2rows(r23, pp.add(2 * p_stride), pp.add(3 * p_stride), rp.add(2 * r_stride), rp.add(3 * r_stride));
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    fn lcg(s: &mut u32) -> i32 {
+        *s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*s >> 8) as i32
+    }
+
+    /// The in-place forms against the two-buffer scalar twins, from residuals inside the
+    /// legal range to ones that saturate. The block ends at the plane's last sample.
+    #[test]
+    fn in_place_matches_two_buffer() {
+        let mut seed = 7u32;
+        let stride = 19usize;
+        for trial in 0..4000 {
+            let mag = [2, 60, 300, 5_000, 40_000][trial % 5];
+            let mut v = || lcg(&mut seed) % (2 * mag + 1) - mag;
+            let scan: [i32; 16] = core::array::from_fn(|k| if k == 15 { 0 } else { v() });
+            let ls: [i32; 16] = core::array::from_fn(|k| 10 + (k as i32 * 37) % 90);
+            let (dc, flat): (i32, [i32; 4]) = (v(), core::array::from_fn(|_| v()));
+            let big: Vec<u8> = (0..7 * stride + 8 + 3).map(|_| lcg(&mut seed) as u8).collect();
+            let four = &big[..3 * stride + 4 + 3];
+
+            // The in-place form takes its factors in scan order.
+            let by_scan = ZIG4.map(|z| ls[z]);
+            let (mut a, mut b) = (four.to_vec(), four.to_vec());
+            idct4x4_deq_add_at::<true>(&scan, &by_scan, 2, 2, dc, &mut a, 3, stride);
+            idct4x4_deq_add_scalar::<true>(&scan, &ls, 2, 2, dc, four, 3, stride, &mut b, 3, stride);
+            assert_eq!(a, b, "AC, trial {trial}");
+
+            let (mut a, mut b) = (four.to_vec(), four.to_vec());
+            idct4x4_deq_add_at::<false>(&scan, &by_scan, 0, 0, 0, &mut a, 3, stride);
+            idct4x4_deq_add_scalar::<false>(&scan, &ls, 0, 0, 0, four, 3, stride, &mut b, 3, stride);
+            assert_eq!(a, b, "DC form, trial {trial}");
+
+            let mut c = four.to_vec();
+            let deq = deq_scan_to_raster::<false>(&scan, &by_scan, 0, 0, 0);
+            in_place::<4>(&mut c, 3, stride, |p, r| idct4x4_add(&deq, p, 0, 4, r, 3, stride));
+            assert_eq!(c, b, "lifted fallback, trial {trial}");
+            assert_eq!(
+                deq_scan_to_raster::<true>(&scan, &by_scan, 2, 2, dc),
+                deq_raster_from_scan::<true>(&scan, &ls, 2, 2, dc),
+                "AC fallback, trial {trial}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 implies SSE4.1.
+                let same = |a: (_, _), b: (_, _)| unsafe {
+                    core::mem::transmute::<_, [i16; 16]>(a) == core::mem::transmute::<_, [i16; 16]>(b)
+                };
+                // SAFETY: AVX2 was just detected and implies SSE4.1; both take whole arrays.
+                unsafe {
+                    assert!(same(
+                        x86_fused::residual_from_scan::<false>(&scan, &by_scan, 2, 2, 0),
+                        x86_fused::residual_from_scan_sse::<false>(&scan, &by_scan, 2, 2, 0)
+                    ));
+                    assert!(same(
+                        x86_fused::residual_from_scan::<true>(&scan, &by_scan, 2, 2, dc),
+                        x86_fused::residual_from_scan_sse::<true>(&scan, &by_scan, 2, 2, dc)
+                    ));
+                }
+            }
+
+            let (mut a, mut b) = (four.to_vec(), four.to_vec());
+            flat_add_4x4_at(flat[0], &mut a, 3, stride);
+            flat_add_4x4_scalar(flat[0], four, 3, stride, &mut b, 3, stride);
+            assert_eq!(a, b, "flat {}, trial {trial}", flat[0]);
+
+            let (mut a, mut b) = (big.clone(), big.clone());
+            flat_add_8x8_at(flat, &mut a, 3, stride);
+            for (k, &f) in flat.iter().enumerate() {
+                let o = 3 + (k >> 1) * 4 * stride + (k & 1) * 4;
+                flat_add_4x4_scalar(f, &big, o, stride, &mut b, o, stride);
+            }
+            assert_eq!(a, b, "four flats {flat:?}, trial {trial}");
+        }
     }
 }
 

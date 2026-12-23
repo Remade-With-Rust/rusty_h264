@@ -966,31 +966,31 @@ pub fn pad_plane(src: &[u8], w: usize, h: usize, pad: usize) -> Vec<u8> {
     pad_plane_into(Vec::new(), src, w, h, pad)
 }
 
-/// `pad_plane` reusing a recycled buffer. Every byte of the padded plane is
-/// written by the row loop below (left fill + interior copy + right fill, all
-/// `ph` rows), so a RIGHT-SIZED recycled buffer needs no clearing at all — and,
-/// unlike a fresh `vec![0; n]` (whose zero pages are free but whose first
-/// touches page-fault), its pages are already mapped and warm. This is what the
-/// earlier pad_plane memset-elimination attempt (refuted, WHYS ledger) was
-/// missing: on a FRESH alloc the memset is free; the win only exists when the
-/// allocation itself is recycled.
+/// `pad_plane` reusing a recycled buffer, whose pages are already mapped and warm. The
+/// plane is appended row by row, so neither a recycled buffer nor a fresh one is ever
+/// zeroed first: each byte is written once.
 pub fn pad_plane_into(mut f: Vec<u8>, src: &[u8], w: usize, h: usize, pad: usize) -> Vec<u8> {
     let (pw, ph) = (w + 2 * pad, h + 2 * pad);
-    if f.len() != pw * ph {
-        f.clear();
+    f.clear();
+    f.reserve_exact(pw * ph);
+    if w == 0 {
         f.resize(pw * ph, 0);
+        return f;
     }
-    for y in 0..ph {
-        let sy = (y as isize - pad as isize).clamp(0, h as isize - 1) as usize;
-        let row = &src[sy * w..sy * w + w];
-        let d = &mut f[y * pw..y * pw + pw];
-        let (Some(&l), Some(&r)) = (row.first(), row.last()) else {
-            continue;
-        };
-        d[..pad].fill(l);
-        d[pad..pad + w].copy_from_slice(row);
-        d[pad + w..].fill(r);
+    let rows = src[..w * h].chunks_exact(w).enumerate();
+    for (y, row) in rows {
+        f.resize(f.len() + pad, row[0]);
+        f.extend_from_slice(row);
+        f.resize(f.len() + pad, row[w - 1]);
+        if y == 0 {
+            // The margin above repeats the first row...
+            (0..pad).for_each(|_| f.extend_from_within(..pw));
+        }
     }
+    // ...and the margin below the last.
+    let last = f.len().saturating_sub(pw);
+    (0..pad).for_each(|_| f.extend_from_within(last..last + pw));
+    debug_assert_eq!(f.len(), pw * ph);
     f
 }
 
@@ -1968,6 +1968,198 @@ pub fn mc_luma_padded(
     })
 }
 
+/// A reference picture as [`mc_into`] reads it: three planes with `pad` replicated
+/// samples around the luma and `pad / 2` around the chroma, `w * h` luma samples inside.
+#[derive(Clone, Copy)]
+pub struct RefPlanes<'a> {
+    pub y: &'a [u8],
+    pub u: &'a [u8],
+    pub v: &'a [u8],
+    pub pad: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// Where [`mc_into`] writes: the picture being decoded, or a staging block.
+pub struct PlanesMut<'a> {
+    pub y: &'a mut [u8],
+    pub u: &'a mut [u8],
+    pub v: &'a mut [u8],
+    /// Luma and chroma row strides.
+    pub ls: usize,
+    pub cs: usize,
+}
+
+/// Motion-compensate one 4:2:0 block, luma and chroma, straight to where it belongs.
+///
+/// The block is `w * h` luma samples (4, 8 or 16 each way) at picture position
+/// `(x, y)`, `mv` in quarter samples; it lands at `d.y[at_y..]` and `d.u/v[at_c..]`.
+/// With `avg` it is averaged onto what is there, the second half of a bi-predicted
+/// block. Samples equal [`mc_luma_padded`] and [`mc_chroma_padded`] of the same block.
+///
+/// ONE RANGE CHECK FOR THREE PLANES. The luma filter reads two samples before the block
+/// and three after it, on a pad twice the chroma's, so a luma window inside its padded
+/// plane puts both chroma windows (one sample after the block) inside theirs: with `ix`
+/// the integer luma column, `ix >= 2 - pad` gives `ix >> 1 >= 1 - pad / 2`, and
+/// `ix + w + 3 <= width + pad` gives `(ix >> 1) + w / 2 + 1 <= width / 2 + pad / 2`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn mc_into(
+    r: &RefPlanes,
+    d: &mut PlanesMut,
+    x: usize,
+    y: usize,
+    at_y: usize,
+    at_c: usize,
+    w: usize,
+    h: usize,
+    mv: (i32, i32),
+    avg: bool,
+) {
+    let _g = crate::prof::scope(crate::prof::Stage::InterMc);
+    let mut luma_done = false;
+    #[cfg(accel)]
+    {
+        #[cfg(feature = "profile")]
+        mcstats::record(w, h, mv.0 & 3, mv.1 & 3);
+        let (ls, cs, cpad) = (r.w + 2 * r.pad, r.w / 2 + r.pad, r.pad / 2);
+        // The window's first row and column in the padded plane. A negative one wraps to
+        // a huge value and fails the comparison, as does a window past the far edge.
+        let wx = (x + r.pad).wrapping_add_signed((mv.0 >> 2) as isize).wrapping_sub(2);
+        let wy = (y + r.pad).wrapping_add_signed((mv.1 >> 2) as isize).wrapping_sub(2);
+        if wx <= (r.w + 2 * r.pad).wrapping_sub(w + 5) && wy <= (r.h + 2 * r.pad).wrapping_sub(h + 5) {
+            let cx = (x / 2 + cpad).wrapping_add_signed((mv.0 >> 3) as isize);
+            let cy = (y / 2 + cpad).wrapping_add_signed((mv.1 >> 3) as isize);
+            let (sy, sc) = (wy.wrapping_mul(ls).wrapping_add(wx), cy.wrapping_mul(cs).wrapping_add(cx));
+            if let (Some(sy), Some(su), Some(sv)) = (r.y.get(sy..), r.u.get(sc..), r.v.get(sc..)) {
+                let (fx, fy) = (mv.0 as u8, mv.1 as u8);
+                luma_done = rusty_h264_accel::mc_luma_to(sy, ls, &mut d.y[at_y..], d.ls, w, h, fx & 3, fy & 3, avg);
+                if luma_done
+                    && rusty_h264_accel::mc_chroma_to(
+                        su,
+                        sv,
+                        cs,
+                        &mut d.u[at_c..],
+                        &mut d.v[at_c..],
+                        d.cs,
+                        w / 2,
+                        h / 2,
+                        fx & 7,
+                        fy & 7,
+                        avg,
+                    )
+                {
+                    return;
+                }
+            }
+        }
+    }
+    mc_into_staged(r, d, x, y, at_y, at_c, w, h, mv, avg, luma_done);
+}
+
+/// The general arm of [`mc_into`]: a vector reaching past the pad, a CPU without the
+/// strided kernels. The packed forms into staging blocks, then rows to their place.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn mc_into_staged(
+    r: &RefPlanes,
+    d: &mut PlanesMut,
+    x: usize,
+    y: usize,
+    at_y: usize,
+    at_c: usize,
+    w: usize,
+    h: usize,
+    mv: (i32, i32),
+    avg: bool,
+    luma_done: bool,
+) {
+    let place = |d: &mut [u8], ds: usize, s: &[u8], w: usize| {
+        for (row, s) in d.chunks_mut(ds).zip(s.chunks_exact(w)) {
+            let row = &mut row[..w];
+            if avg {
+                for (o, s) in row.iter_mut().zip(s) {
+                    *o = ((*o as u16 + *s as u16 + 1) >> 1) as u8;
+                }
+            } else {
+                row.copy_from_slice(s);
+            }
+        }
+    };
+    let (w, h) = (w.min(16), h.min(16));
+    if !luma_done {
+        let mut t = [0u8; 256];
+        let t = &mut t[..w * h];
+        mc_luma_padded(r.y, r.w + 2 * r.pad, r.pad, r.w, r.h, x, y, w, h, mv.0, mv.1, t);
+        place(&mut d.y[at_y..], d.ls, t, w);
+    }
+    let (w, h) = (w / 2, h / 2);
+    let (mut tu, mut tv) = ([0u8; 64], [0u8; 64]);
+    let (tu, tv) = (&mut tu[..w * h], &mut tv[..w * h]);
+    mc_chroma_padded_pair(
+        r.u,
+        r.v,
+        r.w / 2 + r.pad,
+        r.pad / 2,
+        r.w / 2,
+        r.h / 2,
+        x / 2,
+        y / 2,
+        w,
+        h,
+        mv.0,
+        mv.1,
+        tu,
+        tv,
+    );
+    place(&mut d.u[at_c..], d.cs, tu, w);
+    place(&mut d.v[at_c..], d.cs, tv, w);
+}
+
+/// [`bi_weight`] of a `w * h` block with rows apart: `p` in place at stride `ps`, the
+/// list 1 prediction in `q` at stride `qs`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn bi_weight_onto(p: &mut [u8], ps: usize, q: &[u8], qs: usize, w: usize, h: usize, w0: i32, w1: i32) {
+    #[cfg(accel)]
+    rusty_h264_accel::bi_weight_onto(p, ps, q, qs, w, h, w0, w1);
+    #[cfg(not(accel))]
+    for y in 0..h {
+        bi_weight(&mut p[y * ps..][..w], &q[y * qs..][..w], w0, w1);
+    }
+}
+
+/// Explicit weighted prediction (spec 8.4.2.3) of `rows` rows of `width` samples in
+/// place, starting at `p[0]`: `((s * w + round) >> denom) + o`, clipped.
+#[inline]
+pub fn weight_rows(p: &mut [u8], stride: usize, width: usize, rows: usize, w: i32, o: i32, denom: i32) {
+    #[cfg(accel)]
+    rusty_h264_accel::weight_rows(p, stride, width, rows, w, o, denom);
+    #[cfg(not(accel))]
+    for y in 0..rows {
+        for s in &mut p[y * stride..][..width] {
+            let v = if denom >= 1 {
+                ((*s as i32 * w + (1 << (denom - 1))) >> denom) + o
+            } else {
+                *s as i32 * w + o
+            };
+            *s = v.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Implicit bi-predictive blend (spec 8.4.2.3, `logWD = 5`) of `q` into `p`:
+/// `clamp((p * w0 + q * w1 + 32) >> 6, 0, 255)`, the weights summing to 64.
+#[inline]
+pub fn bi_weight(p: &mut [u8], q: &[u8], w0: i32, w1: i32) {
+    #[cfg(accel)]
+    rusty_h264_accel::bi_weight(p, q, w0, w1);
+    #[cfg(not(accel))]
+    for (a, b) in p.iter_mut().zip(q) {
+        *a = ((*a as i32 * w0 + *b as i32 * w1 + 32) >> 6).clamp(0, 255) as u8;
+    }
+}
+
 /// [`mc_luma_padded`] with the scratch pre-borrowed (see [`with_mc_scratch`]).
 pub fn mc_luma_padded_pre(
     scr: &mut McScratch,
@@ -2175,13 +2367,15 @@ pub fn mc_chroma_padded_pair(
     {
         let abcd = [wa as u8, wb as u8, wc as u8, wd as u8];
         if bw == 8 {
-            rusty_h264_accel::mc_chroma_w8(&pu[halo..], stride, outu, bw, &abcd, bh);
-            rusty_h264_accel::mc_chroma_w8(&pv[halo..], stride, outv, bw, &abcd, bh);
+            rusty_h264_accel::mc_chroma_pair_w8(
+                &pu[halo..], &pv[halo..], stride, outu, outv, bw, &abcd, bh,
+            );
             return;
         }
         if bw == 4 {
-            rusty_h264_accel::mc_chroma_w4(&pu[halo..], stride, outu, bw, &abcd, bh);
-            rusty_h264_accel::mc_chroma_w4(&pv[halo..], stride, outv, bw, &abcd, bh);
+            rusty_h264_accel::mc_chroma_pair_w4(
+                &pu[halo..], &pv[halo..], stride, outu, outv, bw, &abcd, bh,
+            );
             return;
         }
         // 2-WIDE (the chroma of 4-wide luma partitions; finding #6): the w4
@@ -2326,6 +2520,26 @@ pub fn mc_chroma_padded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every sample of the padded plane is the plane's own sample at the clamped
+    /// position, and the length is exactly the padded size, from a fresh buffer and from
+    /// recycled ones that are longer, shorter and full of something else.
+    #[test]
+    fn padded_plane_repeats_the_edges() {
+        for (w, h, pad) in [(16, 16, 40), (1, 1, 3), (5, 3, 0), (48, 32, 21), (7, 1, 9), (0, 4, 2)] {
+            let src = rand_plane(w, h, 77);
+            let (pw, ph) = (w + 2 * pad, h + 2 * pad);
+            for old in [Vec::new(), vec![0xAA; pw * ph], vec![0xAA; 2 * pw * ph + 5], vec![0xAA; 3]] {
+                let got = pad_plane_into(old, &src, w, h, pad);
+                assert_eq!(got.len(), pw * ph, "{w}x{h} pad {pad}");
+                for (i, &v) in got.iter().enumerate() {
+                    let clamp = |i: usize, n: usize| i.saturating_sub(pad).min(n.max(1) - 1);
+                    let want = src.get(clamp(i / pw, h) * w + clamp(i % pw, w)).copied().unwrap_or(0);
+                    assert_eq!(v, want, "{w}x{h} pad {pad} at {},{}", i % pw, i / pw);
+                }
+            }
+        }
+    }
 
     fn rand_plane(pw: usize, ph: usize, seed: u32) -> Vec<u8> {
         let mut s = seed;

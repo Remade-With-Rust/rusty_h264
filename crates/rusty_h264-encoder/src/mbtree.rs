@@ -166,7 +166,6 @@ fn mc_satd(
     bs: usize,
     mv: (i32, i32),
 ) -> i64 {
-    SATD_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block
@@ -231,8 +230,38 @@ fn inter_cost(
     seed: (i32, i32),
     max_step: i32,
 ) -> (i32, (i32, i32)) {
+    // Every candidate but a sub-pel seed is full-pel, so the search runs on the
+    // validated-once [`rusty_h264_accel::FullPel`] where there is one: the block stays
+    // put, only the vector moves. `mc_satd` answers whatever it declines.
+    #[cfg(accel_x86)]
+    let mut tr = rusty_h264_accel::SatdSource::new(bs, bs);
+    #[cfg(accel_x86)]
+    tr.load(&sy[by0 * cw + bx0..], cw);
+    #[cfg(accel_x86)]
+    let full = rusty_h264_accel::FullPel::<false>::new(
+        &tr,
+        &sy[by0 * cw + bx0..],
+        cw,
+        ref_y,
+        cw,
+        cw,
+        ch,
+        bx0,
+        by0,
+        bs,
+        bs,
+    );
+    let mut calls = 0u64;
+    let mut satd = |mv: (i32, i32)| -> i64 {
+        calls += 1;
+        #[cfg(accel_x86)]
+        if let Some(s) = full.as_ref().and_then(|f| f.eval(mv)) {
+            return s as i64;
+        }
+        mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv)
+    };
     let mut best_mv = (0, 0);
-    let mut best = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, (0, 0));
+    let mut best = satd((0, 0));
     // H-45: a PROVABLY byte-identical early-out. SATD is a sum of absolute values,
     // so every candidate is ≥ 0; once `best == 0` the guard `s < best` can never
     // fire again, and both the winning MV and the cost are already final. Without
@@ -242,10 +271,11 @@ fn inter_cost(
     // content-invariant (16–18 /MB/frame on flat AND busy clips) and why mb-tree's
     // relative cost was WORST on the static content it helps most (+18.8% akiyo).
     if best == 0 {
+        SATD_CALLS.fetch_add(calls, core::sync::atomic::Ordering::Relaxed);
         return (0, best_mv);
     }
     if seed != (0, 0) {
-        let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, seed);
+        let s = satd(seed);
         if s < best {
             best = s;
             best_mv = seed;
@@ -254,12 +284,38 @@ fn inter_cost(
     // `max_step` bounds the initial diamond hop: 8 for a from-scratch search, small
     // (2) for the hybrid's full-res refine around an already-good coarse MV.
     let mut step = max_step;
+    #[cfg_attr(not(accel_x86), allow(unused_mut))]
+    let mut ring_calls = 0u64;
     while step >= 1 {
         loop {
             let mut moved = false;
-            for &(dx, dy) in &[(step, 0), (-step, 0), (0, step), (0, -step)] {
+            let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+            #[cfg_attr(not(accel_x86), allow(unused_mut))]
+            let mut from = 0;
+            // The whole ring in one pass over the source block. Most rounds end here:
+            // no point wins. When one does, the points after it are measured from the
+            // NEW centre, below, as they always were.
+            #[cfg(accel_x86)]
+            if let Some(r) = full.as_ref().and_then(|f| {
+                f.ring(best_mv, step * 4, best.min(u32::MAX as i64) as u32)
+            }) {
+                match r.iter().position(|&s| (s as i64) < best) {
+                    None => {
+                        ring_calls += 4;
+                        break;
+                    }
+                    Some(k) => {
+                        best = r[k] as i64;
+                        best_mv = (best_mv.0 + ring[k].0 * 4, best_mv.1 + ring[k].1 * 4);
+                        moved = true;
+                        from = k + 1;
+                        ring_calls += from as u64;
+                    }
+                }
+            }
+            for &(dx, dy) in &ring[from..] {
                 let mv = (best_mv.0 + dx * 4, best_mv.1 + dy * 4); // quarter-pel units
-                let s = mc_satd(sy, cw, ch, ref_y, bx0, by0, bs, mv);
+                let s = satd(mv);
                 if s < best {
                     best = s;
                     best_mv = mv;
@@ -272,6 +328,7 @@ fn inter_cost(
         }
         step >>= 1;
     }
+    SATD_CALLS.fetch_add(calls + ring_calls, core::sync::atomic::Ordering::Relaxed);
     (best.min(i32::MAX as i64) as i32, best_mv)
 }
 

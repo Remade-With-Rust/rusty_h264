@@ -14,6 +14,7 @@
 //! macroblocks; [`engine`] holds the pictures, reference lists and marking.
 
 use super::*;
+use rusty_h264_common::cabac_tables::{LAST8X8, SIG8X8};
 use crate::cabac::Cabac;
 use crate::sync::{Arc, Once};
 use rusty_h264_common::cavlc::decode_residual_block_deep;

@@ -152,6 +152,7 @@ fn ver_qpel_scalar(src: &[u8], off: usize, ts: usize, dst: &mut [u8], w: usize, 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
+    use crate::pack::packus128;
 
     /// Load 8 bytes at `p`, zero-extend to 8 lanes of i16.
     #[inline]
@@ -195,7 +196,7 @@ mod x86 {
         let r = _mm_mulhrs_epi16(v, _mm_set1_epi16(1024));
         #[cfg(not(target_feature = "ssse3"))]
         let r = _mm_srai_epi16::<5>(_mm_add_epi16(v, _mm_set1_epi16(16)));
-        _mm_packus_epi16(r, _mm_setzero_si128())
+        packus128(r, _mm_setzero_si128())
     }
 
         pub unsafe fn hor20(src: &[u8], off: usize, ts: usize, dst: &mut [u8], w: usize, h: usize) {
@@ -325,7 +326,7 @@ mod x86 {
                 let lo = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a0, b0, c0, d0, e0, f0), round));
                 let hi = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a1, b1, c1, d1, e1, f1), round));
                 // packs (i32->i16, saturating) then packus (i16->u8, saturating) = clip
-                let packed = _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
+                let packed = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
                 _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, packed);
                 c += 8;
             }
@@ -361,9 +362,9 @@ mod x86 {
                 let (f0, f1) = load(5);
                 let lo = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a0, b0, c0, d0, e0, f0), round));
                 let hi = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a1, b1, c1, d1, e1, f1), round));
-                let j = _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
+                let j = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
                 let braw = _mm_loadu_si128(hp.add((r + 2 + fdr) * w + c) as *const __m128i);
-                let b8 = _mm_packus_epi16(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
+                let b8 = packus128(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
                 _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, _mm_avg_epu8(j, b8));
                 c += 8;
             }
@@ -425,9 +426,9 @@ mod x86 {
                 let (f0, f1) = load(5);
                 let lo = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a0, b0, c0, d0, e0, f0), round));
                 let hi = _mm_srai_epi32::<10>(_mm_add_epi32(tap6_epi32(a1, b1, c1, d1, e1, f1), round));
-                let j = _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
+                let j = packus128(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
                 let vraw = _mm_loadu_si128(base.add(2 + fdc) as *const __m128i);
-                let v8 = _mm_packus_epi16(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
+                let v8 = packus128(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
                 _mm_storel_epi64(dp.add(r * w + c) as *mut __m128i, _mm_avg_epu8(j, v8));
                 c += 8;
             }
@@ -498,6 +499,7 @@ mod x86 {
 #[cfg(target_arch = "x86_64")]
 mod x86_avx2 {
     use std::arch::x86_64::*;
+    use crate::pack::{packus128_vex, packus256};
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -522,7 +524,7 @@ mod x86_avx2 {
         // `(v + 16) >> 5` == `(v * 1024 + 2^14) >> 15` == pmulhrsw(v, 1024): ONE op
         // for the add+shift pair, exact for every tap value (-2550..=10710).
         let r = _mm256_mulhrs_epi16(v, _mm256_set1_epi16(1024));
-        let p = _mm256_packus_epi16(r, _mm256_setzero_si256());
+        let p = packus256(r, _mm256_setzero_si256());
         _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b1101_1000>(p))
     }
 
@@ -635,7 +637,7 @@ mod x86_avx2 {
         for r in 0..h {
             let c0 = pass2_chunk(hp.add(r * 16), 16);
             let c1 = pass2_chunk(hp.add(r * 16 + 8), 16);
-            _mm_storeu_si128(dp.add(r * 16) as *mut __m128i, _mm_packus_epi16(c0, c1));
+            _mm_storeu_si128(dp.add(r * 16) as *mut __m128i, packus128_vex(c0, c1));
         }
     }
 
@@ -649,7 +651,7 @@ mod x86_avx2 {
         for r in 0..h {
             let c0 = pass2_chunk(hp.add(r * 16), 16);
             let c1 = pass2_chunk(hp.add(r * 16 + 8), 16);
-            let j = _mm_packus_epi16(c0, c1);
+            let j = packus128_vex(c0, c1);
             let braw = _mm256_loadu_si256(hp.add((r + 2 + fdr) * 16) as *const __m256i);
             let b8 = round_shift_pack16(braw);
             _mm_storeu_si128(dp.add(r * 16) as *mut __m128i, _mm_avg_epu8(j, b8));
@@ -671,7 +673,7 @@ mod x86_avx2 {
                 let rr = _mm256_srai_epi32::<10>(_mm256_add_epi32(v, _mm256_set1_epi32(512)));
                 _mm_packs_epi32(_mm256_castsi256_si128(rr), _mm256_extracti128_si256::<1>(rr))
             };
-            let j = _mm_packus_epi16(chunk(0), chunk(8));
+            let j = packus128_vex(chunk(0), chunk(8));
             let vraw = _mm256_loadu_si256(base.add(2 + fdc) as *const __m256i);
             let v8 = round_shift_pack16(vraw);
             _mm_storeu_si128(dp.add(r * 16) as *mut __m128i, _mm_avg_epu8(j, v8));
@@ -686,7 +688,7 @@ mod x86_avx2 {
         let dp = dst.as_mut_ptr();
         for r in 0..h {
             let c = pass2_chunk(hp.add(r * 8), 8);
-            _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, _mm_packus_epi16(c, _mm_setzero_si128()));
+            _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, packus128_vex(c, _mm_setzero_si128()));
         }
     }
 
@@ -697,9 +699,9 @@ mod x86_avx2 {
         let dp = dst.as_mut_ptr();
         let r16 = _mm_set1_epi16(16);
         for r in 0..h {
-            let j = _mm_packus_epi16(pass2_chunk(hp.add(r * 8), 8), _mm_setzero_si128());
+            let j = packus128_vex(pass2_chunk(hp.add(r * 8), 8), _mm_setzero_si128());
             let braw = _mm_loadu_si128(hp.add((r + 2 + fdr) * 8) as *const __m128i);
-            let b8 = _mm_packus_epi16(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
+            let b8 = packus128_vex(_mm_srai_epi16::<5>(_mm_add_epi16(braw, r16)), _mm_setzero_si128());
             _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, _mm_avg_epu8(j, b8));
         }
     }
@@ -718,9 +720,9 @@ mod x86_avx2 {
             let v = tap6_epi32_256(ld(0), ld(1), ld(2), ld(3), ld(4), ld(5));
             let rr = _mm256_srai_epi32::<10>(_mm256_add_epi32(v, _mm256_set1_epi32(512)));
             let j16 = _mm_packs_epi32(_mm256_castsi256_si128(rr), _mm256_extracti128_si256::<1>(rr));
-            let j = _mm_packus_epi16(j16, _mm_setzero_si128());
+            let j = packus128_vex(j16, _mm_setzero_si128());
             let vraw = _mm_loadu_si128(base.add(2 + fdc) as *const __m128i);
-            let v8 = _mm_packus_epi16(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
+            let v8 = packus128_vex(_mm_srai_epi16::<5>(_mm_add_epi16(vraw, r16)), _mm_setzero_si128());
             _mm_storel_epi64(dp.add(r * 8) as *mut __m128i, _mm_avg_epu8(j, v8));
         }
     }

@@ -12,7 +12,22 @@ use rusty_h264_common::deblock::{
     filter_luma_line_at,
 };
 use rusty_h264_common::inter::{mc_chroma_padded_pair, mc_luma_padded_pre, with_mc_scratch};
+use rusty_h264_common::predict::intra4x4_pred_inline as intra4x4_pred;
 use rusty_h264_common::transform::transpose_8x8;
+
+/// Implicit-weighted bi-prediction sample (spec 8.4.2.3, `logWD = 5`):
+/// `clamp((p*w0 + q*w1 + 32) >> 6, 0, 255)`, in i16 so that the loop over a row has
+/// twice the lanes. Exact: both weights lie in `-64..=128` and sum to 64, so the
+/// sum lies in `-16_320..=32_640`. The wrapping ops never wrap; they are spelled
+/// that way so the arithmetic-checked profile carries no overflow branch.
+#[inline(always)]
+fn wavg(p: u8, q: u8, w0: i32, w1: i32) -> u8 {
+    let s = (p as i16)
+        .wrapping_mul(w0 as i16)
+        .wrapping_add((q as i16).wrapping_mul(w1 as i16))
+        .wrapping_add(32);
+    (s >> 6).clamp(0, 255) as u8
+}
 
 /// Dequantisation constants of a 4x4 block.
 pub(crate) type Dq4 = DequantQp;

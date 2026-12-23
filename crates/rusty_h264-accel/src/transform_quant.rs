@@ -393,6 +393,7 @@ pub fn quant_four_4x4(dct: &mut [i16], ff: &[i16; 8], mf: &[i16; 8]) {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
+    use crate::pack::packus128;
 
     /// Quant: `((|c| + ff) * mf) >> 16` with sign restore. The unsigned-16
     /// domain makes `pmulhuw` EXACT: `|c| + ff <= 32767 + 32767 = 65534` never
@@ -567,7 +568,7 @@ mod x86 {
                 let sum = _mm_add_epi32(v, p32);
                 // clamp 0..255 via packs (i32->i16 saturate) + packus (i16->u8 saturate)
                 let p16 = _mm_packs_epi32(sum, sum);
-                let p8 = _mm_packus_epi16(p16, p16);
+                let p8 = packus128(p16, p16);
                 let out = _mm_cvtsi128_si32(p8) as u32;
                 (rec.as_mut_ptr().add((oy + dy) * rs + ox) as *mut u32).write_unaligned(out);
             }

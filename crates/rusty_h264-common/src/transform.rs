@@ -546,6 +546,20 @@ pub struct DequantQp {
 }
 
 impl DequantQp {
+    /// The same constants with `ls[j]` belonging to the `j`-th coefficient of the zig-zag
+    /// scan, for the kernels that dequantize before they un-scan. Not for
+    /// [`DequantQp::apply`], which is raster order.
+    pub const fn in_scan_order(&self) -> Self {
+        const ZIG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+        let mut ls = [0i32; 16];
+        let mut j = 0;
+        while j < 16 {
+            ls[j] = self.ls[ZIG[j]];
+            j += 1;
+        }
+        Self { ls, add: self.add, sr: self.sr }
+    }
+
     /// Flat (no scaling list) constants for `qp` -- `const`, so the table below is
     /// evaluated at compile time.
     pub const fn flat(qp: u8) -> Self {
@@ -614,6 +628,18 @@ pub const DQ_FLAT: [DequantQp; 52] = {
     let mut q = 0;
     while q < 52 {
         t[q] = DequantQp::flat(q as u8);
+        q += 1;
+    }
+    t
+};
+
+/// [`DQ_FLAT`] with the factors in zig-zag scan order ([`DequantQp::in_scan_order`]).
+/// A `static`: the kernels are handed a reference, nothing is copied per macroblock.
+pub static DQ_FLAT_SCAN: [DequantQp; 52] = {
+    let mut t = DQ_FLAT;
+    let mut q = 0;
+    while q < 52 {
+        t[q] = t[q].in_scan_order();
         q += 1;
     }
     t
@@ -1013,10 +1039,11 @@ fn dz_f_slow(qbits: i64, dz_div: i64) -> i64 {
     (1i64 << qbits) / dz_div.max(1)
 }
 
-pub fn quantize_8x8(coeffs: &[i32; 64], qp: u8, weight: &[i32; 64], dz_div: i64) -> [i32; 64] {
-    let m = (qp % 6) as usize;
+/// The dead-zone offset `(1 << qbits) / dz_div` of the 8x8 quantiser.
+#[inline]
+fn dz_f_8x8(qp: u8, dz_div: i64) -> i64 {
     let qbits = 16 + (qp / 6) as i64;
-    let ff = if (qp as usize) < 52 {
+    if (qp as usize) < 52 {
         match dz_div {
             2 => DZ_F_8X8[0][qp as usize],
             3 => DZ_F_8X8[1][qp as usize],
@@ -1025,7 +1052,62 @@ pub fn quantize_8x8(coeffs: &[i32; 64], qp: u8, weight: &[i32; 64], dz_div: i64)
         }
     } else {
         dz_f_slow(qbits, dz_div)
-    };
+    }
+}
+
+/// `QUANT_MF_8X8[m][POS_GROUP_8X8_FLAT[i]]` laid out per coefficient (all < 2^15).
+#[cfg(accel)]
+static MF_8X8_FLAT: [[i16; 64]; 6] = {
+    let mut t = [[0i16; 64]; 6];
+    let mut m = 0;
+    while m < 6 {
+        let mut i = 0;
+        while i < 64 {
+            t[m][i] = QUANT_MF_8X8[m][POS_GROUP_8X8_FLAT[i]] as i16;
+            i += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
+/// The encoder's flat-weight 8x8 path from samples to levels: `out =`
+/// [`quantize_8x8`]`(`[`forward_core_8x8`]`(src - pred), qp, [16; 64], dz_div)`,
+/// returning the number of non-zero levels. `src` and `pred` start at the block's
+/// first sample, with row strides `ss` and `ps`.
+#[allow(clippy::too_many_arguments)]
+pub fn fwd_quant_8x8_flat(
+    src: &[u8],
+    ss: usize,
+    pred: &[u8],
+    ps: usize,
+    qp: u8,
+    dz_div: i64,
+    out: &mut [i32; 64],
+) -> u32 {
+    #[cfg(accel)]
+    {
+        let (f, qbits) = (dz_f_8x8(qp, dz_div), 16 + (qp / 6) as u32);
+        if qbits <= 24 && (0..1i64 << qbits).contains(&f) {
+            let mf = &MF_8X8_FLAT[(qp % 6) as usize];
+            return rusty_h264_accel::fwd_quant_8x8(src, ss, pred, ps, mf, f as i32, qbits, out);
+        }
+    }
+    let mut res = [0i32; 64];
+    for (r, row) in res.chunks_exact_mut(8).enumerate() {
+        let (s, p) = (&src[r * ss..][..8], &pred[r * ps..][..8]);
+        for c in 0..8 {
+            row[c] = s[c] as i32 - p[c] as i32;
+        }
+    }
+    *out = quantize_8x8(&forward_core_8x8(&res), qp, &[16; 64], dz_div);
+    out.iter().filter(|&&v| v != 0).count() as u32
+}
+
+pub fn quantize_8x8(coeffs: &[i32; 64], qp: u8, weight: &[i32; 64], dz_div: i64) -> [i32; 64] {
+    let m = (qp % 6) as usize;
+    let qbits = 16 + (qp / 6) as i64;
+    let ff = dz_f_8x8(qp, dz_div);
     let mut out = [0i32; 64];
     // SIXTY-FOUR divisions per 8x8 block, and on the DEFAULT flat scaling matrix
     // (`[16; 64]`, what every stream without a custom matrix uses) `x * 16 / 16`
@@ -1747,6 +1829,54 @@ mod tests {
             let mae: i32 = (0..64).map(|i| (recon[i] - res[i]).abs()).sum::<i32>() / 64;
             let bound = 2 + (1i32 << (qp / 6)); // ~half a quant step
             assert!(mae <= bound, "qp{qp}: 8×8 recon MAE {mae} exceeds {bound}");
+        }
+    }
+
+    /// The fused path must equal the two steps it replaces, for every QP and both
+    /// dead-zone divisors, on noise, extremes and near-zero residuals.
+    #[test]
+    fn fwd_quant_8x8_flat_matches_the_two_steps() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (ss, ps) = (19usize, 11usize);
+        for round in 0..60u32 {
+            let mut src = [0u8; 19 * 8];
+            let mut pred = [0u8; 11 * 8];
+            for v in src.iter_mut() {
+                *v = match round % 3 {
+                    0 => next() as u8,
+                    1 => 255 * (next() & 1) as u8,
+                    _ => 120 + (next() % 9) as u8,
+                };
+            }
+            for v in pred.iter_mut() {
+                *v = match round % 3 {
+                    0 => next() as u8,
+                    1 => 255 * (next() & 1) as u8,
+                    _ => 120 + (next() % 9) as u8,
+                };
+            }
+            let mut res = [0i32; 64];
+            for r in 0..8 {
+                for c in 0..8 {
+                    res[r * 8 + c] = src[r * ss + c] as i32 - pred[r * ps + c] as i32;
+                }
+            }
+            let coeffs = forward_core_8x8(&res);
+            for qp in 0..=51u8 {
+                for dz in [3i64, 6] {
+                    let want = quantize_8x8(&coeffs, qp, &[16; 64], dz);
+                    let mut got = [i32::MIN; 64];
+                    let nz = fwd_quant_8x8_flat(&src, ss, &pred, ps, qp, dz, &mut got);
+                    assert_eq!(got, want, "round {round} qp {qp} dz {dz}");
+                    assert_eq!(nz as usize, want.iter().filter(|&&v| v != 0).count());
+                }
+            }
         }
     }
 

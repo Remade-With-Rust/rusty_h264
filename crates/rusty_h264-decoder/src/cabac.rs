@@ -14,7 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 #[allow(unused_imports)]
 use alloc::vec::Vec;
-use rusty_h264_common::cabac_tables::{CTX_INIT, RANGE_LPS, STATE_TRANS};
+use rusty_h264_common::cabac_tables::{CTX_INIT, LAST8X8, RANGE_LPS, SIG8X8, STATE_TRANS};
 
 /// Profile-only bin census: how many bins of each class the engine decodes.
 /// The entropy stage's time divided by these counts gives ns/bin — the number
@@ -45,7 +45,7 @@ pub mod bin_census {
     }
 }
 
-/// FUSED per-(quartile, packed-state) record: `lps | trans_mps<<8 | trans_lps<<16`.
+/// Per-(packed-state, quartile) LPS range and per-state transitions.
 ///
 /// A context model is ONE byte: `state * 2 + mps` (0..=127) — ffmpeg/openh264's
 /// packing (H-35). The literal two-field form cost two loads and two stores per
@@ -65,42 +65,64 @@ pub mod bin_census {
 /// and the post-compare step becomes a 1-cycle shift-select:
 /// `(entry >> (8 + (mask & 8))) & 0xFF`. 2 KB, L1-resident like the tables it
 /// replaces on this path.
-const fn build_fused() -> [u32; 4 * 256] {
-    // Row stride 256, not 128: the packed context byte indexes the row DIRECTLY
-    // (`(q << 8) | s`, s < 256 by type), so the per-bin `& 127` mask that the
-    // 128-stride layout needed as its bounds proof is gone. Only s < 128 is
-    // ever populated or read (the packed-state invariant); the unused half of
-    // each row is never touched, so the L1 footprint is unchanged (2 KB live).
-    let mut t = [0u32; 4 * 256];
-    let mut q = 0;
-    while q < 4 {
-        let mut s = 0;
-        while s < 128 {
-            let lps = RANGE_LPS[s >> 1][q] as u32;
-            let tm = {
-                let mps = s as u8 & 1;
-                ((STATE_TRANS[s >> 1][1] << 1) | mps) as u32
-            };
-            let tl = {
-                let mps = s as u8 & 1;
-                let new_mps = if s >> 1 == 0 { 1 - mps } else { mps };
-                ((STATE_TRANS[s >> 1][0] << 1) | new_mps) as u32
-            };
-            t[q * 256 + s] = lps | (tm << 8) | (tl << 16);
-            s += 1;
-        }
-        q += 1;
+///
+/// ONE 8-BYTE ROW per packed state (veins D1/D2): `[next_lps, next_mps, 0, 0,
+/// lps(q0), lps(q1), lps(q2), lps(q3)]`. Everything a bin needs from its state is
+/// then `row + small index`: the scaled range always has bit 63 set, so its top
+/// three bits read `4 + quartile` and select the LPS range with no mask, and the
+/// MPS flag itself selects the transition. One address per bin, one table base
+/// for the whole parser, and 1 KB live where the wide form took 4.5 KB. 256 rows
+/// cover every `u8` state by type; only `s < 128` is populated or read.
+struct BinTables {
+    row: [[u8; 8]; 256],
+    /// ctxIdxInc of `[significant_coeff_flag, last_significant_coeff_flag]` per
+    /// scan position of an 8x8 block (spec Table 9-43, the exact data the encoder
+    /// writes with). Beside the rows, so the bin loop keeps one table base.
+    map8: [[u8; 2]; 64],
+}
+static BIN: BinTables = BinTables {
+    row: build_rows(),
+    map8: build_map8(),
+};
+
+const fn build_map8() -> [[u8; 2]; 64] {
+    let mut t = [[0u8; 2]; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = [SIG8X8[i], LAST8X8[i]];
+        i += 1;
     }
     t
 }
-static FUSED: [u32; 4 * 256] = build_fused();
 
-/// Bit position of the arithmetic offset field inside [`Engine::low`].
-const OFF: u32 = 41;
-/// Refill when fewer than this many buffered bits remain. 8 covers the worst
-/// single renormalization (6 bits) with margin; a 4-byte refill then lasts
-/// ~30 typical bins.
-const REFILL_AT: i32 = 8;
+/// ctxIdxInc of the significance (`which` 0) or last (`which` 1) flag at scan
+/// position `i` of an 8x8 block.
+#[inline(always)]
+pub(crate) fn map8(i: usize, which: usize) -> usize {
+    BIN.map8[i & 63][which & 1] as usize
+}
+
+const fn build_rows() -> [[u8; 8]; 256] {
+    let mut t = [[0u8; 8]; 256];
+    let mut s = 0;
+    while s < 128 {
+        let mps = s as u8 & 1;
+        let new_mps = if s >> 1 == 0 { 1 - mps } else { mps };
+        t[s][0] = (STATE_TRANS[s >> 1][0] << 1) | new_mps;
+        t[s][1] = (STATE_TRANS[s >> 1][1] << 1) | mps;
+        let mut q = 0;
+        while q < 4 {
+            t[s][4 + q] = RANGE_LPS[s >> 1][q];
+            q += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+/// Bit position of the arithmetic offset field inside [`Engine::low`], and of
+/// `codIRange` inside [`Engine::range`]: the field is the top nine bits.
+const OFF: u32 = 55;
 
 #[cfg(feature = "cabac-trace")]
 mod trace {
@@ -123,7 +145,7 @@ mod trace {
 fn tr(kind: &str, eng: &Engine) {
     #[cfg(feature = "cabac-trace")]
     if trace::ON.load(core::sync::atomic::Ordering::Relaxed) {
-        trace::emit(kind, eng.range, eng.low >> OFF);
+        trace::emit(kind, (eng.range >> OFF) as u32, eng.low >> OFF);
     }
     #[cfg(not(feature = "cabac-trace"))]
     let _ = (kind, eng);
@@ -137,9 +159,32 @@ fn refill_tail(data: &[u8], p: usize) -> u32 {
     (b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3)
 }
 
-/// The arithmetic-decoder REGISTERS, by value. Four words. A parser pulls a copy
+/// Puts 32 fresh stream bits where the marker stands and a new marker below
+/// them (zero-filled past the end of the data). Only called with the marker
+/// at bit 32 or above, so the insert shift is in `[0..=31]`.
+///
+/// OUT OF LINE and BY VALUE (vein D1): one call per 32 stream bits. Inlined, its
+/// fifteen instructions sat in the middle of every bin and its operands (data
+/// pointer, length, byte position) competed with the bin loop for registers;
+/// by value there is no engine address to escape.
+#[cold]
+#[inline(never)]
+fn refill_window(low: u64, data: &[u8], p: usize) -> u64 {
+    // REFUTED (2026-09-04): `if p + 4 <= len { data[p..=p+3] }` does NOT fold
+    // the four index checks -- `p + 4` may wrap in release, so LLVM cannot
+    // derive `p + 3 < len` from it. The range `get` is two compares and zero
+    // panic paths; keep it.
+    let v = match data.get(p..p + 4) {
+        Some(c) => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+        None => refill_tail(data, p),
+    };
+    let at = low.trailing_zeros().wrapping_sub(32) & 31;
+    (low & low.wrapping_sub(1)) | ((((v as u64) << 1) | 1) << at)
+}
+
+/// The arithmetic-decoder REGISTERS, by value. Three words. A parser pulls a copy
 /// out of the [`Cabac`] (`view`), decodes a whole block or syntax element against
-/// it -- LLVM keeps the four words in registers because nothing they alias is
+/// it -- LLVM keeps the words in registers because nothing they alias is
 /// written -- and `commit`s once. Through `&mut Cabac` the same bins did 4 loads
 /// + 4 stores EACH: the context-byte store `ctx[idx]` lands in the same struct
 /// and LLVM will not prove it disjoint from `low`/`range`/`cnt`.
@@ -147,106 +192,114 @@ fn refill_tail(data: &[u8], p: usize) -> u32 {
 pub struct Engine {
     /// Next byte to load into the bit window.
     byte_pos: usize,
-    /// FUSED offset+window register: `low = codIOffset * 2^41 + buf`, where
-    /// `buf < 2^41` holds the next `cnt` stream bits LEFT-ALIGNED at bit 40
-    /// downward, so renorm is ONE shift `low <<= n` and the next bits enter the
-    /// offset field by construction. Exact by invariant: `offset >= range <=>
-    /// low >= range << 41` (buffered bits can never flip the comparison); the
-    /// LPS subtraction cannot borrow into `buf`; `cnt <= 6 + 32 < 41`. Zero-fill
-    /// past the buffer end is preserved exactly (the fuzzer relies on it).
+    /// FUSED offset + window + FILL MARKER: `codIOffset << 55`, then the next
+    /// stream bits left-aligned from bit 54 down, then a single 1 bit, then
+    /// zeros. Renorm is ONE shift `low <<= n`: the next bits enter the offset
+    /// field and the marker climbs with them, so no separate bit count exists
+    /// to be decremented, compared, or kept in a register. Exact by invariant:
+    /// `offset >= range <=> low >= range << 55` (window and marker are below
+    /// bit 55 and can never flip the comparison), and the LPS subtraction
+    /// cannot borrow into them. Zero-fill past the buffer end is preserved
+    /// exactly (the fuzzer relies on it).
     low: u64,
-    /// Valid buffered bits below the offset field.
-    cnt: i32,
-    range: u32,
+    /// `codIRange << 55`. `range >= 256` puts its top bit at bit 63, so the
+    /// renormalization count is `leading_zeros()` with no bias.
+    range: u64,
 }
 
-/// The 460 context models, each packed as `state * 2 + mps`, in a 512-entry
-/// array so `ctx_idx & 511` is the index proof (one AND) instead of the
-/// `.min(459)` cmp+cmov that ran on every bin. Entries 460.. are never read.
-pub type Ctx = [u8; 512];
+/// Bits an [`Engine`] is GUARANTEED to hold after [`Engine::top_up`]: the marker
+/// is at bit 31 or below, so bits 54..=32 are stream bits. A decision consumes
+/// at most 6 (7 for the terminate-only state), a bypass bin 1.
+#[cfg(test)]
+const MIN_BITS: u32 = 23;
+
+/// The 460 context models, each packed as `state * 2 + mps`. 1024 entries, so
+/// `ctx_idx & 1023` is an index proof that costs nothing: a context index is a
+/// base below 460 plus an offset that comes out of a byte, and that sum can never
+/// reach 1024, so the mask folds away. Entries 460.. are never read.
+pub type Ctx = [u8; 1024];
 
 impl Engine {
-    /// Appends 32 fresh stream bits directly below the current buffer fill
-    /// (zero-filled past the end of the data). Only called when `cnt <
-    /// REFILL_AT`, so the insert shift `9 - cnt` is always in `[2..=9]`.
-    ///
-    /// INLINED ALWAYS: as an out-of-line call inside every inlined bin decode it
-    /// was the one escape of the engine on the hot path. The past-the-end arm
-    /// stays cold.
+    /// The registers of a slice (or post-I_PCM) start at `byte`: range 510, an
+    /// empty window with the marker at bit 63, so the first refill drops the
+    /// nine offset bits straight into the offset field.
     #[inline(always)]
-    fn refill(&mut self, data: &[u8]) {
-        // REFUTED (2026-09-04): `if p + 4 <= len { data[p..=p+3] }` does NOT fold
-        // the four index checks -- `p + 4` may wrap in release, so LLVM cannot
-        // derive `p + 3 < len` from it -- and it added a panic path at every
-        // inlined refill site (+3,000 instrs in the slice loop). The range `get`
-        // is two compares and zero panic paths; keep it.
-        let v = match data.get(self.byte_pos..self.byte_pos + 4) {
-            Some(c) => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
-            None => refill_tail(data, self.byte_pos),
-        };
-        self.low |= (v as u64) << ((OFF as i32 - 32 - self.cnt) as u32);
-        self.byte_pos += 4;
-        self.cnt += 32;
+    fn start(data: &[u8], byte: usize) -> Self {
+        Engine {
+            byte_pos: byte + 4,
+            low: refill_window(1 << 63, data, byte),
+            range: 510 << OFF,
+        }
+    }
+
+    /// Buffered bits below the offset field (cold: I_PCM realignment only).
+    fn buffered(&self) -> isize {
+        OFF as isize - 1 - self.low.trailing_zeros() as isize
+    }
+
+    /// Refill if the window's low word has run dry -- the marker left it.
+    #[inline(always)]
+    pub fn top_up(&mut self, data: &[u8]) {
+        if self.low as u32 == 0 {
+            self.low = refill_window(self.low, data, self.byte_pos);
+            self.byte_pos += 4;
+        }
     }
 
     /// Renormalization (spec 9.3.3.2.2): keep `range >= 256`. BRANCHLESS shift
-    /// count (`range <= 510` => `leading_zeros()-23` is exactly the iteration
+    /// count (the scaled range's `leading_zeros()` is exactly the iteration
     /// count of the spec loop; 54-62% of decisions renormalize, a coin flip, so
     /// a branch would mispredict); the refill is ONE shift of the fused register.
     #[inline(always)]
-    fn renorm(&mut self, data: &[u8]) {
-        let n = self.range.leading_zeros() - 23;
-        self.range <<= n;
-        self.low <<= n;
-        self.cnt -= n as i32;
-        if self.cnt < REFILL_AT {
-            self.refill(data);
-        }
+    fn renorm(&mut self) {
+        let n = self.range.leading_zeros();
+        self.range = self.range.wrapping_shl(n);
+        self.low = self.low.wrapping_shl(n);
     }
 
     /// Decodes a context-coded bin (spec 9.3.3.2.1), updating the context model.
     #[inline(always)]
     pub fn decode_decision(&mut self, data: &[u8], ctx: &mut Ctx, ctx_idx: usize) -> u32 {
+        let bin = self.decision_held(ctx, ctx_idx);
+        self.top_up(data);
+        bin
+    }
+
+    /// [`Engine::decode_decision`] WITHOUT the refill test: the caller knows the
+    /// window still holds this bin's bits (see `MIN_BITS`).
+    #[inline(always)]
+    pub fn decision_held(&mut self, ctx: &mut Ctx, ctx_idx: usize) -> u32 {
         #[cfg(feature = "profile")]
         bin_census::DECISIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("D", self);
         // BRANCHLESS bin decode (H-35, the `get_cabac_inline` shape of ffmpeg).
         // The LPS/MPS test is ~coin-flip on a well-adapted context, so a branch
         // mispredicts constantly; derive an all-ones/zero MASK and select.
-        let ctx_idx = ctx_idx & 511;
-        let s = ctx[ctx_idx] as usize;
-        let q = ((self.range >> 6) & 3) as usize;
-        // ONE early load yields the LPS range AND both context transitions --
-        // see `build_fused` for why the transitions must not be a second,
-        // mask-addressed (late) load. `(q << 8) | s` is in-bounds by type.
-        let e = FUSED[(q << 8) | s];
-        let lps = e & 0xFF;
-        // PRECONDITION: `range >= 256` on entry, so `range - lps` (lps <= 240)
-        // stays positive and the sign test is a true "offset >= range" test.
+        let ctx_idx = ctx_idx & 1023;
+        let s = ctx[ctx_idx];
+        // PRECONDITION: `range >= 256` on entry, so its scaled top bit is set.
         debug_assert!(
-            self.range >= 256,
+            self.range >> 63 == 1,
             "renorm invariant broken: range={}",
-            self.range
+            self.range >> OFF
         );
-        self.range -= lps;
-        // mask = !0 when `offset >= range` (the LPS path), else 0 -- the sign
-        // trick in 64 bits against the SCALED range (values stay below 2^51).
-        let scaled = (self.range as u64) << OFF;
-        let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        let mask = mask64 as u32;
-        // LPS: offset -= range; range = lps.  MPS: both unchanged.
-        self.low -= scaled & mask64;
-        self.range = self.range.wrapping_add(lps.wrapping_sub(self.range) & mask);
-        // Both transitions arrived with the lps load; pick by mask with a
-        // shift (mask & 8 = 8 exactly on the LPS path).
-        ctx[ctx_idx] = ((e >> (8 + (mask & 8))) & 0xFF) as u8;
+        // Both loads are early: neither address needs the compare's outcome.
+        let row = &BIN.row[s as usize];
+        let lps = (row[(self.range >> 61) as usize] as u64) << OFF;
+        let r = self.range.wrapping_sub(lps);
+        // ONE subtraction is the compare AND the LPS offset; its borrow is
+        // "offset < range", the MPS path.
+        let (d, mps) = self.low.overflowing_sub(r);
+        self.low = if mps { self.low } else { d };
+        self.range = if mps { r } else { lps };
+        ctx[ctx_idx] = row[mps as usize];
         // MPS -> s&1; LPS -> (s&1)^1.
-        let bin = (s as u32 ^ mask) & 1;
+        let bin = (s as u32 ^ mps as u32 ^ 1) & 1;
         #[cfg(feature = "profile")]
-        if self.range < 256 {
+        if self.range >> 63 == 0 {
             bin_census::RENORMS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        self.renorm(data);
+        self.renorm();
         bin
     }
 
@@ -256,38 +309,33 @@ impl Engine {
         #[cfg(feature = "profile")]
         bin_census::BYPASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("B", self);
-        self.low <<= 1;
-        self.cnt -= 1;
-        if self.cnt < REFILL_AT {
-            self.refill(data);
-        }
-        // BRANCHLESS: a bypass bin is a coin flip by definition (signs, EG
-        // suffix bits), so the `if low >= scaled` branch mispredicted ~half the
-        // time. Same sign-mask select the decision path uses.
-        let scaled = (self.range as u64) << OFF;
-        let mask = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        self.low -= scaled & mask;
-        (mask & 1) as u32
+        let bin = self.bypass_held();
+        self.top_up(data);
+        bin
+    }
+
+    /// The bypass arithmetic. `2 * offset + bit >= range` is compared BEFORE the
+    /// doubling, against half the scaled range: the offset field is already the
+    /// top nine bits, so the doubled offset would not fit. BRANCHLESS: a bypass
+    /// bin is a coin flip by definition (signs, EG suffix bits).
+    #[inline(always)]
+    fn bypass_held(&mut self) -> u32 {
+        let (d, below) = self.low.overflowing_sub(self.range >> 1);
+        let v = if below { self.low } else { d };
+        self.low = v << 1;
+        !below as u32
     }
 
     /// A bypass bin that FOLLOWS another bin of this engine with no refill in
-    /// between -- the coefficient SIGN. Every bin leaves `cnt >= REFILL_AT`
-    /// (renorm and bypass refill AFTER consuming), so one more bit cannot
-    /// exhaust the buffer, and whatever comes next is exact: a decision bin
-    /// renormalizes by at most 7 with cnt >= 7 and then refills; terminate
-    /// compares the offset field only. Saves the refill test per sign.
+    /// between -- the coefficient SIGN. The window holds `MIN_BITS` after every
+    /// refill test, so one more bit cannot exhaust it, and whatever comes next
+    /// is exact. Saves the refill test per sign.
     #[inline(always)]
     pub fn decode_bypass_sign(&mut self) -> u32 {
         #[cfg(feature = "profile")]
         bin_census::BYPASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("B", self);
-        debug_assert!(self.cnt >= 1, "sign bypass needs a buffered bit");
-        self.low <<= 1;
-        self.cnt -= 1;
-        let scaled = (self.range as u64) << OFF;
-        let mask = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        self.low -= scaled & mask;
-        (mask & 1) as u32
+        self.bypass_held()
     }
 
     /// Decodes the terminate bin (spec 9.3.3.2.4); `true` ends the slice (or
@@ -297,11 +345,12 @@ impl Engine {
         #[cfg(feature = "profile")]
         bin_census::TERMINATES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("T", self);
-        self.range -= 2;
-        if self.low >= (self.range as u64) << OFF {
+        self.range -= 2 << OFF;
+        if self.low >= self.range {
             true
         } else {
-            self.renorm(data);
+            self.renorm();
+            self.top_up(data);
             false
         }
     }
@@ -326,7 +375,7 @@ impl<'a> Cabac<'a> {
             ((init_idc + 1) as usize).min(3)
         };
         let q = qp.clamp(0, 51);
-        let mut ctx = [0u8; 512];
+        let mut ctx = [0u8; 1024];
         for (i, c) in ctx.iter_mut().take(460).enumerate() {
             let (m, n) = CTX_INIT[i][model];
             let pre = (((m as i32 * q) >> 4) + n as i32).clamp(1, 126);
@@ -342,40 +391,29 @@ impl<'a> Cabac<'a> {
             rusty_h264_common::knob("RH_CABAC_TRACE").is_some(),
             core::sync::atomic::Ordering::Relaxed,
         );
-        let mut e = Cabac {
+        Cabac {
             data,
-            eng: Engine {
-                byte_pos: start_byte,
-                low: 0,
-                cnt: 0,
-                range: 510,
-            },
+            eng: Engine::start(data, start_byte),
             ctx,
-        };
-        e.eng.refill(data);
-        // codIOffset = first 9 bits: shift them from the buffer into the
-        // offset field -- the same fused move renorm makes every bin.
-        e.eng.low <<= 9;
-        e.eng.cnt -= 9;
-        e
+        }
     }
 
     /// Engine state `(codIRange, codIOffset)` -- for bring-up verification against
     /// symbol 0 of the oracle (Brick 1.1). At slice start this is `(510, first-9-bits)`.
     pub fn dbg_state(&self) -> (u32, u32) {
-        (self.eng.range, (self.eng.low >> OFF) as u32)
+        ((self.eng.range >> OFF) as u32, (self.eng.low >> OFF) as u32)
     }
 
     /// I_PCM sample position (spec 7.3.5 + 9.3.3.2.5). The PCM marker is a
     /// terminate bin; after it decodes as 1, the flush output of the encoder is
     /// already inside the borrowed offset bits of the engine, so the raw
     /// `pcm_sample_*` bytes start at the consumed-bit position rounded up to
-    /// the next byte boundary (`pcm_alignment_zero_bit`s). `byte_pos*8 - cnt`
+    /// the next byte boundary (`pcm_alignment_zero_bit`s). `byte_pos*8 - buffered`
     /// is that consumed position (offset-field bits count as read, buffered
     /// bits do not). Valid only immediately after `decode_terminate()`
     /// returned `true` (no renormalization has run since).
     pub fn pcm_start_byte(&self) -> usize {
-        let consumed = self.eng.byte_pos as isize * 8 - self.eng.cnt as isize;
+        let consumed = self.eng.byte_pos as isize * 8 - self.eng.buffered();
         ((consumed + 7) >> 3) as usize
     }
 
@@ -383,15 +421,7 @@ impl<'a> Cabac<'a> {
     /// invoked after the I_PCM samples), KEEPING the adaptive context models --
     /// only the engine registers restart. Mirrors the tail of [`Cabac::new`].
     pub fn reinit_at(&mut self, byte: usize) {
-        self.eng = Engine {
-            byte_pos: byte,
-            low: 0,
-            cnt: 0,
-            range: 510,
-        };
-        self.eng.refill(self.data);
-        self.eng.low <<= 9;
-        self.eng.cnt -= 9;
+        self.eng = Engine::start(self.data, byte);
     }
 
     /// Split into `(data, engine copy, contexts)` for a register-resident run
@@ -445,9 +475,9 @@ impl<'a> Cabac<'a> {
 mod tests {
     use super::*;
 
-    /// Packed-form twin tables — the two-table formulation `FUSED` folded away.
-    /// Kept HERE (test-only) as the oracle that pins each `FUSED` field to the
-    /// spec tables; production reads only `FUSED`.
+    /// The range and transition tables written out one by one. Kept HERE (test-only)
+    /// as the oracle that pins every field of the combined table the decoder reads to
+    /// the spec's own tables.
     const fn build_lps_range() -> [u8; 4 * 128] {
         let mut t = [0u8; 4 * 128];
         let mut q = 0;
@@ -683,8 +713,23 @@ mod tests {
         assert_eq!(dec.ctx[0] >> 1, 46, "state");
         assert_eq!(dec.ctx[0] & 1, 0, "mps");
         // Engine init: range 510, offset = first 9 bits of 0xFFFF = 0x1FF.
-        assert_eq!(dec.eng.range, 510);
-        assert_eq!(dec.dbg_state().1, 0x1FF);
+        assert_eq!(dec.dbg_state(), (510, 0x1FF));
+        // Nine of the first 32 bits are in the offset field, 23 are buffered.
+        assert_eq!(dec.eng.buffered(), MIN_BITS as isize);
+    }
+
+    /// The row table against the spec-derived twins, every state and quartile.
+    #[test]
+    fn row_table_matches_twins() {
+        for s in 0usize..128 {
+            for q in 0usize..4 {
+                let r = ((256 + 64 * q) as u64) << OFF;
+                let l = BIN.row[s][(r >> 61) as usize];
+                assert_eq!(l, LPS_RANGE[q * 128 + s], "s={s} q={q}");
+            }
+            assert_eq!(BIN.row[s][0], TRANS[128 + s], "lps s={s}");
+            assert_eq!(BIN.row[s][1], TRANS[s], "mps s={s}");
+        }
     }
 
     /// H-35 oracle: for EVERY packed state and range quartile, the packed tables

@@ -2142,36 +2142,38 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
     // non-negative terms, so the full sum would be >= that partial sum >= bound;
     // every caller only asks `c < bc` of a candidate that could not reach the
     // bound, so the argmin, and every `best` update along the way, are unchanged.
+    let nx = (16..w - 16).step_by(8).count();
+    let ny = (16..h - 16).step_by(8).count();
+    // First sample of the grid in a plane shifted by (dx, dy).
+    let at = |dx: isize, dy: isize| ((16 + dy) * w as isize + 16 + dx) as usize;
     let sad = |cur: &[u8], rf: &[u8], dx: isize, dy: isize, bound: u64| -> u64 {
-        let mut s = 0u64;
-        let mut y = 16;
-        while y < h - 16 {
-            let cbase = (y * w) as isize;
-            let rbase = ((y as isize + dy) * w as isize) + dx;
-            let mut x = 16isize;
-            while x < (w - 16) as isize {
-                let c = cur[(cbase + x) as usize] as i32;
-                let r = rf[(rbase + x) as usize] as i32;
-                s += (c - r).unsigned_abs() as u64;
-                x += 8;
-            }
-            if s >= bound {
-                return u64::MAX;
-            }
-            y += 8;
-        }
-        s
+        signals::sad_step8(&cur[at(0, 0)..], &rf[at(dx, dy)..], w, nx, ny, bound)
     };
     // Coarse global ME: ±12 step 4, then refine ±3 step 1.
-    let global_me = |cur: &[u8], rf: &[u8]| -> (isize, isize) {
+    let mut coarse = signals::CoarseMe::default();
+    let mut grid = [0u32; 49];
+    let mut global_me = |cur: &[u8], rf: &[u8]| -> (isize, isize) {
         let (mut best, mut bc) = ((0isize, 0isize), u64::MAX);
+        // Every coarse shift is a multiple of four samples of a grid eight apart, so
+        // the 49 candidates read only two column phases and two row phases of the
+        // reference: pack those once and a candidate is a plain packed SAD. Same
+        // sums, same scan order, same strict first minimum.
+        let fast = coarse.run(cur, rf, w, nx, ny, &mut grid);
+        if fast {
+            for (k, &c) in grid.iter().enumerate() {
+                if (c as u64) < bc {
+                    bc = c as u64;
+                    best = ((k % 7) as isize * 4 - 12, (k / 7) as isize * 4 - 12);
+                }
+            }
+        }
         // The zero shift's cost `m0` is an upper bound on the minimum, so a
         // coarse candidate whose partial sum EXCEEDS it cannot be the first
         // minimiser in scan order (cost == m0 is kept: `m0 + 1`, strict). It is
         // evaluated up front so the raster scan can prune before reaching the
         // centre, and reused when the scan gets there.
-        let m0 = sad(cur, rf, 0, 0, u64::MAX);
-        let mut dy = -12;
+        let m0 = if fast { 0 } else { sad(cur, rf, 0, 0, u64::MAX) };
+        let mut dy = if fast { 16 } else { -12 };
         while dy <= 12 {
             let mut dx = -12;
             while dx <= 12 {
@@ -2197,31 +2199,21 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
         // always did, so the search visits the same points minus the centre.
         let centre = best;
         for dy in best.1 - 3..=best.1 + 3 {
-            for dx in best.0 - 3..=best.0 + 3 {
-                if (dx, dy) == centre {
-                    continue;
-                }
-                let c = sad(cur, rf, dx, dy, bc);
-                if c < bc {
-                    bc = c;
+            // Seven adjacent columns: one pass gives them all, then the same scan
+            // in the same order picks the first strict improvement.
+            let x0 = best.0 - 3;
+            let row = signals::sad_step8_x8(&cur[at(0, 0)..], &rf[at(x0, dy)..], w, nx, ny);
+            for (k, &c) in row[..7].iter().enumerate() {
+                let dx = x0 + k as isize;
+                if (dx, dy) != centre && (c as u64) < bc {
+                    bc = c as u64;
                     best = (dx, dy);
                 }
             }
         }
         best
     };
-    let mut n_samp = 0usize;
-    {
-        let mut y = 16;
-        while y < h - 16 {
-            let mut x = 16;
-            while x < w - 16 {
-                n_samp += 1;
-                x += 8;
-            }
-            y += 8;
-        }
-    }
+    let n_samp = nx * ny;
     let step = (n / 5).max(1);
     let (mut total, mut cnt) = (0f64, 0usize);
     // `gap` frames each side (1 = adjacent, for the B/P dispatch; 2 probes how well
@@ -2231,19 +2223,14 @@ fn gop_bi_residual(frames: &[YuvFrame], w: usize, h: usize, gap: usize) -> f64 {
         let (cur, past, fut) = (&frames[d].y, &frames[d - gap].y, &frames[d + gap].y);
         let (mpx, mpy) = global_me(cur, past);
         let (mfx, mfy) = global_me(cur, fut);
-        let mut bi = 0u64;
-        let mut y = 16;
-        while y < h - 16 {
-            let mut x = 16isize;
-            while x < (w - 16) as isize {
-                let c = cur[y * w + x as usize] as i32;
-                let p = past[((y as isize + mpy) * w as isize + x + mpx) as usize] as i32;
-                let f = fut[((y as isize + mfy) * w as isize + x + mfx) as usize] as i32;
-                bi += (c - ((p + f + 1) >> 1)).unsigned_abs() as u64;
-                x += 8;
-            }
-            y += 8;
-        }
+        let bi = signals::sad_bi_step8(
+            &cur[at(0, 0)..],
+            &past[at(mpx, mpy)..],
+            &fut[at(mfx, mfy)..],
+            w,
+            nx,
+            ny,
+        );
         total += bi as f64 / n_samp as f64;
         cnt += 1;
         d += step;

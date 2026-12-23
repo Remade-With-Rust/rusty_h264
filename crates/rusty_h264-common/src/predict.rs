@@ -91,7 +91,7 @@ pub(crate) fn abl_recon() -> bool {
     }
 }
 
-pub fn chroma_qp(qp: u8) -> u8 {
+pub const fn chroma_qp(qp: u8) -> u8 {
     const QPC: [u8; 22] = [
         29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
     ];
@@ -104,7 +104,8 @@ pub fn chroma_qp(qp: u8) -> u8 {
         // per-macroblock helper carried a panic path. `.min(21)` retires it
         // exactly (the clamp is inert for every reachable input) — the same
         // move as the quantizer's `.max(1)` in the panic round.
-        QPC[((qp - 30) as usize).min(21)]
+        let i = (qp - 30) as usize;
+        QPC[if i < 21 { i } else { 21 }]
     }
 }
 
@@ -448,6 +449,73 @@ pub fn intra4x4_pred_inline(
     out
 }
 
+/// The intra 4x4 neighbour run in one 16-byte register, and the prediction from it:
+/// see `rusty_h264_accel::intra4x4`. Same samples as [`intra4x4_pred`].
+#[cfg(accel)]
+pub use rusty_h264_accel::{i4_edges, I4Add, I4Edges};
+
+/// `[l3, l3, l2, l1, l0, corner, t0 .. t7, t7, 0]` (non-accel twin).
+#[cfg(not(accel))]
+pub type I4Edges = [u8; 16];
+
+/// Builds the run from the eight samples above (`t0` in the low byte), the left
+/// column with its BOTTOM sample in the low byte, and the corner.
+#[cfg(not(accel))]
+pub fn i4_edges(top: u64, left_up: u32, corner: u8) -> I4Edges {
+    let mut e = [0u8; 16];
+    e[1..5].copy_from_slice(&left_up.to_le_bytes());
+    e[0] = e[1];
+    e[5] = corner;
+    e[6..14].copy_from_slice(&top.to_le_bytes());
+    e[14] = e[13];
+    e
+}
+
+/// What a predicted 4x4 block is completed with (non-accel twin, never consumed).
+#[cfg(not(accel))]
+#[derive(Clone, Copy)]
+pub enum I4Add<'a> {
+    None,
+    Flat(i32),
+    Scan { scan: &'a [i32; 16], ls: &'a [i32; 16], add: i32, sr: i32 },
+}
+
+/// An intra 4x4 block start to finish, straight in the picture: see
+/// `rusty_h264_accel::intra4x4_block`. `false` means nothing was done and the caller
+/// has to gather, predict and add by itself.
+#[inline(always)]
+pub fn intra4x4_block(mode: u8, plane: &mut [u8], o: usize, stride: usize, above: Option<&[u8]>, right: bool, add: I4Add) -> bool {
+    #[cfg(accel)]
+    if !abl_intra() && !abl_recon() {
+        let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
+        return rusty_h264_accel::intra4x4_block(mode, plane, o, stride, above, right, add);
+    }
+    let _ = (mode, plane, o, stride, above, right, add);
+    false
+}
+
+/// [`intra4x4_pred`] from an [`I4Edges`] run.
+#[inline(always)]
+pub fn intra4x4_pred_edges(mode: u8, avail_top: bool, avail_left: bool, e: &I4Edges) -> [u8; 16] {
+    #[cfg(accel)]
+    {
+        if abl_intra() {
+            return [128; 16];
+        }
+        let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
+        rusty_h264_accel::intra4x4(mode, avail_top as usize | (avail_left as usize) << 1, e)
+    }
+    #[cfg(not(accel))]
+    {
+        let (mut top, mut left) = ([0u8; 8], [0u8; 4]);
+        top.copy_from_slice(&e[6..14]);
+        for (y, l) in left.iter_mut().enumerate() {
+            *l = e[4 - y];
+        }
+        intra4x4_pred_inline(mode, avail_top, avail_left, &top, &left, e[5])
+    }
+}
+
 /// Intra chroma 8×8 DC prediction (spec §8.3.4): the 8×8 is split into four 4×4
 /// regions, each predicted from its available neighbor run. Returns the 64
 /// predicted samples in raster order. `top`/`left` are the 8 neighbor samples.
@@ -777,6 +845,114 @@ pub fn reconstruct_4x4_dc_into(
     }
 }
 
+// ---- the same residuals onto a prediction that is already in the picture ----
+
+/// Row windows of an `N * N` block in a plane, for the scalar arms below.
+#[cfg(not(accel))]
+fn add_in_place<const N: usize>(rec: &mut [u8], off: usize, stride: usize, res: impl Fn(usize, usize) -> i32) {
+    for r in 0..N {
+        for (c, o) in rec[off + r * stride..][..N].iter_mut().enumerate() {
+            *o = clip_u8(*o as i32 + res(r, c));
+        }
+    }
+}
+
+/// [`reconstruct_4x4_scan_into`] with the prediction in `rec` itself, and with the
+/// factors of `q` in SCAN order ([`crate::transform::DequantQp::in_scan_order`]).
+#[inline]
+pub fn add_4x4_scan_at<const AC: bool>(
+    scan: &[i32; 16],
+    q: &crate::transform::DequantQp,
+    dc: i32,
+    rec: &mut [u8],
+    off: usize,
+    stride: usize,
+) {
+    if abl_recon() {
+        return;
+    }
+    let _g = crate::prof::scope(crate::prof::Stage::Reconstruct);
+    #[cfg(accel)]
+    rusty_h264_accel::idct4x4_deq_add_at::<AC>(scan, &q.ls, q.add, q.sr, dc, rec, off, stride);
+    #[cfg(not(accel))]
+    {
+        let first = AC as usize;
+        let mut lv = [0i32; 16];
+        for ((o, &level), &l) in lv.iter_mut().zip(scan).zip(&q.ls[first..]) {
+            *o = level.wrapping_mul(l).wrapping_add(q.add) >> q.sr;
+        }
+        let deq = if AC {
+            let mut d = [0i32; 16];
+            crate::cavlc::un_scan_4x4_ac_into(&lv[..15], &mut d);
+            d[0] = dc;
+            d
+        } else {
+            crate::cavlc::un_scan_4x4_dcac(&lv)
+        };
+        let res = crate::transform::inverse_core(&deq);
+        add_in_place::<4>(rec, off, stride, |r, c| res[r * 4 + c]);
+    }
+}
+
+/// `N` samples of one column of a plane, top to bottom, from `off`.
+#[inline(always)]
+pub fn column<const N: usize>(plane: &[u8], off: usize, stride: usize) -> [u8; N] {
+    #[cfg(accel)]
+    return rusty_h264_accel::column(plane, off, stride);
+    #[cfg(not(accel))]
+    core::array::from_fn(|r| plane[off + r * stride])
+}
+
+/// Stores a packed `N * N` block, a whole prediction for instance, at `off`.
+#[inline(always)]
+pub fn put_block<const N: usize>(src: &[u8], plane: &mut [u8], off: usize, stride: usize) {
+    #[cfg(accel)]
+    rusty_h264_accel::put_block::<N>(src, plane, off, stride);
+    #[cfg(not(accel))]
+    for (r, row) in src.chunks_exact(N).take(N).enumerate() {
+        plane[off + r * stride..][..N].copy_from_slice(row);
+    }
+}
+
+/// [`reconstruct_4x4_dc_into`] with the prediction in `rec` itself.
+#[inline]
+pub fn add_4x4_dc_at(rval: i32, rec: &mut [u8], off: usize, stride: usize) {
+    if abl_recon() {
+        return;
+    }
+    let _g = crate::prof::scope(crate::prof::Stage::Reconstruct);
+    #[cfg(accel)]
+    rusty_h264_accel::flat_add_4x4_at(rval, rec, off, stride);
+    #[cfg(not(accel))]
+    add_in_place::<4>(rec, off, stride, |_, _| rval);
+}
+
+/// Four DC-only 4x4 residuals of an 8x8 block, `rval` in raster order.
+#[inline]
+pub fn add_8x8_dc4_at(rval: [i32; 4], rec: &mut [u8], off: usize, stride: usize) {
+    if abl_recon() {
+        return;
+    }
+    let _g = crate::prof::scope(crate::prof::Stage::Reconstruct);
+    #[cfg(accel)]
+    rusty_h264_accel::flat_add_8x8_at(rval, rec, off, stride);
+    #[cfg(not(accel))]
+    add_in_place::<8>(rec, off, stride, |r, c| rval[(r >> 2) * 2 + (c >> 2)]);
+}
+
+/// [`reconstruct_8x8_into`] with the prediction in `rec` itself.
+#[inline]
+pub fn add_8x8_at(deq: &[i32; 64], rec: &mut [u8], off: usize, stride: usize) {
+    let _g = crate::prof::scope(crate::prof::Stage::Reconstruct);
+    #[cfg(accel)]
+    rusty_h264_accel::idct8x8_add_at(deq, rec, off, stride);
+    #[cfg(not(accel))]
+    {
+        let res = crate::transform::inverse_core_8x8(deq);
+        add_in_place::<8>(rec, off, stride, |r, c| res[r * 8 + c]);
+    }
+}
+
 /// Add+clip tail of [`reconstruct_4x4_into`] for a residual that was ALREADY
 /// inverse-transformed: the per-block half of a BATCHED IDCT. The decoder's
 /// recon drivers collect the dequantised blocks of a macroblock, run
@@ -1023,6 +1199,160 @@ pub fn intra8x8_pred(
     out
 }
 
+/// ALL NINE Intra_4x4 predictions of one block, `out[mode]` equal to
+/// [`intra4x4_pred`]`(mode, ..)` for every mode whose neighbours are available
+/// (the others get defined but meaningless samples): the encoder's mode search.
+#[inline]
+pub fn intra4x4_pred_all(
+    avail_top: bool,
+    avail_left: bool,
+    top: &[u8; 8],
+    left: &[u8; 4],
+    corner: u8,
+) -> [[u8; 16]; 9] {
+    if abl_intra() {
+        return [[128; 16]; 9];
+    }
+    let mut out = [[0u8; 16]; 9];
+    #[cfg(accel)]
+    {
+        let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
+        let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
+        let (ts, ls) = (sum(&top[..4]), sum(left));
+        let dc = match (avail_top, avail_left) {
+            (true, true) => (ts + ls + 4) >> 3,
+            (true, false) => (ts + 2) >> 2,
+            (false, true) => (ls + 2) >> 2,
+            (false, false) => 128,
+        };
+        if rusty_h264_accel::intra4x4_pred_all(top, left, corner, dc as u8, &mut out) {
+            return out;
+        }
+    }
+    for (m, p) in out.iter_mut().enumerate() {
+        *p = intra4x4_pred(m as u8, avail_top, avail_left, top, left, corner);
+    }
+    out
+}
+
+/// ALL NINE Intra_8x8 predictions of one block, `out[mode]` equal to
+/// [`intra8x8_pred`]`(mode, ..)`: the encoder's mode search. The per-mode form
+/// re-filters the same 25 reference samples for every mode and then evaluates a
+/// branch per pixel; here the reference is filtered once, the two-tap and
+/// three-tap runs over it are formed once, and every row of every directional mode
+/// is an 8-byte window of one of those runs (or of an interleave of the two).
+/// Modes whose neighbours are unavailable get defined but meaningless samples.
+pub fn intra8x8_pred_all(
+    avail_top: bool,
+    avail_left: bool,
+    avail_corner: bool,
+    top: &[u8; 16],
+    left: &[u8; 8],
+    corner: u8,
+    out: &mut [[u8; 64]; 9],
+) {
+    let _g = crate::prof::scope(crate::prof::Stage::IntraPred);
+    // (a + 2b + c + 2) >> 2 over a run whose two ends are repeated once.
+    #[inline(always)]
+    fn tap3(x: &[u16; 27]) -> [u16; 25] {
+        core::array::from_fn(|i| (x[i] + 2 * x[i + 1] + x[i + 2] + 2) >> 2)
+    }
+    // One run through the corner: l7..l0, corner, t0..t15.
+    #[inline(always)]
+    fn ends(run: &[u16; 25]) -> [u16; 27] {
+        let mut x = [0u16; 27];
+        x[1..26].copy_from_slice(run);
+        x[0] = run[0];
+        x[26] = run[24];
+        x
+    }
+    let mut raw = [0u16; 25];
+    for k in 0..8 {
+        raw[7 - k] = left[k] as u16;
+    }
+    raw[8] = corner as u16;
+    for k in 0..16 {
+        raw[9 + k] = top[k] as u16;
+    }
+    // Reference filter (8.3.2.2.1): indices l_k = 7 - k, corner = 8, t_k = 9 + k.
+    let mut r = tap3(&ends(&raw));
+    if !avail_corner {
+        r[7] = (3 * raw[7] + raw[6] + 2) >> 2;
+        r[9] = (3 * raw[9] + raw[10] + 2) >> 2;
+        r[8] = raw[8];
+    } else if !(avail_top && avail_left) {
+        r[8] = if avail_top {
+            (3 * raw[8] + raw[9] + 2) >> 2
+        } else if avail_left {
+            (3 * raw[8] + raw[7] + 2) >> 2
+        } else {
+            raw[8]
+        };
+    }
+    // f3[i]: three-tap centred on r[i]; f2[i]: average of r[i], r[i + 1].
+    let f3w = tap3(&ends(&r));
+    let f3: [u8; 25] = core::array::from_fn(|i| f3w[i] as u8);
+    let f2: [u8; 24] = core::array::from_fn(|i| ((r[i] + r[i + 1] + 1) >> 1) as u8);
+    let rb: [u8; 25] = core::array::from_fn(|i| r[i] as u8);
+
+    #[inline(always)]
+    fn row(p: &mut [u8; 64], y: usize, run: &[u8], at: usize) {
+        p[y * 8..y * 8 + 8].copy_from_slice(&run[at..at + 8]);
+    }
+    let dc = {
+        let sl: u16 = r[..8].iter().sum();
+        let st: u16 = r[9..17].iter().sum();
+        if avail_top && avail_left {
+            (st + sl + 8) >> 4
+        } else if avail_top {
+            (st + 4) >> 3
+        } else if avail_left {
+            (sl + 4) >> 3
+        } else {
+            128
+        }
+    };
+    out[2] = [dc as u8; 64];
+    // Vertical-right: even and odd rows slide over two runs whose first three
+    // entries are the samples below the diagonal.
+    let mut ve = [0u8; 11];
+    let mut vo = [0u8; 11];
+    for i in 0..3 {
+        ve[i] = f3[3 + 2 * i];
+        vo[i] = f3[2 + 2 * i];
+    }
+    ve[3..].copy_from_slice(&f2[8..16]);
+    vo[3..].copy_from_slice(&f3[8..16]);
+    // Horizontal-down and horizontal-up: the runs interleaved, two entries a row.
+    let mut hd = [0u8; 22];
+    let mut hu = [rb[0]; 22];
+    for i in 0..8 {
+        hd[2 * i] = f2[i];
+        hd[2 * i + 1] = f3[i + 1];
+    }
+    hd[16..].copy_from_slice(&f3[9..15]);
+    for i in 0..7 {
+        hu[2 * i] = f2[6 - i];
+        hu[2 * i + 1] = f3[6 - i];
+    }
+    for y in 0..8 {
+        let j = y >> 1;
+        row(&mut out[0], y, &rb, 9);
+        out[1][y * 8..y * 8 + 8].fill(rb[7 - y]);
+        row(&mut out[3], y, &f3, 10 + y);
+        row(&mut out[4], y, &f3, 8 - y);
+        row(&mut out[6], y, &hd, 14 - 2 * y);
+        row(&mut out[8], y, &hu, 2 * y);
+        if y % 2 == 0 {
+            row(&mut out[5], y, &ve, 3 - j);
+            row(&mut out[7], y, &f2, 9 + j);
+        } else {
+            row(&mut out[5], y, &vo, 3 - j);
+            row(&mut out[7], y, &f3, 10 + j);
+        }
+    }
+}
+
 /// Reconstructs an 8×8 block: inverse-transform the dequantized coefficients,
 /// add the prediction, clip. (The 8×8 inverse transform lives in `transform`.)
 pub fn add_residual_8x8(res: &[i32; 64], pred: &[i32; 64]) -> [u8; 64] {
@@ -1082,6 +1412,68 @@ mod reconstruct_8x8_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Intra_4x4 nine-at-once form against the per-mode one, over every mode
+    /// whose neighbours exist.
+    #[test]
+    fn intra4x4_all_modes_match_the_per_mode_form() {
+        let mut s = 11u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 11) as u8
+        };
+        let iters = if cfg!(miri) { 4 } else { 4000 };
+        for i in 0..iters {
+            let hard = i % 3 == 0;
+            let mut px = || if hard { (next() & 1) * 255 } else { next() };
+            let top: [u8; 8] = core::array::from_fn(|_| px());
+            let left: [u8; 4] = core::array::from_fn(|_| px());
+            let corner = px();
+            for (t, l) in [(true, true), (true, false), (false, true), (false, false)] {
+                let all = intra4x4_pred_all(t, l, &top, &left, corner);
+                for m in 0..9u8 {
+                    let usable = match m {
+                        0 | 3 | 7 => t,
+                        1 | 8 => l,
+                        2 => true,
+                        _ => t && l,
+                    };
+                    if usable {
+                        let one = intra4x4_pred(m, t, l, &top, &left, corner);
+                        assert_eq!(all[m as usize], one, "mode {m} top {t} left {l}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The nine-at-once form against the per-mode one, for every availability
+    /// combination and every mode, on random and extreme references.
+    #[test]
+    fn intra8x8_all_modes_match_the_per_mode_form() {
+        let mut s = 7u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 11) as u8
+        };
+        let iters = if cfg!(miri) { 4 } else { 600 };
+        for i in 0..iters {
+            let hard = i % 3 == 0;
+            let mut px = || if hard { (next() & 1) * 255 } else { next() };
+            let top: [u8; 16] = core::array::from_fn(|_| px());
+            let left: [u8; 8] = core::array::from_fn(|_| px());
+            let corner = px();
+            for a in 0..8u8 {
+                let (t, l, c) = (a & 1 != 0, a & 2 != 0, a & 4 != 0);
+                let mut all = [[0u8; 64]; 9];
+                intra8x8_pred_all(t, l, c, &top, &left, corner, &mut all);
+                for m in 0..9u8 {
+                    let one = intra8x8_pred(m, t, l, c, &top, &left, corner);
+                    assert_eq!(all[m as usize], one, "mode {m} avail {a:03b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn intra8x8_dc_no_neighbors_is_128() {
@@ -1161,6 +1553,36 @@ mod tests {
         let p = intra4x4_pred(1, false, true, &[0; 8], &left, 0);
         for y in 0..4 {
             assert!(p[y * 4..y * 4 + 4].iter().all(|&v| v == left[y]));
+        }
+    }
+
+    /// The one-register form against the spec-formula form: every mode, every
+    /// availability, on noise and on extremes.
+    #[test]
+    fn intra4x4_edges_match_spec_form() {
+        let mut s = 0x2545_F491u32;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match s >> 30 {
+                0 => 0,
+                1 => 255,
+                _ => (s >> 16) as u8,
+            }
+        };
+        for _ in 0..4000 {
+            let (top, left) = ([(); 8].map(|_| next()), [(); 4].map(|_| next()));
+            let corner = next();
+            let e = i4_edges(u64::from_le_bytes(top), u32::from_be_bytes(left), corner);
+            for mode in 0..=9 {
+                for a in 0..4 {
+                    let (at, al) = (a & 1 != 0, a & 2 != 0);
+                    assert_eq!(
+                        intra4x4_pred_edges(mode, at, al, &e),
+                        intra4x4_pred(mode, at, al, &top, &left, corner),
+                        "mode {mode} top {at} left {al}"
+                    );
+                }
+            }
         }
     }
 

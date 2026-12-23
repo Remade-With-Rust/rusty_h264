@@ -32,16 +32,16 @@ use rusty_h264_common::inter::{
 #[cfg(not(accel))]
 use rusty_h264_common::predict::add_residual_4x4;
 use rusty_h264_common::predict::{
-    add_residual_8x8, chroma8x8_pred, chroma_mode_available, chroma_qp, intra4x4_pred,
-    intra8x8_pred, luma16x16_pred, reconstruct_4x4, reconstruct_4x4_into, I16Mode,
+    chroma8x8_pred, chroma_mode_available, chroma_qp, intra4x4_pred_all, intra8x8_pred_all,
+    luma16x16_pred, reconstruct_4x4, reconstruct_4x4_into, reconstruct_8x8_into, I16Mode,
     CHROMA_4X4_SCAN_XY, LUMA_4X4_SCAN_XY,
 };
 #[cfg(not(accel))]
 use rusty_h264_common::transform::inverse_dct_blocks;
 use rusty_h264_common::transform::{
-    dequantize, forward_core, forward_core_8x8, forward_dct_blocks, forward_quant_chroma_dc,
-    forward_quant_luma_dc, inverse_quant_8x8, inverse_quant_chroma_dc, inverse_quant_luma_dc,
-    quantize, quantize_8x8, satd_4x4_sum,
+    dequantize, dequantize_8x8_dq, forward_core, forward_dct_blocks, forward_quant_chroma_dc,
+    forward_quant_luma_dc, fwd_quant_8x8_flat, inverse_quant_chroma_dc, inverse_quant_luma_dc,
+    quantize, satd_4x4_sum, DQ8_FLAT,
 };
 use rusty_h264_common::{BitWriter, YuvPlanes};
 
@@ -757,6 +757,25 @@ fn mv_cost_kind(frame_smooth: bool) -> u32 {
         _ => 2, // the biased-truth table, forced
     }
 }
+
+/// The 4096-entry motion-cost table of a [`mv_cost_kind`].
+#[inline]
+fn mv_cost_table(kind: u32) -> &'static [u16; 4096] {
+    match kind {
+        1 => MV_COST_TAB
+            .get_or_init(build_mv_cost)
+            .as_slice()
+            .try_into()
+            .expect("4096-entry mv cost table"),
+        2 => MV_TRUE_BIASED
+            .get_or_init(build_true_biased)
+            .as_slice()
+            .try_into()
+            .expect("4096-entry mv cost table"),
+        _ => &MV_STEP_TAB,
+    }
+}
+
 #[inline]
 fn mv_smooth_mode() -> u32 {
     match MV_SMOOTH.load(core::sync::atomic::Ordering::Relaxed) {
@@ -2483,18 +2502,20 @@ mod source_tests {
             st ^= st << 5;
             st
         };
-        for &n in &[4usize, 15, 16, 64, 1, 7, 33] {
+        fn check<const N: usize>(next: &mut impl FnMut() -> u32) {
             for round in 0..400 {
-                let c: Vec<i32> = (0..n)
-                    .map(|_| {
-                        let r = next();
-                        if r % 4 < round % 5 { 0 } else { (r >> 8) as i32 % 40 - 20 }
-                    })
-                    .collect();
+                let c: [i32; N] = core::array::from_fn(|_| {
+                    let r = next();
+                    if r % 4 < round % 5 { 0 } else { (r >> 8) as i32 % 40 - 20 }
+                });
                 let want = c.iter().enumerate().fold(0u64, |m, (i, &v)| m | (((v != 0) as u64) << i));
-                assert_eq!(nz_mask(&c), want, "n {n} round {round}");
+                assert_eq!(nz_mask_fixed(&c), want, "n {N} round {round}");
             }
         }
+        check::<4>(&mut next);
+        check::<15>(&mut next);
+        check::<16>(&mut next);
+        check::<64>(&mut next);
     }
 
     #[test]
@@ -3732,6 +3753,162 @@ impl FrameEncoder {
         }
     }
 
+    /// [`mc_satd_hp`](Self::mc_satd_hp) for the one kind of candidate the fast
+    /// preset's evaluator declines, a fractional vector. Out of line: it is rare.
+    #[cfg(all(accel_x86, not(feature = "profile")))]
+    #[cold]
+    #[inline(never)]
+    fn mc_satd_frac(
+        &self,
+        reference: &crate::RefFrame,
+        src_row: &[u8],
+        lx: usize,
+        ly: usize,
+        rw: usize,
+        rh: usize,
+        mv: (i32, i32),
+    ) -> i64 {
+        self.mc_satd_hp(reference, None, false, false, src_row, lx, ly, rw, rh, mv)
+    }
+
+    /// The fast preset's whole [`motion_search`](Self::motion_search): seeds, snap
+    /// and the two-rung full-pel diamond, with the same candidates in the same order
+    /// under the same strict comparisons. `SAD` is `use_sad` there. Everything the
+    /// shared search re-decides per candidate (metric, planes, domain) is fixed
+    /// here, so a candidate is two compares, a kernel and a comparison. `None` (no
+    /// AVX2, or a partition below 8x8) leaves the search to the shared body.
+    #[cfg(all(accel_x86, not(feature = "profile")))]
+    #[inline(never)]
+    fn motion_search_fast<const SAD: bool>(
+        &self,
+        reference: &crate::RefFrame,
+        sy: &[u8],
+        lx: usize,
+        ly: usize,
+        rw: usize,
+        rh: usize,
+        predictors: &[(i32, i32)],
+        lambda_me: f64,
+    ) -> Option<((i32, i32), i64)> {
+        let (cw, ch) = (self.cw, self.mb_h * 16);
+        let src_row = &sy[ly * cw + lx..];
+        let mut tr = rusty_h264_accel::SatdSource::new(rw, rh);
+        if !SAD {
+            tr.load(src_row, cw);
+        }
+        let fp = rusty_h264_accel::FullPel::<SAD>::new(
+            &tr,
+            src_row,
+            cw,
+            &reference.y,
+            cw,
+            cw,
+            ch,
+            lx,
+            ly,
+            rw,
+            rh,
+        )?;
+        let mvk = mv_cost_kind(self.mv_smooth);
+        let mvtab = mv_cost_table(mvk);
+        let lam_r = if mvk != 0 {
+            lambda_me * 0.25
+        } else {
+            lambda_me
+        };
+        let center = predictors[0];
+        let bits = |d: i32| -> u32 {
+            match mvtab.get(d.unsigned_abs() as usize) {
+                Some(&b) => b as u32,
+                None if mvk != 0 => mvtab[4095] as u32,
+                None => mv_step_bits(d),
+            }
+        };
+        let rate = |mv: (i32, i32)| -> i64 {
+            (lam_r * (bits(mv.0 - center.0) + bits(mv.1 - center.1)) as f64) as i64
+        };
+        // As `cost_lt` in the shared search: exact below `lim`, else some value >= it.
+        let cost_lt = |mv: (i32, i32), lim: i64| -> i64 {
+            let dist = match fp.eval(mv) {
+                Some(d) => d as i64,
+                None if SAD => self.mc_sad(reference, sy, lx, ly, rw, rh, mv),
+                None => self.mc_satd_frac(reference, src_row, lx, ly, rw, rh, mv),
+            };
+            if dist >= lim {
+                return dist;
+            }
+            dist + rate(mv)
+        };
+        let mut best = (0, 0);
+        let mut best_c = cost_lt(best, i64::MAX);
+        for &p in predictors {
+            // The incumbent again, or the zero vector it already beat, cannot win.
+            if p == best || p == (0, 0) {
+                continue;
+            }
+            let c = cost_lt(p, best_c);
+            if c < best_c {
+                best_c = c;
+                best = p;
+            }
+        }
+        let (seed_mv, seed_c) = (best, best_c);
+        if self.me_snap && (best.0 | best.1) & 3 != 0 {
+            best = (
+                (best.0 + 2).div_euclid(4) * 4,
+                (best.1 + 2).div_euclid(4) * 4,
+            );
+            best_c = cost_lt(best, i64::MAX);
+        }
+        for step in [16, 4] {
+            let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+            loop {
+                let mut improved = false;
+                // The four points around the centre share one pass over the source
+                // block. The walk moves on the FIRST improvement, so the batch is good
+                // up to and including that one; the points after it lie around the new
+                // centre and are priced one by one. A pass whose four points have all
+                // reached the incumbent's cost by half the block stops there.
+                let mut rest = 0;
+                if let Some(d) = fp.ring(best, step, best_c.min(u32::MAX as i64) as u32) {
+                    rest = 4;
+                    for (i, (&(dx, dy), &d)) in ring.iter().zip(&d).enumerate() {
+                        if d as i64 >= best_c {
+                            continue;
+                        }
+                        let c = (best.0 + dx, best.1 + dy);
+                        let cc = d as i64 + rate(c);
+                        if cc < best_c {
+                            best_c = cc;
+                            best = c;
+                            improved = true;
+                            // The point opposite the step just taken is the old
+                            // centre, which has already lost.
+                            rest = (i + 2) & !1;
+                            break;
+                        }
+                    }
+                }
+                for &(dx, dy) in &ring[rest..] {
+                    let c = (best.0 + dx, best.1 + dy);
+                    let cc = cost_lt(c, best_c);
+                    if cc < best_c {
+                        best_c = cc;
+                        best = c;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        if self.me_snap && seed_c < best_c {
+            return Some((seed_mv, seed_c));
+        }
+        Some((best, best_c))
+    }
+
     /// Rate-aware motion search for a luma region: full-pel diamond + half/
     /// quarter-pel refinement minimizing `J = SATD + λ·bits(mvd)`, where the
     /// motion cost is measured against `predictors[0]` (the MV predictor the
@@ -3745,6 +3922,7 @@ impl FrameEncoder {
     /// exhaustive +-24 full-pel search refined by the identical sub-pel pass, so a
     /// gap is attributable to the SEARCH, not to the cost function or precision.
     /// [n, sum(our cost), sum(oracle cost), blocks where oracle won, cost() evals]
+    #[inline(always)]
     fn motion_search(
         &self,
         reference: &crate::RefFrame,
@@ -3758,6 +3936,42 @@ impl FrameEncoder {
         // Some(mv) => skip the full-pel search entirely and refine THIS vector. The
         // starting COST is recomputed here rather than passed in, so the baseline the
         // refinement must beat is priced by the same closure as every candidate.
+        start: Option<(i32, i32)>,
+    ) -> ((i32, i32), i64) {
+        // The fast preset has its own body; the census build keeps this one, whose
+        // instruments count its candidates.
+        #[cfg(all(accel_x86, not(feature = "profile")))]
+        if self.fast && start.is_none() && !self.subpel_force && !me_oracle_on() {
+            let r = if self.mb_use_satd {
+                self.motion_search_fast::<false>(
+                    reference, sy, lx, ly, rw, rh, predictors, lambda_me,
+                )
+            } else {
+                self.motion_search_fast::<true>(
+                    reference, sy, lx, ly, rw, rh, predictors, lambda_me,
+                )
+            };
+            if let Some(r) = r {
+                return r;
+            }
+        }
+        self.motion_search_full(
+            reference, sy, lx, ly, rw, rh, predictors, lambda_me, start,
+        )
+    }
+
+    /// The shared body of [`motion_search`](Self::motion_search).
+    #[inline(never)]
+    fn motion_search_full(
+        &self,
+        reference: &crate::RefFrame,
+        sy: &[u8],
+        lx: usize,
+        ly: usize,
+        rw: usize,
+        rh: usize,
+        predictors: &[(i32, i32)],
+        lambda_me: f64,
         start: Option<(i32, i32)>,
     ) -> ((i32, i32), i64) {
         // Bit length of `se(d)` (Exp-Golomb), i.e. what an `mvd` component costs.
@@ -3778,19 +3992,7 @@ impl FrameEncoder {
         // depends only on |d|; pinned by `mv_step_tab_matches_closed_form`).
         // |d| >= 4096 keeps the old behaviour: the clamped entry for the two
         // smooth tables, the closed form for the step model.
-        let mvtab: &[u16; 4096] = match mvk {
-            1 => MV_COST_TAB
-                .get_or_init(build_mv_cost)
-                .as_slice()
-                .try_into()
-                .expect("4096-entry mv cost table"),
-            2 => MV_TRUE_BIASED
-                .get_or_init(build_true_biased)
-                .as_slice()
-                .try_into()
-                .expect("4096-entry mv cost table"),
-            _ => &MV_STEP_TAB,
-        };
+        let mvtab = mv_cost_table(mvk);
         let mvbits = |d: i32| -> u32 {
             let a = d.unsigned_abs();
             if a < 4096 {
@@ -3849,12 +4051,19 @@ impl FrameEncoder {
         // ~23 ns/eval dispatch chain). Values are exactly the safe path's, so a
         // candidate served here cannot change the bitstream; out-of-window
         // candidates fall back to `mc_satd_hp` (equal values there too).
+        // `tr` is the source's share of the SATD transform, done once here for every
+        // kernel of the search.
+        #[cfg(accel)]
+        let mut tr = rusty_h264_accel::SatdSource::new(rw, rh);
+        #[cfg(accel_x86)]
+        if hp.is_some() {
+            tr.load(src_row, cw);
+        }
         #[cfg(accel_x86)]
         let mectx = if !use_sad && mectx_enabled() {
             hp.and_then(|p| {
                 rusty_h264_accel::MeCtx::new(
-                    src_row, cw, &p.f, &p.h, &p.v, &p.c, p.stride, p.pad, p.pw, p.ph, lx, ly, rw,
-                    rh,
+                    &tr, &p.f, &p.h, &p.v, &p.c, p.stride, p.pad, p.pw, p.ph, lx, ly,
                 )
             })
         } else {
@@ -3869,8 +4078,13 @@ impl FrameEncoder {
         } else {
             lambda_me
         };
-        let cost = |mv: (i32, i32)| -> i64 {
-            let rate = mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
+        // V3: `cost_lt(mv, lim)` is the cost of `mv` when that is below `lim`, and
+        // otherwise only SOME value >= `lim`. The rate is never negative, so a
+        // distortion that already reaches `lim` settles the comparison: the two
+        // table loads, the product and its conversion are skipped for the great
+        // majority of candidates. Callers either only test `< lim`, or keep the
+        // value to test it against a limit that has since fallen.
+        let cost_lt = |mv: (i32, i32), lim: i64| -> i64 {
             // Fast preset: SAD (psadbw — asm kernel on `--features asm`, else auto-vec)
             // — far cheaper than SATD, the single biggest reason x264 fast out-runs us.
             let dist = if use_sad {
@@ -3889,20 +4103,29 @@ impl FrameEncoder {
                     self.mc_satd_hp(reference, hp, hr_on, sa_on, src_row, lx, ly, rw, rh, mv)
                 }
             };
+            if dist >= lim {
+                return dist;
+            }
+            let rate = mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
             dist + (lam_r * rate as f64) as i64
         };
+        let cost = |mv: (i32, i32)| cost_lt(mv, i64::MAX);
         // B2's full-pel-phase cost: SAD distortion, λ scaled to the SAD domain
         // (`RFF_ME_SADL`, hoisted). Falls through to `cost` (SATD) whenever B2 is
         // off, so every pre-B2 path is untouched.
         let lam_fp = lambda_me * if sadfp { me_sadfp_lambda() } else { 1.0 };
-        let cost_fp = |mv: (i32, i32)| -> i64 {
+        let cost_fp_lt = |mv: (i32, i32), lim: i64| -> i64 {
             if !sadfp {
-                return cost(mv);
+                return cost_lt(mv, lim);
+            }
+            let dist = self.mc_sad_hp(reference, hp, hr_on, src_row, lx, ly, rw, rh, mv);
+            if dist >= lim {
+                return dist;
             }
             let rate = mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-            self.mc_sad_hp(reference, hp, hr_on, src_row, lx, ly, rw, rh, mv)
-                + (lam_fp * rate as f64) as i64
+            dist + (lam_fp * rate as f64) as i64
         };
+        let cost_fp = |mv: (i32, i32)| cost_fp_lt(mv, i64::MAX);
         // Seed from (0,0) and each predictor; keep the cheapest.
         let refine_only = start.is_some();
         let (mut best, mut best_c) = match start {
@@ -3911,7 +4134,7 @@ impl FrameEncoder {
                 let mut b = (0, 0);
                 let mut bc = cost_fp(b);
                 for &p in predictors {
-                    let pc = cost_fp(p);
+                    let pc = cost_fp_lt(p, bc);
                     if pc < bc {
                         bc = pc;
                         b = p;
@@ -3983,6 +4206,45 @@ impl FrameEncoder {
             && matches!((rw, rh), (16, 16) | (16, 8) | (8, 16) | (8, 8));
         #[cfg_attr(not(accel_x86), allow(unused_variables))] // consumed by accel_x86-only blocks
         let ch_px = self.mb_h as isize * 16;
+        // The four points around a full-pel centre in one pass over the source block, in
+        // the distortion this phase prices in. It reads the PADDED full-pel plane, whose
+        // border repeats the picture's edge samples as a clamped read does, so rings that
+        // cross the picture edge are served too.
+        #[cfg(accel_x86)]
+        let (full_satd, full_sad) = {
+            let p = hp.filter(|_| !refine_only);
+            macro_rules! full {
+                ($sad:literal, $p:expr) => {
+                    $p.and_then(|p| {
+                        rusty_h264_accel::FullPel::<$sad>::new(
+                            &tr,
+                            src_row,
+                            cw,
+                            &p.f,
+                            p.stride,
+                            p.pw,
+                            p.ph,
+                            lx + p.pad,
+                            ly + p.pad,
+                            rw,
+                            rh,
+                        )
+                    })
+                };
+            }
+            (full!(false, p.filter(|_| !sadfp)), full!(true, p.filter(|_| sadfp)))
+        };
+        #[cfg(accel_x86)]
+        let ring_dist = |mv: (i32, i32), step: i32, lim: i64| -> Option<[u32; 4]> {
+            let lim = lim.clamp(0, u32::MAX as i64) as u32;
+            match &full_satd {
+                Some(f) => f.ring(mv, step, lim),
+                None => full_sad.as_ref()?.ring(mv, step, lim),
+            }
+        };
+        // What `cost_fp_lt` multiplies the rate by.
+        #[cfg(accel_x86)]
+        let lam_ring = if sadfp { lam_fp } else { lam_r };
         // `_si` is the rung's index for the `profile` census (diastats::ev/imp).
         #[allow(clippy::unused_enumerate_index)] // index read only under `profile`
         for (_si, &step) in steps.iter().enumerate() {
@@ -4003,36 +4265,26 @@ impl FrameEncoder {
                         && bx + s + rw as isize <= cw as isize
                         && by + s + rh as isize <= ch_px
                     {
-                        let offs = [
-                            (by * cw as isize + bx + s) as usize,
-                            (by * cw as isize + bx - s) as usize,
-                            ((by + s) * cw as isize + bx) as usize,
-                            ((by - s) * cw as isize + bx) as usize,
-                        ];
-                        // 16-wide shapes go through the batch kernel; 8-wide ones
-                        // measured SLOWER batched than the per-candidate Wels asm
-                        // (H-8 speed gate), so they evaluate individually inside the
-                        // SAME argmin — identical values, identical comparisons,
-                        // identical bitstream.
-                        let batch = if rw != 16 {
-                            None
-                        } else if sadfp {
-                            rusty_h264_accel::sad_x4(src_row, cw, &reference.y, offs, cw, rw, rh)
-                        } else {
-                            rusty_h264_accel::satd_x4(src_row, cw, &reference.y, offs, cw, rw, rh)
-                        };
+                        // Every shape is batched. (8-wide ones once measured slower
+                        // batched than one by one, with a kernel that left half of each
+                        // register empty; this one fills it.) The 16-wide shapes price
+                        // the rate with `lam_fp`, the others with `cost_fp_lt`'s factor,
+                        // as they did when they were evaluated by it.
+                        let batch = ring_dist(best, step, best_c);
+                        let lam = if rw == 16 { lam_fp } else { lam_ring };
                         {
                             let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
                             let (mut bi, mut bc) = (usize::MAX, best_c);
                             for (i, &(dx, dy)) in ring.iter().enumerate() {
                                 let mv = (best.0 + dx, best.1 + dy);
                                 let cc = match batch {
+                                    Some(sads) if sads[i] as i64 >= bc => sads[i] as i64,
                                     Some(sads) => {
                                         let rate =
                                             mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        sads[i] as i64 + (lam_fp * rate as f64) as i64
+                                        sads[i] as i64 + (lam * rate as f64) as i64
                                     }
-                                    None => cost_fp(mv),
+                                    None => cost_fp_lt(mv, bc),
                                 };
                                 #[cfg(feature = "profile")]
                                 diastats::ev(_si);
@@ -4053,9 +4305,38 @@ impl FrameEncoder {
                     }
                 }
                 let mut improved = false;
-                for &(dx, dy) in &[(step, 0), (-step, 0), (0, step), (0, -step)] {
+                let ring = [(step, 0), (-step, 0), (0, step), (0, -step)];
+                #[cfg_attr(not(accel_x86), allow(unused_mut))]
+                let mut from = 0;
+                // This walk moves its centre at the first improvement. A batch around the
+                // current one settles every point up to and including that improvement;
+                // the points after it are measured from the new centre, below.
+                #[cfg(accel_x86)]
+                if let Some(d) = ring_dist(best, step, best_c) {
+                    from = 4;
+                    for (i, &(dx, dy)) in ring.iter().enumerate() {
+                        #[cfg(feature = "profile")]
+                        diastats::ev(_si);
+                        if d[i] as i64 >= best_c {
+                            continue;
+                        }
+                        let c = (best.0 + dx, best.1 + dy);
+                        let rate = mvbits(c.0 - center.0) + mvbits(c.1 - center.1);
+                        let cc = d[i] as i64 + (lam_ring * rate as f64) as i64;
+                        if cc < best_c {
+                            best_c = cc;
+                            best = c;
+                            improved = true;
+                            from = i + 1;
+                            #[cfg(feature = "profile")]
+                            diastats::imp(_si);
+                            break;
+                        }
+                    }
+                }
+                for &(dx, dy) in &ring[from..] {
                     let c = (best.0 + dx, best.1 + dy);
-                    let cc = cost_fp(c);
+                    let cc = cost_fp_lt(c, best_c);
                     #[cfg(feature = "profile")]
                     diastats::ev(_si);
                     if cc < best_c {
@@ -4173,17 +4454,37 @@ impl FrameEncoder {
                 // `satd_px(src, frame block)` (MeCtx reads the same samples from
                 // the padded `f` plane; `mc_satd_hp` calls `satd_px` itself), so
                 // the batched value is `cost()`'s value, in the same visit order.
-                let batched = cfg!(accel)
+                //
+                // A window that leaves the picture but not the PADDED full-pel plane is
+                // read there: the border repeats the edge samples, which is what a
+                // clamped read returns, so those points have `cost()`'s values too.
+                // `win`: the plane, its stride, the window's top-left sample in it, and
+                // whether the window is interior to the picture.
+                let win: Option<(&[u8], usize, usize, usize, bool)> = if cfg!(accel)
                     && matches!((rw, rh), (16, 16) | (16, 8) | (8, 16) | (8, 8))
                     && (0..=32).contains(&r)
-                    && {
-                        let (icdx, icdy) = (cx >> 2, cy >> 2);
-                        lx as i32 + icdx >= r
-                            && lx as i32 + icdx + r + rw as i32 <= cw as i32
-                            && ly as i32 + icdy >= r
-                            && ly as i32 + icdy + r + rh as i32 <= (self.mb_h * 16) as i32
-                            && me_batch_enabled()
+                    && me_batch_enabled()
+                {
+                    let (x, y) = (lx as i32 + (cx >> 2) - r, ly as i32 + (cy >> 2) - r);
+                    let fits = |pad: usize, w: usize, h: usize| {
+                        let (x, y) = (x + pad as i32, y + pad as i32);
+                        (x >= 0
+                            && y >= 0
+                            && x + 2 * r + rw as i32 <= w as i32
+                            && y + 2 * r + rh as i32 <= h as i32)
+                            .then_some((x as usize, y as usize))
                     };
+                    if let Some((x, y)) = fits(0, cw, self.mb_h * 16) {
+                        Some((&reference.y, cw, x, y, true))
+                    } else {
+                        hp.and_then(|p| {
+                            let (x, y) = fits(p.pad, p.pw, p.ph)?;
+                            Some((&p.f[..], p.stride, x, y, false))
+                        })
+                    }
+                } else {
+                    None
+                };
                 // V7 brick 2: the per-point RATE is separable and its pricing has few
                 // distinct values. `mvbits(mv.0 - c.0)` depends only on the column and
                 // `mvbits(mv.1 - c.1)` only on the row, so each axis is evaluated
@@ -4193,16 +4494,11 @@ impl FrameEncoder {
                 // each distinct sum in [kmin, kmax] (a handful of values: mvbits steps
                 // at powers of two). Same values, same visit order, same `<`.
                 #[cfg(accel)]
-                if batched {
-                    let (icdx, icdy) = ((cx >> 2), (cy >> 2));
-                    // 16x16 keeps the historical `lambda_me` (V7-1 note); the split
-                    // shapes use `cost()`'s `lam_r`.
+                if let Some((plane, ps, x0, y0, interior)) = win {
+                    // An interior 16x16 keeps the historical `lambda_me` (V7-1 note);
+                    // everything else uses `cost()`'s `lam_r`.
                     let full16 = rw == 16 && rh == 16;
-                    let lam = if full16 || mvk == 0 {
-                        lambda_me
-                    } else {
-                        lambda_me * 0.25
-                    };
+                    let lam = if full16 && interior { lambda_me } else { lam_r };
                     let n = (r + 1) as usize; // r in 0..=32 (the `batched` guard)
                     let (mut rx, mut ry) = ([0u32; 33], [0u32; 33]);
                     for i in 0..n {
@@ -4218,33 +4514,93 @@ impl FrameEncoder {
                         xy = xy.max(ry[i]);
                     }
                     let (kmin, kmax) = (nx + ny, xx + xy);
-                    let tab = kmax - kmin < 64;
+                    // V7 brick 3: one validated grid, a row of kernel values per
+                    // call — no per-point shape match, bounds asserts or AVX2 check.
+                    // Values are exactly the per-shape wrappers' (accel oracle
+                    // test); `None` (no AVX2, non-x86) keeps the per-point path.
+                    let grid = rusty_h264_accel::SatdGrid::new(
+                        &tr, src_row, cw, plane, ps, rw, rh, x0, y0, n, 2,
+                    );
+                    // A lower bound for every point from one pass over the window
+                    // (see `GridBounds`): only a point whose bound can still win is
+                    // evaluated. `cap` is the cost of the most promising point; it is
+                    // in the grid, so nothing dearer can be the grid's minimum. The
+                    // survivors keep the scan order and the strict `<`, so the winner
+                    // is the same first minimum.
+                    //
+                    // They are queued and evaluated four at a time; an improvement inside a
+                    // batch only means the points after it need not have been in it.
+                    let mut pruned = false;
+                    if let Some(g) = grid.as_ref() {
+                        let mut lb = rusty_h264_accel::GridBounds::new(g);
+                        if g.bounds(&mut lb) {
+                            pruned = true;
+                            let rate = |i: usize, j: usize| (lam * (rx[i] + ry[j]) as f64) as i64;
+                            let price = |i: usize, j: usize| 2 * g.at(i, j) as i64 + rate(i, j);
+                            let mv = |i: usize, j: usize| {
+                                (cx + (2 * i as i32 - r) * 4, cy + (2 * j as i32 - r) * 4)
+                            };
+                            let mut queue = [(0usize, 0usize); 4];
+                            let mut queued = 0;
+                            let (i0, j0) = lb.argmin();
+                            let cap = price(i0, j0);
+                            for (j, &ryj) in ry[..n].iter().enumerate() {
+                                // The cheapest rate of the row.
+                                let rmin = (lam * (nx + ryj) as f64) as i64;
+                                let live = |best_c: i64| -> u32 {
+                                    let room = cap.min(best_c - 1) - rmin;
+                                    if room < 0 {
+                                        return 0;
+                                    }
+                                    lb.row_mask(j, (room >> 1).min(u16::MAX as i64) as u16)
+                                };
+                                let mut m = live(best_c);
+                                while m != 0 {
+                                    queue[queued & 3] = (m.trailing_zeros() as usize, j);
+                                    m &= m - 1;
+                                    queued += 1;
+                                    if queued < 4 {
+                                        continue;
+                                    }
+                                    queued = 0;
+                                    let before = best_c;
+                                    let d = g.twice_at4(queue);
+                                    for (k, &(i, j)) in queue.iter().enumerate() {
+                                        let cc = match &d {
+                                            Some(d) if d[k] as i64 >= best_c => continue,
+                                            Some(d) => d[k] as i64 + rate(i, j),
+                                            None => price(i, j),
+                                        };
+                                        if cc < best_c {
+                                            best_c = cc;
+                                            gb = mv(i, j);
+                                        }
+                                    }
+                                    if best_c < before {
+                                        m &= live(best_c);
+                                    }
+                                }
+                            }
+                            for &(i, j) in &queue[..queued & 3] {
+                                let cc = price(i, j);
+                                if cc < best_c {
+                                    best_c = cc;
+                                    gb = mv(i, j);
+                                }
+                            }
+                        }
+                    }
+                    let rest = if pruned { 0 } else { n };
+                    let tab = rest != 0 && kmax - kmin < 64;
                     let mut lr = [0i64; 64];
                     if tab {
                         for k in kmin..=kmax {
                             lr[(k - kmin) as usize] = (lam * k as f64) as i64;
                         }
                     }
-                    // V7 brick 3: one validated grid, a row of kernel values per
-                    // call — no per-point shape match, bounds asserts or AVX2 check.
-                    // Values are exactly the per-shape wrappers' (accel oracle
-                    // test); `None` (no AVX2, non-x86) keeps the per-point path.
-                    let grid = rusty_h264_accel::SatdGrid::new(
-                        src_row,
-                        cw,
-                        &reference.y,
-                        cw,
-                        rw,
-                        rh,
-                        (lx as i32 + icdx - r) as usize,
-                        (ly as i32 + icdy - r) as usize,
-                        n,
-                        2,
-                    );
                     let mut gv = [0i32; 33];
-                    for (j, &ryj) in ry[..n].iter().enumerate() {
+                    for (j, &ryj) in ry[..rest].iter().enumerate() {
                         let dy = -r + 2 * j as i32;
-                        let rby = (ly as i32 + icdy + dy) as usize;
                         if let Some(g) = grid.as_ref() {
                             g.row(j, &mut gv[..n]);
                         }
@@ -4253,12 +4609,11 @@ impl FrameEncoder {
                             let dist = if grid.is_some() {
                                 2 * gv[i] as i64
                             } else {
-                                let rbx = (lx as i32 + icdx + dx) as usize;
-                                let rb = &reference.y[rby * cw + rbx..];
+                                let rb = &plane[(y0 + 2 * j) * ps + x0 + 2 * i..];
                                 if full16 {
-                                    2 * rusty_h264_accel::satd_16x16(src_row, cw, rb, cw) as i64
+                                    2 * rusty_h264_accel::satd_16x16(src_row, cw, rb, ps) as i64
                                 } else {
-                                    satd_px(src_row, cw, rb, cw, rw, rh)
+                                    satd_px(src_row, cw, rb, ps, rw, rh)
                                 }
                             };
                             let k = rxi + ryj;
@@ -4275,12 +4630,12 @@ impl FrameEncoder {
                         }
                     }
                 }
-                if !batched {
+                if win.is_none() {
                     let mut dy = -r;
                     while dy <= r {
                         let mut dx = -r;
                         while dx <= r {
-                            let cc = cost((cx + dx * 4, cy + dy * 4));
+                            let cc = cost_lt((cx + dx * 4, cy + dy * 4), best_c);
                             if cc < best_c {
                                 best_c = cc;
                                 gb = (cx + dx * 4, cy + dy * 4);
@@ -4293,8 +4648,12 @@ impl FrameEncoder {
                 best = gb;
                 for dy in -1..=1 {
                     for dx in -1..=1 {
+                        // Under one λ the centre costs exactly `best_c`, so it cannot win.
+                        if (dx, dy) == (0, 0) && mvk == 0 {
+                            continue;
+                        }
                         let c = (best.0 + dx * 4, best.1 + dy * 4);
-                        let cc = cost(c);
+                        let cc = cost_lt(c, best_c);
                         if cc < best_c {
                             best_c = cc;
                             best = c;
@@ -4574,18 +4933,19 @@ impl FrameEncoder {
                             for i in 0..8 {
                                 let (dx, dy) = ring8[i];
                                 let mv = (best.0 + dx, best.1 + dy);
-                                let cc = match (i < 4, &ax, &di) {
-                                    (true, Some(ax), _) => {
+                                let batched = match (&ax, &di) {
+                                    (Some(ax), _) if i < 4 => Some(ax[i] as i64),
+                                    (_, Some(di)) if i >= 4 => Some(di[i - 4] as i64),
+                                    _ => None,
+                                };
+                                let cc = match batched {
+                                    Some(d) if d >= bc => d,
+                                    Some(d) => {
                                         let rate =
                                             mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        ax[i] as i64 + (lambda_me * rate as f64) as i64
+                                        d + (lambda_me * rate as f64) as i64
                                     }
-                                    (false, _, Some(di)) => {
-                                        let rate =
-                                            mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        di[i - 4] as i64 + (lambda_me * rate as f64) as i64
-                                    }
-                                    _ => cost(mv),
+                                    None => cost_lt(mv, bc),
                                 };
                                 hv_evals += 1;
                                 if cc < bc {
@@ -4671,18 +5031,19 @@ impl FrameEncoder {
                             for i in 0..8 {
                                 let (dx, dy) = ring8[i];
                                 let mv = (best.0 + dx, best.1 + dy);
-                                let cc = match (i < 4, &ax, &di) {
-                                    (true, Some(ax), _) => {
+                                let batched = match (&ax, &di) {
+                                    (Some(ax), _) if i < 4 => Some(ax[i] as i64),
+                                    (_, Some(di)) if i >= 4 => Some(di[i - 4] as i64),
+                                    _ => None,
+                                };
+                                let cc = match batched {
+                                    Some(d) if d >= bc => d,
+                                    Some(d) => {
                                         let rate =
                                             mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        ax[i] as i64 + (lambda_me * rate as f64) as i64
+                                        d + (lambda_me * rate as f64) as i64
                                     }
-                                    (false, _, Some(di)) => {
-                                        let rate =
-                                            mvbits(mv.0 - center.0) + mvbits(mv.1 - center.1);
-                                        di[i - 4] as i64 + (lambda_me * rate as f64) as i64
-                                    }
-                                    _ => cost(mv),
+                                    None => cost_lt(mv, bc),
                                 };
                                 hv_evals += 1;
                                 if cc < bc {
@@ -4723,7 +5084,7 @@ impl FrameEncoder {
                     let cc = if memo_mv[slot] == c {
                         memo_c[slot]
                     } else {
-                        let v = cost(c);
+                        let v = cost_lt(c, best_c);
                         memo_mv[slot] = c;
                         memo_c[slot] = v;
                         v
@@ -5954,20 +6315,19 @@ impl FrameEncoder {
         // ---- reconstruction (luma) ----
         #[cfg(accel)]
         if t8x8 {
-            // 8x8-transform recon is pure Rust (no asm 8x8 kernels yet); inverse of
-            // the decoder's t8x8 inter path. Same code as the scalar branch below.
-            let weight = [16i32; 64];
+            // The inverse of the decoder's t8x8 inter path.
             for b8 in 0..4usize {
                 let (b8x, b8y) = (b8 % 2, b8 / 2);
-                let res_r = inverse_quant_8x8(&q8[b8], qp, &weight);
-                let predb: [i32; 64] = core::array::from_fn(|i| {
-                    pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32
-                });
-                let recon = add_residual_8x8(&res_r, &predb);
-                for dy in 0..8 {
-                    let d = (mb_y * 16 + b8y * 8 + dy) * self.cw + mb_x * 16 + b8x * 8;
-                    self.rec_y[d..d + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
-                }
+                recon_8x8_flat(
+                    (cbp_luma >> b8 & 1 != 0).then_some(&q8[b8]),
+                    qp,
+                    &pred_y,
+                    b8y * 128 + b8x * 8,
+                    16,
+                    &mut self.rec_y,
+                    (mb_y * 16 + b8y * 8) * self.cw + mb_x * 16 + b8x * 8,
+                    self.cw,
+                );
             }
         } else {
             // Dequantize all 16 blocks into the 4-quadrant int16 layout (16-byte
@@ -6014,18 +6374,18 @@ impl FrameEncoder {
         #[cfg(not(accel))]
         if t8x8 {
             // 8x8-transform reconstruction (inverse of the decoder's t8x8 inter path).
-            let weight = [16i32; 64];
             for b8 in 0..4usize {
                 let (b8x, b8y) = (b8 % 2, b8 / 2);
-                let res_r = inverse_quant_8x8(&q8[b8], qp, &weight);
-                let predb: [i32; 64] = core::array::from_fn(|i| {
-                    pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32
-                });
-                let recon = add_residual_8x8(&res_r, &predb);
-                for dy in 0..8 {
-                    let d = (mb_y * 16 + b8y * 8 + dy) * self.cw + mb_x * 16 + b8x * 8;
-                    self.rec_y[d..d + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
-                }
+                recon_8x8_flat(
+                    (cbp_luma >> b8 & 1 != 0).then_some(&q8[b8]),
+                    qp,
+                    &pred_y,
+                    b8y * 128 + b8x * 8,
+                    16,
+                    &mut self.rec_y,
+                    (mb_y * 16 + b8y * 8) * self.cw + mb_x * 16 + b8x * 8,
+                    self.cw,
+                );
             }
         } else {
             for &(lbx, lby) in &LUMA_4X4_SCAN_XY {
@@ -8322,8 +8682,47 @@ fn satd_8x8(src: &[u8], stride: usize, x0: usize, y0: usize, pred: &[u8; 64]) ->
 }
 
 /// SATD of one 4×4 luma block against a prediction.
-fn satd_4x4(src: &[u8], stride: usize, px: usize, py: usize, pred: &[u8; 16]) -> i64 {
-    satd_px(&src[py * stride + px..], stride, pred, 4, 4, 4)
+/// SATD of one 4x4 source block (first sample `src[0]`) against all nine
+/// Intra_4x4 predictions, on one scale that only the mode search compares.
+#[inline]
+fn satd_4x4_modes(src: &[u8], stride: usize, preds: &[[u8; 16]; 9]) -> [i32; 9] {
+    #[cfg(accel)]
+    return rusty_h264_accel::satd_4x4_x9(src, stride, preds);
+    #[cfg(not(accel))]
+    core::array::from_fn(|m| satd_px(src, stride, &preds[m], 4, 4, 4) as i32)
+}
+
+/// As [`satd_4x4_modes`] for an 8x8 block, in [`satd_px`]'s units.
+#[inline]
+fn satd_8x8_modes(src: &[u8], stride: usize, preds: &[[u8; 64]; 9]) -> [i64; 9] {
+    #[cfg(accel)]
+    return rusty_h264_accel::satd_8x8_x9(src, stride, preds).map(|v| 2 * v as i64);
+    #[cfg(not(accel))]
+    core::array::from_fn(|m| satd_px(src, stride, &preds[m], 8, 8, 8))
+}
+
+/// Reconstruct one flat-scaled 8x8 luma block: prediction plus the inverse
+/// transform of `levels`, or the prediction alone for a block with none (an
+/// all-zero block transforms to zero, and the clip is then the identity).
+#[allow(clippy::too_many_arguments)]
+fn recon_8x8_flat(
+    levels: Option<&[i32; 64]>,
+    qp: u8,
+    pred: &[u8],
+    p_off: usize,
+    ps: usize,
+    rec: &mut [u8],
+    r_off: usize,
+    rs: usize,
+) {
+    if let Some(levels) = levels {
+        let deq = dequantize_8x8_dq(levels, &DQ8_FLAT[qp as usize]);
+        reconstruct_8x8_into(&deq, pred, p_off, ps, rec, r_off, rs);
+    } else {
+        for r in 0..8 {
+            rec[r_off + r * rs..][..8].copy_from_slice(&pred[p_off + r * ps..][..8]);
+        }
+    }
 }
 
 /// Whether an `Intra_4x4` mode is usable given top/left neighbor availability.
@@ -8477,10 +8876,12 @@ fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
         // predicted mode (min of left/top block modes, DC on the edge) keeps the
         // 1-bit prev_intra4x4_pred_mode signalling cheap for the common winner.
         let mut best_m = 2u8;
-        let mut best_cost = i64::MAX;
-        // E2 W16: keep the winner's prediction from the search loop; it was
-        // re-predicted below after the decision.
-        let mut best_pred = [0u8; 16];
+        let mut best_cost = i32::MAX;
+        // Every mode's prediction from ONE filtered edge, and every mode's SATD
+        // against ONE widened source block; both searches below only compare. The
+        // winner's prediction is read in place.
+        let preds = intra4x4_pred_all(avail_top, avail_left, &top, &left, corner);
+        let costs = satd_4x4_modes(&sy[py * fe.cw + px..], fe.cw, &preds);
         if fe.fast && fast_intra_enabled() {
             let lm = if bx > 0 {
                 modes_at(fe, &modes, lbx, lby, -1, 0, bx, by)
@@ -8502,34 +8903,26 @@ fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
                 }
             }
             for &m in cands.iter() {
-                if m == 255 || !i4_mode_available(m, avail_top, avail_left) {
+                if m > 8 || !i4_mode_available(m, avail_top, avail_left) {
                     continue;
                 }
-                let pred = intra4x4_pred(m, avail_top, avail_left, &top, &left, corner);
-                let cost = satd_4x4(sy, fe.cw, px, py, &pred);
+                let cost = costs[m as usize];
                 if cost < best_cost {
                     best_cost = cost;
                     best_m = m;
-                    best_pred = pred;
                 }
             }
         } else {
-            for m in 0..9u8 {
-                if !i4_mode_available(m, avail_top, avail_left) {
-                    continue;
-                }
-                let pred = intra4x4_pred(m, avail_top, avail_left, &top, &left, corner);
-                let cost = satd_4x4(sy, fe.cw, px, py, &pred);
-                if cost < best_cost {
+            for (m, &cost) in costs.iter().enumerate() {
+                if cost < best_cost && i4_mode_available(m as u8, avail_top, avail_left) {
                     best_cost = cost;
-                    best_m = m;
-                    best_pred = pred;
+                    best_m = m as u8;
                 }
             }
         }
 
         // Quantize + reconstruct with the chosen mode (the search's own winner).
-        let pred = best_pred;
+        let pred = &preds[(best_m as usize).min(8)];
         let mut predb = [0i32; 16];
         for i in 0..16 {
             predb[i] = pred[i] as i32;
@@ -8540,7 +8933,7 @@ fn plan_i4x4(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
                                                                              // temp, no separate `store` walk; abl/prof parity is inside the callee.
         reconstruct_4x4_into(
             &dequantize(&qb, qp),
-            &pred,
+            pred,
             0,
             4,
             &mut fe.rec_y,
@@ -8635,7 +9028,6 @@ fn plan_i8x8(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
     let mut q = [[0i32; 64]; 4];
     let mut cbp_luma = 0u32;
     let mut nonzero = 0i64;
-    let weight = [16i32; 64];
 
     for b8 in 0..4usize {
         let (b8x, b8y) = (b8 % 2, b8 / 2);
@@ -8653,49 +9045,44 @@ fn plan_i8x8(fe: &mut FrameEncoder, sy: &[u8], mb_x: usize, mb_y: usize, qp: u8)
         let mut best_m = 2u8;
         let mut best_cost = i64::MAX;
         // E2 W18: keep the winner's prediction; it was re-predicted below.
-        let mut best_pred = [0u8; 64];
+        // All nine predictions from ONE filtered reference; the search indexes them
+        // and the winner is read in place (no per-mode copy out).
+        let mut preds = [[0u8; 64]; 9];
+        intra8x8_pred_all(
+            avail_top,
+            avail_left,
+            avail_corner,
+            &top,
+            &left,
+            corner,
+            &mut preds,
+        );
+        let costs = satd_8x8_modes(&sy[py * fe.cw + px..], fe.cw, &preds);
         for m in 0..9u8 {
             if !i4_mode_available(m, avail_top, avail_left) {
                 continue;
             }
-            let pred = intra8x8_pred(m, avail_top, avail_left, avail_corner, &top, &left, corner);
-            let mut cost = satd_8x8(sy, fe.cw, px, py, &pred);
+            let mut cost = costs[m as usize];
             if m != predicted {
                 cost += 4 * fe.qp as i64; // ~mode-signal penalty (rem vs prev flag)
             }
             if cost < best_cost {
                 best_cost = cost;
                 best_m = m;
-                best_pred = pred;
             }
         }
         modes[b8] = best_m;
 
         // Forward 8x8 transform + quantize + reconstruct (shared decoder primitives).
-        let pred = best_pred;
-        let mut res = [0i32; 64];
-        // E2 W19: row slices (the proven plan_inter8_luma shape).
-        for dy in 0..8 {
-            let row = &sy[(py + dy) * fe.cw + px..][..8];
-            for dx in 0..8 {
-                res[dy * 8 + dx] = row[dx] as i32 - pred[dy * 8 + dx] as i32;
-            }
-        }
-        let levels = quantize_8x8(&forward_core_8x8(&res), qp, &weight, fe.idz);
-        let nz = levels.iter().filter(|&&v| v != 0).count();
+        let pred = &preds[(best_m as usize).min(8)];
+        let at = py * fe.cw + px;
+        let nz = fwd_quant_8x8_flat(&sy[at..], fe.cw, pred, 8, qp, fe.idz, &mut q[b8]);
         if nz > 0 {
             cbp_luma |= 1 << b8;
         }
         nonzero += nz as i64;
-        q[b8] = levels;
-
-        let res_r = inverse_quant_8x8(&levels, qp, &weight);
-        let predb: [i32; 64] = core::array::from_fn(|i| pred[i] as i32);
-        let recon = add_residual_8x8(&res_r, &predb);
-        for dy in 0..8 {
-            let d = (py + dy) * fe.cw + px;
-            fe.rec_y[d..d + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
-        }
+        let levels = (nz > 0).then_some(&q[b8]);
+        recon_8x8_flat(levels, qp, pred, 0, 8, &mut fe.rec_y, at, fe.cw);
         // Publish the mode into all four 4x4 cells + mark coded — so the next 8x8
         // block's MPM (and later MBs' neighbours) see it, exactly as the decoder does.
         for sry in 0..2 {
@@ -8727,7 +9114,6 @@ fn plan_inter8_luma(
     pred_y: &[u8; 256],
     qp: u8,
 ) -> ([[i32; 64]; 4], u32, f64, [u8; 256], i64) {
-    let weight = [16i32; 64];
     let mut q8 = [[0i32; 64]; 4];
     let mut cbp = 0u32;
     let mut rate = 0f64;
@@ -8735,37 +9121,24 @@ fn plan_inter8_luma(
     let mut ssd = 0i64;
     for b8 in 0..4usize {
         let (b8x, b8y) = (b8 % 2, b8 / 2);
-        let mut res = [0i32; 64];
-        for dy in 0..8 {
-            let row = &sy[(mb_y * 16 + b8y * 8 + dy) * cw + mb_x * 16 + b8x * 8..][..8];
-            for dx in 0..8 {
-                let p = pred_y[(b8y * 8 + dy) * 16 + (b8x * 8 + dx)] as i32;
-                res[dy * 8 + dx] = row[dx] as i32 - p;
-            }
-        }
-        let levels = quantize_8x8(&forward_core_8x8(&res), qp, &weight, 6);
-        let mut nz = false;
-        for &l in &levels {
-            if l != 0 {
-                nz = true;
-                rate += rdoq_rate((l as i64).abs());
-            }
-        }
-        if nz {
+        let src = &sy[(mb_y * 16 + b8y * 8) * cw + mb_x * 16 + b8x * 8..];
+        let off = b8y * 128 + b8x * 8;
+        let levels = &mut q8[b8];
+        let nz = fwd_quant_8x8_flat(src, cw, &pred_y[off..], 16, qp, 6, levels);
+        if nz > 0 {
             cbp |= 1 << b8;
+            for &l in levels.iter() {
+                if l != 0 {
+                    rate += rdoq_rate((l as i64).abs());
+                }
+            }
         }
-        q8[b8] = levels;
-
-        let res_r = inverse_quant_8x8(&levels, qp, &weight);
-        let predb: [i32; 64] =
-            core::array::from_fn(|i| pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32);
-        let recon = add_residual_8x8(&res_r, &predb);
+        let levels = (nz > 0).then_some(&q8[b8]);
+        recon_8x8_flat(levels, qp, pred_y, off, 16, &mut rec, off, 16);
         for dy in 0..8 {
-            let row = &sy[(mb_y * 16 + b8y * 8 + dy) * cw + mb_x * 16 + b8x * 8..][..8];
+            let (s, r) = (&src[dy * cw..][..8], &rec[off + dy * 16..][..8]);
             for dx in 0..8 {
-                let ri = (b8y * 8 + dy) * 16 + (b8x * 8 + dx);
-                rec[ri] = recon[dy * 8 + dx];
-                let d = recon[dy * 8 + dx] as i64 - row[dx] as i64;
+                let d = r[dx] as i64 - s[dx] as i64;
                 ssd += d * d;
             }
         }
@@ -9633,24 +10006,6 @@ fn cb_exp_bypass(cab: &mut CabacEncoder, mut k: i32, mut n: u32) {
     cab.encode_bypass_bits(n, k as u32);
 }
 
-/// UEG0 coeff-level suffix — inverse of `cabac_ueg_level(ctx)` (TU prefix <=13 at
-/// `ctx`, then an EG0 bypass suffix).
-fn cb_ueg_level(cab: &mut CabacEncoder, ctx: usize, value: u32) {
-    if value == 0 {
-        cab.encode_decision(ctx, 0);
-        return;
-    }
-    let ones = value.min(13);
-    for _ in 0..ones {
-        cab.encode_decision(ctx, 1);
-    }
-    if value < 13 {
-        cab.encode_decision(ctx, 0);
-    } else {
-        cb_exp_bypass(cab, 0, value - 13);
-    }
-}
-
 /// `mb_qp_delta` — inverse of `parse_mb_qp_delta_cabac` (ctxIdxOffset 60).
 pub fn cb_mb_qp_delta(cab: &mut CabacEncoder, last_delta_qp: &mut i32, delta: i32) {
     const O: usize = 60;
@@ -9765,6 +10120,11 @@ pub fn cb_cbp(cab: &mut CabacEncoder, top: Option<u8>, left: Option<u8>, cbp: u3
 /// count, so the vectorizer turns it into packed compares and a movemask.
 #[inline(always)]
 fn nz_mask_fixed<const N: usize>(c: &[i32; N]) -> u64 {
+    #[cfg(accel_x86)]
+    {
+        return rusty_h264_accel::nonzero_mask(c);
+    }
+    #[allow(unreachable_code)]
     let mut m = 0u64;
     for (i, &v) in c.iter().enumerate() {
         m |= ((v != 0) as u64) << i;
@@ -9772,27 +10132,51 @@ fn nz_mask_fixed<const N: usize>(c: &[i32; N]) -> u64 {
     m
 }
 
-/// The nonzero map of a scan-order block, bit `i` for coefficient `i`
-/// (V9 brick 1). Every caller's block is one of four fixed lengths (16 luma /
-/// I16-DC, 15 AC, 4 chroma DC, 64 for 8x8); each gets its own constant-length
-/// kernel, anything else the plain loop.
-#[inline]
-fn nz_mask(c: &[i32]) -> u64 {
-    match c.len() {
-        16 => nz_mask_fixed::<16>(c.try_into().expect("len 16")),
-        15 => nz_mask_fixed::<15>(c.try_into().expect("len 15")),
-        4 => nz_mask_fixed::<4>(c.try_into().expect("len 4")),
-        64 => nz_mask_fixed::<64>(c.try_into().expect("len 64")),
-        _ => c
-            .iter()
-            .enumerate()
-            .fold(0, |m, (i, &v)| m | (((v != 0) as u64) << i)),
-    }
+/// The context bases of one residual block type (`rp`), gathered from the shared
+/// tables so that a block looks them up once.
+#[derive(Clone, Copy)]
+struct ResCtx {
+    cbf: u8,
+    /// Offset of the significance contexts from [`CB_SIG`] and of the last-coefficient
+    /// contexts from [`CB_LAST`]: a byte, so that the sum is known to be in range.
+    map: u8,
+    /// Offset of the level contexts from [`CB_ONE`] and [`CB_ABS`].
+    one: u8,
+    maxc2: u8,
 }
 
-/// One residual block — inverse of `parse_residual_cabac`. `coeffs` is scan-order
-/// (len >= maxPos+1). Returns totalCoeffNum (for the nzc cache + deblock nnz).
-fn cb_residual(
+/// First context of coded_block_flag, significant_coeff_flag, last_significant_coeff_flag
+/// and the two bins of coeff_abs_level_minus1, for the frame-coded categories 0..=4.
+const CB_CBF: usize = 85;
+const CB_SIG: usize = 105;
+const CB_LAST: usize = 166;
+const CB_ONE: usize = 227;
+const CB_ABS: usize = 232;
+
+/// Indexed by `rp & 15`: 11 types, padded.
+static CB_RES_CTX: [ResCtx; 16] = {
+    let mut t = [ResCtx { cbf: 0, map: 0, one: 0, maxc2: 0 }; 16];
+    let mut rp = 0;
+    while rp < CB_RES_CBF.len() {
+        t[rp] = ResCtx {
+            cbf: CB_RES_CBF[rp] as u8,
+            map: CB_RES_MAP[rp] as u8,
+            one: CB_RES_ONE[rp] as u8,
+            maxc2: CB_RES_MAXC2[rp] as u8,
+        };
+        rp += 1;
+    }
+    t
+};
+
+/// One residual block — inverse of `parse_residual_cabac`. `coeffs` is scan-order.
+/// Returns totalCoeffNum (for the nzc cache + deblock nnz).
+///
+/// `N` is the block's length, one of four: 16 (luma 4x4, or the I16 DC), 15 (AC), 4
+/// (chroma DC), 64 (luma 8x8). It settles the kernel of the nonzero map and the 8x8
+/// rules at compile time, and the bins of a block are one [`crate::cabac::Burst`]:
+/// the coder's state stays in registers from the coded_block_flag to the last sign.
+fn cb_residual<const N: usize>(
     cab: &mut CabacEncoder,
     nzc: &mut [u8; 48],
     cbf_dc: &mut u16,
@@ -9800,46 +10184,23 @@ fn cb_residual(
     rp: usize,
     is_intra: bool,
     ndc: (Option<u16>, Option<u16>),
-    coeffs: &[i32],
+    coeffs: &[i32; N],
 ) -> u32 {
+    debug_assert_eq!(N, CB_RES_MAXPOS[rp] as usize + 1);
     // ctxBlockCat 5 is the ONLY category with no coded_block_flag: presence is inferred
     // from CodedBlockPatternLuma, so emitting one here would desync the decoder. Same
     // asymmetry the decoder's reader documents.
-    let is8 = rp == CB_RP_LUMA_8X8;
-    let is_dc = rp == CB_RP_I16_DC || rp == CB_RP_CHROMA_DC || rp == CB_RP_CHROMA_DC + 1;
-    let (mut na, mut nb) = (is_intra as u8, is_intra as u8);
+    let is8 = N == 64;
+    let is_dc = N == 4 || (N == 16 && rp == CB_RP_I16_DC);
+    let at = &CB_RES_CTX[rp & 15];
     let scan = CB_NZC_CACHE[iz.min(23)];
-    if is_dc {
-        if let Some(t) = ndc.0 {
-            nb = ((t >> rp) & 1) as u8;
-        }
-        if let Some(l) = ndc.1 {
-            na = ((l >> rp) & 1) as u8;
-        }
-    } else {
-        if nzc[scan - 8] != 0xff {
-            nb = (nzc[scan - 8] != 0) as u8;
-        }
-        if nzc[scan - 1] != 0xff {
-            na = (nzc[scan - 1] != 0) as u8;
-        }
-    }
-    let maxpos = CB_RES_MAXPOS[rp] as usize;
     // V9 brick 1: ONE pass builds the nonzero map; the count is its popcount
     // and the last significant position its top bit (were a filter-count pass
     // and a reverse find over the block).
-    let nzm = nz_mask(&coeffs[..=maxpos]);
+    let nzm = nz_mask_fixed(coeffs);
     let coeff_num = nzm.count_ones();
     let cbf = coeff_num != 0;
-    if !is8 {
-        cab.encode_decision(85 + CB_RES_CBF[rp] + (na + (nb << 1)) as usize, cbf as u32);
-        if !cbf {
-            if !is_dc {
-                nzc[scan] = 0;
-            }
-            return 0;
-        }
-    } else if !cbf {
+    if is8 && !cbf {
         // Caller must not invoke cat 5 for an all-zero block: with no cbf to carry the
         // "empty" signal, the decoder would read a significance map that was never
         // written. CBP is what suppresses it, upstream.
@@ -9850,72 +10211,112 @@ fn cb_residual(
         nzc[scan] = 0;
         return 0;
     }
-    if is_dc {
-        *cbf_dc |= 1 << rp;
+    let mut run = cab.burst();
+    if !is8 {
+        let (mut na, mut nb) = (is_intra as u8, is_intra as u8);
+        if is_dc {
+            if let Some(t) = ndc.0 {
+                nb = ((t >> rp) & 1) as u8;
+            }
+            if let Some(l) = ndc.1 {
+                na = ((l >> rp) & 1) as u8;
+            }
+        } else {
+            if nzc[scan - 8] != 0xff {
+                nb = (nzc[scan - 8] != 0) as u8;
+            }
+            if nzc[scan - 1] != 0xff {
+                na = (nzc[scan - 1] != 0) as u8;
+            }
+        }
+        run.decision(CB_CBF + at.cbf as usize + (na + (nb << 1)) as usize, cbf as u32);
+        if !cbf {
+            run.end();
+            if !is_dc {
+                nzc[scan] = 0;
+            }
+            return 0;
+        }
     }
     // significance map. For the 4x4 categories ctxIdxInc IS the scan position; cat 5
     // folds 63 positions onto 15 (sig) / 9 (last) contexts via the Table 9-43 maps,
     // at absolute bases rather than `105/166 + off`.
-    let map = 105 + CB_RES_MAP[rp];
-    let last = 166 + CB_RES_MAP[rp];
     let lastnz = 63 - nzm.leading_zeros() as usize;
-    // V9 brick 3: the map is coded from the nonzero bitmask, in two loops
-    // (8x8 / 4x4, the context rule hoisted out of the body) that stop BEFORE
-    // the last significant position — every coded coefficient below it gets
+    // V9 brick 3: the map is coded from the nonzero bitmask, in a loop that stops
+    // BEFORE the last significant position — every coded coefficient below it gets
     // last=0, so the per-position `i == lastnz` test and its break are gone.
     // The last one then gets sig=1, last=1, unless it sits at maxPos, where
     // both flags are inferred (the old loop ran to maxPos exclusive). Same
     // bins, same order.
-    if is8 {
+    //
+    // `p` walks position and context in one counter: it starts at the category's
+    // context offset, and the map is rotated to match, so its bit `p mod 64` is the
+    // coefficient's (cat 5 starts at 0). One value less to keep in a register.
+    let first = if is8 { 0 } else { at.map as usize };
+    let sig_ctx = |p: usize| {
         use rusty_h264_common::cabac_tables::{CAT5_LAST_BASE, CAT5_SIG_BASE, LAST8X8, SIG8X8};
-        for i in 0..lastnz {
-            let s = ((nzm >> i) & 1) as u32;
-            cab.encode_decision(CAT5_SIG_BASE + SIG8X8[i] as usize, s);
-            if s != 0 {
-                cab.encode_decision(CAT5_LAST_BASE + LAST8X8[i] as usize, 0);
-            }
+        if is8 {
+            let i = p & 63;
+            (CAT5_SIG_BASE + SIG8X8[i] as usize, CAT5_LAST_BASE + LAST8X8[i] as usize)
+        } else {
+            (CB_SIG + p, CB_LAST + p)
         }
-        if lastnz < maxpos {
-            cab.encode_decision(CAT5_SIG_BASE + SIG8X8[lastnz] as usize, 1);
-            cab.encode_decision(CAT5_LAST_BASE + LAST8X8[lastnz] as usize, 1);
+    };
+    let bits = nzm.rotate_left(first as u32);
+    for p in first..first + lastnz {
+        let (sig, last) = sig_ctx(p);
+        if (bits >> (p & 63)) & 1 != 0 {
+            run.decision(sig, 1);
+            run.decision(last, 0);
+        } else {
+            run.decision(sig, 0);
         }
-    } else {
-        for i in 0..lastnz {
-            let s = ((nzm >> i) & 1) as u32;
-            cab.encode_decision(map + i, s);
-            if s != 0 {
-                cab.encode_decision(last + i, 0);
-            }
-        }
-        if lastnz < maxpos {
-            cab.encode_decision(map + lastnz, 1);
-            cab.encode_decision(last + lastnz, 1);
-        }
+    }
+    if lastnz < N - 1 {
+        let (sig, last) = sig_ctx(first + lastnz);
+        run.decision(sig, 1);
+        run.decision(last, 1);
     }
     // levels (reverse scan). V9 brick 2: only the nonzero positions are
     // visited, highest first, by peeling the nonzero map's top bit (the loop
     // walked every position from maxpos down, zeros included).
-    let one = 227 + CB_RES_ONE[rp];
-    let abs = 232 + CB_RES_ONE[rp];
-    let maxc2 = CB_RES_MAXC2[rp];
-    let (mut c1, mut c2) = (1i32, 0i32);
+    //
+    // `first_bin` is the context of a level's first bin (`one + c1`): it climbs from
+    // `one + 1` to `one + 4` over the leading run of ones, and stays at `one` from the
+    // first larger level on. Two loops, so that neither asks which phase it is in.
+    let (one, abs) = (CB_ONE + at.one as usize, CB_ABS + at.one as usize);
+    let mut first_bin = one + 1;
     let mut m = nzm;
-    while m != 0 {
+    let top = |m: u64| {
         let i = 63 - m.leading_zeros() as usize;
-        m ^= 1u64 << i;
-        let c = coeffs[i];
-        let av = c.unsigned_abs();
-        let gt1 = av > 1;
-        cab.encode_decision(one + c1 as usize, gt1 as u32);
-        if gt1 {
-            cb_ueg_level(cab, abs + c2 as usize, av - 2);
-            c2 = (c2 + 1).min(maxc2);
-            c1 = 0;
-        } else if c1 != 0 {
-            c1 = (c1 + 1).min(4);
+        (coeffs.get(i).copied().unwrap_or(0), m ^ (1u64 << (i & 63)))
+    };
+    let small = |c: i32| c.wrapping_add(1) as u32 <= 2;
+    while m != 0 {
+        let (c, rest) = top(m);
+        if !small(c) {
+            break;
         }
-        cab.encode_bypass((c < 0) as u32);
+        m = rest;
+        run.decision(first_bin, 0);
+        run.bypass((c < 0) as u32, 1);
+        first_bin = (first_bin + 1).min(one + 4);
     }
+    let mut suffix = abs;
+    while m != 0 {
+        let (c, rest) = top(m);
+        m = rest;
+        if small(c) {
+            run.decision(first_bin, 0);
+        } else {
+            run.decision(first_bin, 1);
+            run.ueg_level(suffix, c.unsigned_abs() - 2);
+            suffix = (suffix + 1).min(abs + at.maxc2 as usize);
+            first_bin = one;
+        }
+        run.bypass((c < 0) as u32, 1);
+    }
+    run.end();
     if is8 {
         // One 8x8 covers four consecutive z-order 4x4 cells. Every later
         // coded_block_flag ctxIdxInc reads this cache, so all four must carry the
@@ -9924,7 +10325,9 @@ fn cb_residual(
         for k in 0..4 {
             nzc[CB_NZC_CACHE[(iz + k).min(23)]] = coeff_num as u8;
         }
-    } else if !is_dc {
+    } else if is_dc {
+        *cbf_dc |= 1 << rp;
+    } else {
         nzc[scan] = coeff_num as u8;
     }
     coeff_num
