@@ -202,16 +202,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # The shipped `release` profile does NOT enable overflow-checks: it was
-      # measured at 1.225x slower decode (9/9 paired, z=3.00) while the other
-      # mitigations in the same pass cost 1.000x; re-measured 2026-12-04 at
-      # 1.105x decode (15/15, z=3.87) and 1.281x encode (11/11, z=3.32), output
-      # byte-identical (H-05 waiver, proposed). `release-checked` is identical
-      # but with the checks on, so anything that was not deliberately modular
-      # still trips -- here, on every PR, rather than on every frame in
-      # production.
+      # `release` has overflow-checks on since 1.0.0 (H-05), so this is the suite in
+      # the profile the CLI ships in.
       - name: full suite with overflow checks
-        run: cargo test --profile release-checked --workspace --features asm
+        run: cargo test --release --workspace --features asm
 
   fuzz:
     name: coverage-guided fuzz (H-26/H-27)

@@ -427,13 +427,13 @@ pub fn dequantize(levels: &[i32; 16], qp: u8) -> [i32; 16] {
     if qp >= 24 {
         let sh = shift - 4;
         for idx in 0..16 {
-            out[idx] = (levels[idx] * ls[idx]) << sh;
+            out[idx] = levels[idx].wrapping_mul(ls[idx]) << sh;
         }
     } else {
         let add = 1 << (3 - shift);
         let sh = 4 - shift;
         for idx in 0..16 {
-            out[idx] = (levels[idx] * ls[idx] + add) >> sh;
+            out[idx] = levels[idx].wrapping_mul(ls[idx]).wrapping_add(add) >> sh;
         }
     }
     out
@@ -480,9 +480,9 @@ pub fn dequant_scatter_4x4(
                 None => LEVEL_SCALE_FLAT[m][pos],
             };
             out[pos] = if qp >= 24 {
-                (v * ls) << (shift - 4)
+                v.wrapping_mul(ls) << (shift - 4)
             } else {
-                (v * ls + (1 << (3 - shift))) >> (4 - shift)
+                v.wrapping_mul(ls).wrapping_add(1 << (3 - shift)) >> (4 - shift)
             };
             seen += 1;
         }
@@ -510,9 +510,9 @@ pub fn dequantize_dc4(level: i32, qp: u8, weight0: Option<i32>) -> i32 {
         None => LEVEL_SCALE_FLAT[m][0],
     };
     if qp >= 24 {
-        (level * ls0) << (shift - 4)
+        level.wrapping_mul(ls0) << (shift - 4)
     } else {
-        (level * ls0 + (1 << (3 - shift))) >> (4 - shift)
+        level.wrapping_mul(ls0).wrapping_add(1 << (3 - shift)) >> (4 - shift)
     }
 }
 
@@ -529,13 +529,13 @@ pub fn dequantize_weighted(levels: &[i32; 16], qp: u8, weight: &[i32; 16]) -> [i
     if qp >= 24 {
         let sh = shift - 4;
         for idx in 0..16 {
-            out[idx] = (levels[idx] * ls[idx]) << sh;
+            out[idx] = levels[idx].wrapping_mul(ls[idx]) << sh;
         }
     } else {
         let add = 1 << (3 - shift);
         let sh = 4 - shift;
         for idx in 0..16 {
-            out[idx] = (levels[idx] * ls[idx] + add) >> sh;
+            out[idx] = levels[idx].wrapping_mul(ls[idx]).wrapping_add(add) >> sh;
         }
     }
     out
@@ -898,14 +898,14 @@ pub fn dequantize_8x8(levels: &[i32; 64], qp: u8, weight: &[i32; 64]) -> [i32; 6
         let sh = shift - 6;
         for idx in 0..64 {
             let ls = weight[idx] * NORM_ADJUST_8X8[m][POS_GROUP_8X8_FLAT[idx]];
-            out[idx] = (levels[idx] * ls) << sh;
+            out[idx] = levels[idx].wrapping_mul(ls) << sh;
         }
     } else {
         let add = 1 << (5 - shift);
         let sh = 6 - shift;
         for idx in 0..64 {
             let ls = weight[idx] * NORM_ADJUST_8X8[m][POS_GROUP_8X8_FLAT[idx]];
-            out[idx] = (levels[idx] * ls + add) >> sh;
+            out[idx] = levels[idx].wrapping_mul(ls).wrapping_add(add) >> sh;
         }
     }
     out
@@ -1725,6 +1725,35 @@ mod tests {
                 let c = [l[0], l[1], l[2], l[3]];
                 assert_eq!(inverse_quant_luma_dc8(&l, qp), inverse_quant_luma_dc(&l, qp), "qp {qp}");
                 assert_eq!(inverse_quant_chroma_dc8(&c, qp), inverse_quant_chroma_dc(&c, qp), "qp {qp}");
+            }
+        }
+    }
+
+    /// Levels no encoder writes must not panic a build with overflow checks, and the
+    /// scalar inverse must wrap to what the batched one gives.
+    #[test]
+    fn hostile_levels_wrap_and_never_panic() {
+        let w4 = [255i32; 16];
+        let w8 = [255i32; 64];
+        for lim in [1 << 17, 1 << 23, i32::MAX, i32::MIN] {
+            for qp in 0..52u8 {
+                for k in 0..4 {
+                    let at = |i: usize| if (i >> k) & 1 == 0 { lim } else { lim.wrapping_neg() };
+                    let l: [i32; 16] = core::array::from_fn(at);
+                    let l8: [i32; 64] = core::array::from_fn(at);
+                    let d = dequantize_weighted(&l, qp, &w4);
+                    assert_eq!(d, DequantQp::weighted(qp, &w4).apply(&l), "qp {qp}");
+                    assert_eq!(dequantize(&l, qp), DQ_FLAT[qp as usize].apply(&l), "qp {qp}");
+                    assert_eq!(dequantize_dc4(l[0], qp, Some(255)), d[0], "qp {qp}");
+                    let scan: [i32; 16] = core::array::from_fn(|i| l[ZIG4[i]]);
+                    assert_eq!(dequant_scatter_4x4(&scan, 16, 0, qp, Some(&w4)), d, "qp {qp}");
+                    let mut out = [[0i32; 16]; 8];
+                    inverse_dct_blocks(&[d; 8], &mut out);
+                    assert_eq!(out, [inverse_core(&d); 8], "qp {qp}");
+                    let d8 = dequantize_8x8(&l8, qp, &w8);
+                    assert_eq!(d8, dequantize_8x8_dq(&l8, &Dequant8Qp::build(qp, &w8)), "qp {qp}");
+                    inverse_core_8x8(&d8);
+                }
             }
         }
     }

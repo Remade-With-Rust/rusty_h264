@@ -7,10 +7,10 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 ## [1.0.0] - unreleased (publishes when the 1.0 release PR merges)
 
 All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
-`-accel`) move to 1.0.0 together. One breaking change: `global-alloc` is
-no longer a default feature (below); one tightening: `Encoder::new` refuses
-frames above the decoder's frame-size ceiling (below); no other public API
-changes.
+`-accel`) move to 1.0.0 together. Decoding takes 30% to 41% fewer instructions than
+0.19.0 and encoding 30% to 48% fewer, for the same bytes. One breaking change for users
+of the codec: `global-alloc` is no longer a default feature (below). One tightening:
+`Encoder::new` refuses frames above the decoder's frame-size ceiling (below).
 
 ### Breaking
 
@@ -20,6 +20,25 @@ changes.
   `["std", "asm"]`. To keep rusty_alloc as your process allocator (the one
   the codec is measured under), enable it from your binary:
   `rusty_h264 = { version = "1", features = ["global-alloc"] }`.
+- **`rusty_h264-accel` only:** `MeCtx::new` and `SatdGrid::new` take a prepared
+  `&SatdSource`. This is the kernel crate; the encoder, decoder and facade keep their API.
+
+### Performance
+
+Instructions executed against 0.19.0 (callgrind, one thread, x86-64-v3, output
+byte-identical), three clips each unless noted:
+
+| | |
+|---|---|
+| Decode, CAVLC | -30% to -36% |
+| Decode, CABAC Main | -37% to -40% |
+| Decode, High | -38% to -41% |
+| Encode, `fast` | -39% to -46% |
+| Encode, `balanced` (two clips) | -30%, -33% |
+| Encode, `quality` (one clip) | -48% |
+
+On the clock, on a machine that was also doing other work, decoding took 0.68 to 0.78 of
+0.19.0's time and encoding 0.71 to 0.88. ARM was tested but not timed.
 
 ### Security
 
@@ -41,26 +60,12 @@ changes.
     (RUSTSEC-2024-0384 left with `minifb`); `pin-project-lite` 0.2.17, yanked
     upstream, left the lock the same way.
   - Every GitHub Action pinned to a commit SHA (was tags).
-  - Overflow checks in release re-measured: decode 1.105x, encode 1.281x, output
-    byte-identical. Still off in `release`; the waiver (proposed) carries the
-    numbers and the compensating controls.
-  - **Overflow-checked build made cheaper (H-05 follow-up, first pass).**
-    Arithmetic the overflow-checked profile re-tested although the code had
-    already proven it is now spelled so the proof is visible or the test is
-    unnecessary, each site with its range argument in a comment and a
-    `debug_assert!`: strided row addressing in the SIMD kernels (one
-    overflow-checked bound per entry point already covers every row), the
-    CABAC engines' register arithmetic, the bi-prediction blends, the encoder's
-    whole-frame analysis sums, and macroblock geometry (`rusty_h264_common::geom`).
-    Output byte-identical in both profiles, and the unchecked build is not
-    measurably slower. Plus encoder speed ops that pay for the rest:
-    the `mbtree_satd_calls` counter is profile-only now (it was a contended
-    atomic per lookahead candidate), an AVX2 subsampled SAD for the
-    global-motion / bi-residual probes, a whole-MB SAD gate in the P_Skip
-    free check, and a revisit skip in the lookahead diamond -- all
-    byte-identical. Checked head vs the pre-PR unchecked release, workspace
-    build flags, N=20 paired: encode about parity (+-3%, inside a loaded
-    box's noise), decode still +3-4%, so `overflow-checks` stays off for now.
+  - **Overflow checks are on in the release profile.** They cost +0.3% to +1.1% of the
+    instructions of a decode and +0.2% to +0.4% of an encode; a month ago it was 10%, and 17%
+    to 24%. Indices, proved ranges and values out of the bitstream are now spelled as
+    such in the hot paths (`geom::Ix`, `exact::Ex`, `wrapping_*`), and everything else
+    is tested. The profile covers this workspace's builds. Your program sets its own, and
+    can now turn the checks on for far less than before.
 
 ### Changed
 
@@ -72,6 +77,15 @@ changes.
 
 ### Fixed
 
+- **`rusty_h264-decoder`: a damaged stream could panic the decoder.** A B slice in a
+  stream whose profile has none read grids that did not exist. This is in the published
+  0.19.0; conforming streams are not affected.
+- **`rusty_h264-decoder`: damaged input no longer overflows in builds with overflow
+  checks.** Vectors, QP steps, picture distances and levels from a damaged stream wrap in
+  every build, as they always did without the checks.
+- **`rusty_h264-decoder`:** a slice that fails part way no longer leaves its modes for the
+  next one, and a block whose reference picture is missing is zero instead of whatever
+  the recycled buffer held. Only damaged streams are affected.
 - **`rusty_h264-decoder`: B-direct colocated-zero test on an `i16::MIN`
   motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
   (overflow-checked) on a vector of -32768; it is now a range test. No

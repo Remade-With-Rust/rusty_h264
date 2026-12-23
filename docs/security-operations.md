@@ -15,22 +15,22 @@ A codec is almost entirely integer arithmetic on values derived from
 attacker-controlled input, so "what happens on overflow" is a security question
 rather than a style one.
 
-**The release profile now has `overflow-checks = true`** (H-05). That is the
-headline control and it is not free: it means an unintended overflow *aborts*
-rather than silently wrapping into a wrong offset. It was turned on and the full
-suite plus the 68-stream byte-identity gate passed unchanged, which is the
-evidence that nothing in the codec was relying on accidental wraparound.
+**The release profile has `overflow-checks = true`** (H-05): an unintended overflow
+stops the program rather than silently wrapping into a wrong offset. It costs +0.3% to +1.1%
+of the instructions of a decode and +0.2% to +0.4% of an encode. A program that depends on the
+published crates chooses its own profile; the suites, the fuzzers and the CLI run in this one.
 
-Three kinds of arithmetic live here, and they are kept visibly distinct:
+Four kinds of arithmetic live here, and they are kept visibly distinct:
 
 | kind | how it is written | why |
 |---|---|---|
-| **Deliberately modular** | `wrapping_add`, `wrapping_sub`, … (82 sites) | H.264 defines several quantities modulo a power of two — `frame_num`, POC LSBs, CABAC state. Wrapping is the SPEC, so it is spelled out. |
-| **Deliberately clamped** | `saturating_*`, `.clamp()`, `.min()/.max()` (18 sites) | Pixel and coefficient ranges are bounded by the spec; saturation is the defined behaviour. |
+| **Deliberately modular** | `wrapping_add`, `wrapping_sub`, … | H.264 defines several quantities modulo a power of two: `frame_num`, POC LSBs, CABAC state. So does a damaged stream, in effect: a vector, a QP step or a level read from it may be anything, and must give a wrong picture, never a panic. |
+| **Deliberately clamped** | `saturating_*`, `.clamp()`, `.min()/.max()` | Pixel and coefficient ranges are bounded by the spec; saturation is the defined behaviour. |
+| **Proved** | `geom::Ix` for indices, `exact::Ex` for values, `rows` for pointers in `-accel` | Hot paths whose range is known. Machine arithmetic in release, asserted in debug builds and under the fuzzers. The reason stands beside each use. |
 | **Everything else** | plain `+ - *` | Must not overflow. `overflow-checks` is what turns that from an assumption into an assertion. |
 
-Because the first two are explicit, anything that trips the checked arithmetic in
-the third group is by definition unintended — which is what makes the check
+Because the first three are explicit, anything that trips the checked arithmetic in
+the last group is by definition unintended — which is what makes the check
 meaningful rather than noisy.
 
 ### The open item: narrowing casts

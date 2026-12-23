@@ -14,9 +14,8 @@
 #     before this file existed on the default branch (a schedule only fires
 #     from there).
 #
-# Built with `-a` (debug assertions, which turns overflow checks ON): the
-# shipped `release` profile has them off (H-05 waiver), so this campaign is one
-# of the places a non-deliberate overflow is still caught.
+# Built with `-a` (debug assertions): overflow checks, which `release` has too, and
+# the range assertions behind `Ix`, `Ex` and the SIMD row helpers, which it has not.
 #
 # The fuzz crate builds the decoder with its DEFAULT features, i.e. the shipped
 # configuration: SIMD kernels (`asm`, the only `unsafe` in the workspace) on.

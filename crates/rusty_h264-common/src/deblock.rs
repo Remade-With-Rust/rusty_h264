@@ -1804,8 +1804,10 @@ fn pk_differs(p: &MbPack, pk: usize, q: &MbPack, qk: usize) -> bool {
         // max and one compare -- the same identity that folded the paired beta
         // tests in the deblock kernels, on the predicate the flat prefix
         // evaluates eight times per macroblock.
+        // The difference of two vectors fits `i16` in a conforming stream; a damaged one
+        // wraps, in every build.
         let far4 = |d: i16| d.wrapping_add(3) as u16;
-        let far = far4(p.mvx[pk] - q.mvx[qk]).max(far4(p.mvy[pk] - q.mvy[qk])) >= 7;
+        let far = far4(p.mvx[pk].wrapping_sub(q.mvx[qk])).max(far4(p.mvy[pk].wrapping_sub(q.mvy[qk]))) >= 7;
         return (p.ref_id[pk] != q.ref_id[qk]) | ((p.ref_id[pk] != NO_REF) & far);
     }
     // IDENTICAL TWO-LIST MOTION, ANSWERED WITHOUT THE CALL (Ir vein V11): the
