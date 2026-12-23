@@ -589,6 +589,7 @@ mod tests {
     /// A panic in one worker reaches the caller. It used to leave the call waiting for
     /// that picture for ever, with the other workers waiting for more to do.
     #[test]
+    #[cfg_attr(miri, ignore = "threaded decode of a stream, hours under Miri; native on every PR")]
     fn a_worker_panic_reaches_the_caller() {
         let s = include_bytes!("../../../tests/conformance_data/order_reset.264");
         assert!(assemble(s).unwrap().is_some_and(|p| p.len() > 1), "not decoded by workers");

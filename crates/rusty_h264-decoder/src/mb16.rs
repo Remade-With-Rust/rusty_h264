@@ -11606,6 +11606,7 @@ mod tests {
     /// kernel and the per-macroblock records still agree on every strength (checked in
     /// `derive_bs_row`), and nothing panics.
     #[test]
+    #[cfg_attr(miri, ignore = "3 s native: decodes 360 damaged streams, days under Miri; native on every PR")]
     fn strengths_agree_on_damaged_streams() {
         let streams: [&[u8]; 6] = [
             include_bytes!("../../../tests/conformance_data/midrow_slices.264"),
@@ -11621,7 +11622,7 @@ mod tests {
             (x >> 8) as usize % n
         };
         for s in streams {
-            for _ in 0..if cfg!(miri) { 1 } else { 60 } {
+            for _ in 0..60 {
                 let mut b = s.to_vec();
                 for _ in 0..1 + next(3) {
                     let at = 40 + next(b.len() - 40);

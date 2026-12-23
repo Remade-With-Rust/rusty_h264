@@ -460,8 +460,9 @@ mod tests {
     #[test]
     fn matches_scalar() {
         let mut seed = 5u32;
+        let trials = if cfg!(miri) { 3 } else { 60 };
         let mut ran = 0;
-        for trial in 0..if cfg!(miri) { 3 } else { 60 } {
+        for trial in 0..trials {
             for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8), (8, 16), (16, 8), (16, 16)] {
                 let ts = w + 5 + (trial % 4) * 7;
                 // Exactly the documented window: any wider read is out of bounds.
@@ -496,7 +497,7 @@ mod tests {
         }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            assert_eq!(ran, 60 * 7 * 16, "the kernel declined a window it must take");
+            assert_eq!(ran, trials * 7 * 16, "the kernel declined a window it must take");
         }
         let _ = ran;
     }
