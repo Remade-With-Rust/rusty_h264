@@ -17,9 +17,20 @@ publish = false
 [workspace]
 
 [dependencies]
-# Same allocator as the shipped CLI (`rusty_alloc` via rusty_h264-common default).
-rusty_h264-common = { path = "../crates/rusty_h264-common" }
+# Same allocator as the shipped CLI: `rusty_alloc`, opted into explicitly
+# (`global-alloc` is no longer a library default as of 1.0.0).
+rusty_h264-common = { path = "../crates/rusty_h264-common", features = ["global-alloc"] }
 rusty_h264 = { path = "../crates/rusty_h264" }
+
+[dev-dependencies]
+# The headful viewers `sim_sxs` / `sim_oppy` (moved here from
+# rusty_h264-decoder/examples on 2026-12-04). They name the decoder and encoder
+# crates directly, and need a window: `minifb` talks to the OS window API and
+# builds no C. Living in this separate workspace keeps minifb's ~70-crate tree
+# out of the codec workspace's lock, and so out of its vet/audit scope.
+rusty_h264-decoder = { path = "../crates/rusty_h264-decoder", features = ["std", "asm"] }
+rusty_h264-encoder = { path = "../crates/rusty_h264-encoder", features = ["std", "asm"] }
+minifb = "0.28"
 
 [features]
 # Pass-through for the per-rung ME counters (`mecost` example). Counts are exact

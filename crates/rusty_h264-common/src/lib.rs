@@ -2,12 +2,12 @@
 //!
 //! # Global allocator
 //!
-//! The `global-alloc` feature (on by **default**) installs [`rusty_alloc`] as the
-//! process-wide allocator so measured and shipped routes share one allocator.
+//! The opt-in `global-alloc` feature installs [`rusty_alloc`] as the
+//! process-wide allocator, the allocator this codec is measured under.
 //!
-//! `#[global_allocator]` is process-wide (exactly one per program). Downstream
-//! crates that declare their own allocator should depend on this crate with
-//! `default-features = false` (then re-enable `asm` / other features as needed).
+//! It is **off by default** (since 1.0.0): `#[global_allocator]` is
+//! process-wide (exactly one per program), and a library must not choose it
+//! for the program that uses it. Enable `global-alloc` from a binary only.
 //!
 //! This crate is the foundation both the encoder and decoder sit on. It is
 //! `#![forbid(unsafe_code)]`: the bit-twiddling core of an H.264 codec is
@@ -95,7 +95,14 @@ macro_rules! println {
 }
 
 /// Process-wide allocator (see the crate docs).
-#[cfg(all(feature = "global-alloc", not(feature = "profile")))]
+///
+/// Not under Miri: rusty_alloc's OS-backed arenas are interpreted byte by byte
+/// there and a test binary never reaches its first test, so any suite that
+/// pulled `global-alloc` in through feature unification (a dev-dependency with
+/// default features) could not be checked at all. Under `cfg(miri)` the
+/// process keeps the system allocator, which Miri models exactly; every native
+/// build is unchanged.
+#[cfg(all(feature = "global-alloc", not(feature = "profile"), not(miri)))]
 #[global_allocator]
 static ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
@@ -295,6 +302,7 @@ pub mod bit_writer;
 pub mod cabac_tables;
 pub mod cavlc;
 pub mod deblock;
+pub mod geom;
 
 /// Whether the vendored SIMD kernels are compiled in (`asm` feature on x86-64).
 /// Exposed so benchmarks can state which path they measured — a harness that

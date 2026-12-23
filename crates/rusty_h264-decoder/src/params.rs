@@ -27,7 +27,8 @@ const HIGH_PROFILE_IDCS: &[u8] = &[100, 110, 122, 244, 44, 83, 86, 118, 128, 138
 /// Upper bound on the coded frame size, in macroblocks. Above this we reject the
 /// SPS rather than attempt a multi-gigabyte allocation from a hostile header.
 /// (≈ 4× H.264 Level 5.2's MaxFS of 36 864 MBs — generous but finite.)
-const MAX_FRAME_MBS: u64 = 36_864 * 4;
+/// Shared with the encoder (`rusty_h264_common::geom`), whose ceiling it is too.
+pub(crate) const MAX_FRAME_MBS: u64 = rusty_h264_common::geom::MAX_FRAME_MBS as u64;
 
 /// Default 4×4 scaling lists in zig-zag order (spec Table 7-3).
 pub(crate) const DEFAULT_4X4_INTRA: [u8; 16] = [

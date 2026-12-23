@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn dct_four_t4_matches_forward_core() {
         // 8×8 source + prediction tiles (stride 8 for the test).
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let mut src = [0u8; 64];
             let mut pred = [0u8; 64];
             for y in 0..8 {
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn idct_four_t4_rec_matches_scalar() {
-        for seed in 0..128usize {
+        for seed in 0..crate::test_rounds(128) {
             let mut pred = [0u8; 64];
             // dct coeffs must be 16-byte aligned (the kernel uses movdqa loads).
             let mut dctw = Align16([0i16; 64]);
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn satd_matches_openh264_c_reference() {
-        for seed in 0..256u32 {
+        for seed in 0..crate::test_rounds(256) as u32 {
             let mut a = [0u8; 64];
             let mut b = [0u8; 64];
             for i in 0..4 {
@@ -1010,7 +1010,7 @@ mod sse2_twin_tests {
             return;
         }
         let mut seed = 0x1234_5678u32;
-        for round in 0..50_000usize {
+        for round in 0..crate::test_rounds(50_000) {
             let (mvx, mvy, refs) = random_case(&mut seed);
             // SAFETY: every operand is a fixed-size array of exactly the width
             // this kernel loads, so each access is in bounds by construction, and
@@ -1031,7 +1031,7 @@ mod sse2_twin_tests {
             return;
         }
         let mut seed = 0x8765_4321u32;
-        for round in 0..50_000usize {
+        for round in 0..crate::test_rounds(50_000) {
             let (mvx, mvy, refs) = random_case(&mut seed);
             let (mvx1, mvy1, refs1) = random_case(&mut seed);
             // SAFETY: every operand is a fixed-size array of exactly the width

@@ -3180,6 +3180,7 @@ pub fn filter_frame_rows_pre(
     offset_b: i32,
     info: &BlockInfo,
 ) {
+    #[cfg_attr(not(accel), allow(unused_mut))]
     let mut rows = rows;
     #[cfg(accel)]
     while !rows.is_empty() {

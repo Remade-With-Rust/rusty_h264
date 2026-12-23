@@ -115,11 +115,11 @@ dependencies = [
 
 [[package]]
 name = "rusty_h264-accel"
-version = "0.17.3"
+version = "1.0.0"
 
 [[package]]
 name = "rusty_h264-common"
-version = "0.17.3"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "once_cell",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_h264-decoder"
-version = "0.17.3"
+version = "1.0.0"
 dependencies = [
  "rusty_h264-common",
 ]

@@ -35,12 +35,12 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0 # release-plz needs full history to compute changes
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       # Pinned to an exact release. `@v0` does not exist -- there is no moving
       # major tag on this action -- and referencing it fails to resolve, which is
@@ -50,7 +50,27 @@ jobs:
       # carrying this workflow sat on v0.5.131 until someone looked. Checked
       # 2026-09-19 against the latest release.
       - name: Run release-plz
-        uses: release-plz/action@v0.5.139
+        id: release-plz
+        uses: release-plz/action@b8d6b54b02889ff2ae2bb82e8b57c3a8fc1683a5 # v0.5.139
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      # H-12: the SBOM ships WITH the release, not only as a CI artifact. Each
+      # GitHub release release-plz just created gets its crate's CycloneDX SBOM
+      # attached. Runs here, in the same job, because a release created with
+      # GITHUB_TOKEN does not trigger `on: release` workflows.
+      - name: Attach a CycloneDX SBOM to each new release
+        if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          cargo install cargo-cyclonedx --locked --version ^0.5
+          cargo cyclonedx --format json --all
+          echo "$RELEASES" | jq -r '.[] | "\(.tag) \(.package_name)"' |
+            while read -r tag pkg; do
+              sbom="crates/$pkg/$pkg.cdx.json"
+              test -f "$sbom" || { echo "missing $sbom"; exit 1; }
+              gh release upload "$tag" "$sbom" --clobber
+            done

@@ -26,9 +26,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build (no default features)
         run: cargo build --workspace --no-default-features --features rusty_h264-common/std,rusty_h264-encoder/std,rusty_h264/std
       - name: Test (no default features)
@@ -54,9 +54,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Accel kernel differential suite (scalar-twin oracles)
         run: cargo test -p rusty_h264-accel --release
       - name: Common with SIMD (X2)
@@ -76,9 +76,9 @@ jobs:
     name: decoder fuzz (no-panic gate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Mutation fuzzer
         run: cargo test -p rusty_h264-decoder --features asm --release --test fuzz_no_panic
 
@@ -90,7 +90,7 @@ jobs:
     name: aarch64 cross-check (NEON reachability)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The toolchain is PINNED by rust-toolchain.toml (H-03), which overrides
       # whatever `dtolnay/rust-toolchain@stable` installs -- so a `targets:`
       # input there lands on the wrong toolchain and the pinned one has no
@@ -100,7 +100,7 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check workspace for aarch64 (asm on via facade default)
         run: cargo check -p rusty_h264 --target aarch64-unknown-linux-gnu
       - name: Check workspace for aarch64 (scalar)
@@ -117,9 +117,9 @@ jobs:
     name: aarch64 EXECUTION (NEON differential suites)
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Accel kernel differential suite on NEON hardware
         run: cargo test -p rusty_h264-accel --release
       - name: Common with SIMD on NEON hardware
@@ -134,9 +134,9 @@ jobs:
     name: feature-matrix check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: All features
         run: cargo check --workspace --all-features
       - name: CLI end-to-end smoke (encode → own-decode, no external tools)
@@ -163,7 +163,7 @@ jobs:
           - riscv32imac-unknown-none-elf   # ESP32-C6 class: no 64-bit atomics, no std
           - thumbv7em-none-eabihf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The toolchain is PINNED by rust-toolchain.toml (H-03), which overrides
       # whatever `dtolnay/rust-toolchain@stable` installs -- so a `targets:`
       # input there lands on the wrong toolchain and the pinned one has no

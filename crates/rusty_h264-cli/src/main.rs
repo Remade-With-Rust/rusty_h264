@@ -407,4 +407,66 @@ fn cmd_decode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    //! The CLI's own logic is argv parsing; everything else is the library
+    //! crates, whose suites run on their own (including under Miri, H-23).
+    //! These tests give this binary a suite of its own: the parser's error
+    //! paths (the only CLI code that handles bytes it did not produce) and one
+    //! in-memory decode through the exact call `cmd_decode` makes.
+    use super::*;
 
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_opts_reads_flag_value_pairs() {
+        let m = parse_opts(&s(&["--width", "16", "--in", "a.264"])).unwrap();
+        assert_eq!(m.get("width").map(String::as_str), Some("16"));
+        assert_eq!(req(&m, "in").unwrap(), "a.264");
+        assert!(req(&m, "out").is_err());
+    }
+
+    #[test]
+    fn parse_opts_rejects_a_bare_word_and_a_missing_value() {
+        assert!(parse_opts(&s(&["width", "16"])).is_err());
+        assert!(parse_opts(&s(&["--width"])).is_err());
+        assert!(parse_opts(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hostile_input_is_an_error_not_a_panic() {
+        // cmd_decode hands the whole file to decode_stream; garbage must come
+        // back as Err/Ok, never an unwind.
+        let mut dec = Decoder::new();
+        let junk: Vec<u8> = (0u32..512).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let _ = dec.decode_stream(&junk);
+        let _ = dec.decode_stream(&[0, 0, 0, 1, 0x67, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn encode_then_decode_round_trips_one_frame() {
+        let (w, h) = (16usize, 16usize);
+        let mut f = YuvFrame {
+            width: w,
+            height: h,
+            y: vec![0; w * h],
+            u: vec![128; w * h / 4],
+            v: vec![128; w * h / 4],
+        };
+        for (i, p) in f.y.iter_mut().enumerate() {
+            *p = (i * 7 % 251) as u8;
+        }
+        let mut cfg = EncoderConfig::new(w, h);
+        cfg.qp = 20;
+        let mut enc = Encoder::new(cfg).unwrap();
+        // The default config carries a lookahead, so encode() may buffer;
+        // flush() completes the stream (the facade's documented contract).
+        let mut au = enc.encode(&f);
+        au.extend_from_slice(&enc.flush());
+        let frames = Decoder::new().decode_stream(&au).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (w, h));
+    }
+}

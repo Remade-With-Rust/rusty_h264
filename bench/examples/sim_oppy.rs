@@ -20,8 +20,8 @@
 //! live on a second view — press T — shown once, large, not duplicated.
 //!
 //! ```text
-//! cargo run --release -p rusty_h264-decoder --features asm --example sim_oppy
-//! cargo run --release -p rusty_h264-decoder --features asm --example sim_oppy -- clip.y4m [max=N] [qp=N] [maxw=N] [reps=N] [nowin]
+//! cargo run --release --manifest-path bench/Cargo.toml --example sim_oppy
+//! cargo run --release --manifest-path bench/Cargo.toml --example sim_oppy -- clip.y4m [max=N] [qp=N] [maxw=N] [reps=N] [nowin]
 //! ```
 //!
 //! Keys: SPACE pause/run · T live/docs view · R restart · Q/ESC quit.

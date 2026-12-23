@@ -228,7 +228,7 @@ unsafe fn mc_chroma_w8_neon(
     let sp = src.as_ptr();
     let dp = dst.as_mut_ptr();
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
         let r1 = r0.add(src_stride);
         let mut v = vmulq_n_u16(vmovl_u8(vld1_u8(r0)), wa);
         v = vmlaq_n_u16(v, vmovl_u8(vld1_u8(r0.add(1))), wb);
@@ -236,7 +236,7 @@ unsafe fn mc_chroma_w8_neon(
         v = vmlaq_n_u16(v, vmovl_u8(vld1_u8(r1.add(1))), wd);
         // rounding shift-right by 6 AND narrow to u8 in one op: (v + 32) >> 6.
         // Max is 16352 >> 6 == 255, so the truncating narrow cannot clip.
-        vst1_u8(dp.add(y * dst_stride), vrshrn_n_u16::<6>(v));
+        vst1_u8(crate::rows::at(dp, y, dst_stride), vrshrn_n_u16::<6>(v));
     }
 }
 
@@ -261,7 +261,7 @@ unsafe fn mc_chroma_w4_neon(
         vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(w)))
     };
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
         let r1 = r0.add(src_stride);
         let mut v = vmulq_n_u16(ld4(r0), wa);
         v = vmlaq_n_u16(v, ld4(r0.add(1)), wb);
@@ -269,7 +269,7 @@ unsafe fn mc_chroma_w4_neon(
         v = vmlaq_n_u16(v, ld4(r1.add(1)), wd);
         let narrowed = vrshrn_n_u16::<6>(v);
         let out = vget_lane_u32::<0>(vreinterpret_u32_u8(narrowed));
-        dp.add(y * dst_stride).cast::<u32>().write_unaligned(out);
+        crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(out);
     }
 }
 

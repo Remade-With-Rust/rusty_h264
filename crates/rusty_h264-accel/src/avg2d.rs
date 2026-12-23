@@ -108,9 +108,9 @@ mod x86 {
         // regression: `avg_2d_last_row_tight` below). For r < h, r * stride <=
         // (h - 1) * stride <= len - w, so every base here is in bounds.
         for r in 0..h {
-            let d = d0.add(r * ds);
-            let a = a0.add(r * as_);
-            let b = b0.add(r * bs);
+            let d = crate::rows::at(d0, r, ds);
+            let a = crate::rows::at(a0, r, as_);
+            let b = crate::rows::at(b0, r, bs);
             let mut x = 0;
             while x + 32 <= w {
                 let va = _mm256_loadu_si256(a.add(x) as *const __m256i);

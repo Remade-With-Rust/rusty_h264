@@ -38,6 +38,12 @@ use rusty_h264_common::{BitReader, YuvFrame};
 
 mod into_picture;
 use into_picture::{add_8x8_of_4x4, add_residual, b_region, dequant_first, dequant_scan, motion_key, p_macroblock, p_part, picture};
+// Geometry range hints (hardening gate H-05): `Sps::parse` refuses any SPS with
+// `mb_w * mb_h > MAX_FRAME_MBS`, so every macroblock coordinate and plane width
+// here is bounded, and `geom` hands that bound to the optimiser where an index
+// is formed (see `rusty_h264_common::geom`). The bounds check on the index still
+// runs; only the overflow tests of its arithmetic fold away.
+pub(crate) use rusty_h264_common::geom::{geom, MAX_MB_DIM};
 
 /// One frame's motion field, in 4x4-block raster (`mb_w*4` wide).
 ///
@@ -1311,7 +1317,9 @@ impl FrameDecoder {
     /// `slice_first_mb == 0`, so this is always true and prediction is unchanged.
     #[inline]
     fn nbr_in_slice(&self, nbx: usize, nby: usize) -> bool {
-        nby * self.mb_w + nbx >= self.slice_first_mb
+        // H-05: the width bounded (`geom`); callers that range-test their
+        // coordinates first (the neighbour lookups) then need no overflow test.
+        nby * geom(self.mb_w, MAX_MB_DIM) + nbx >= self.slice_first_mb
     }
 
     /// Whether the neighbor 4×4 block at `(nbx, nby)` may contribute to intra
@@ -5681,18 +5689,29 @@ impl FrameDecoder {
         pby: isize,
         pwb: isize,
     ) -> ([MvNeighbor; 3], [MvNeighbor; 3]) {
-        let (w4, h4) = ((self.mb_w * 4) as isize, (self.mb_h * 4) as isize);
-        let get2 = |bx: isize, by: isize| -> (MvNeighbor, MvNeighbor) {
+        // H-05: bounded widths (`geom`, applied once here). `get2` is a nested
+        // fn inlined ALWAYS -- as a closure the checked build outlined it, and
+        // out of line it could not see these bounds -- so after its range
+        // tests `by * w4 + bx` is provably small and carries no overflow test,
+        // with no per-lookup cost in the unchecked build.
+        let (w4, h4) = (
+            (geom(self.mb_w, MAX_MB_DIM) * 4) as isize,
+            (geom(self.mb_h, MAX_MB_DIM) * 4) as isize,
+        );
+        #[inline(always)]
+        fn get2(
+            this: &FrameDecoder,
+            w4: isize,
+            h4: isize,
+            bx: isize,
+            by: isize,
+        ) -> (MvNeighbor, MvNeighbor) {
             if bx < 0
                 || by < 0
                 || bx >= w4
                 || by >= h4
-                || !self
-                    .coded_y
-                    .get((by * w4 + bx) as usize)
-                    .copied()
-                    .unwrap_or(false)
-                || !self.nbr_in_slice(bx as usize / 4, by as usize / 4)
+                || !this.coded_y.get((by * w4 + bx) as usize).copied().unwrap_or(false)
+                || !this.nbr_in_slice(bx as usize / 4, by as usize / 4)
             {
                 (MvNeighbor::NONE, MvNeighbor::NONE)
             } else {
@@ -5703,10 +5722,10 @@ impl FrameDecoder {
                 // the branch directly above it.
                 let idx = (by * w4 + bx) as usize;
                 match (
-                    self.mv_y.get(idx),
-                    self.ref_idx_y.get(idx),
-                    self.mv1.get(idx),
-                    self.ref_idx1.get(idx),
+                    this.mv_y.get(idx),
+                    this.ref_idx_y.get(idx),
+                    this.mv1.get(idx),
+                    this.ref_idx1.get(idx),
                 ) {
                     (Some(&m0), Some(&r0), Some(&m1), Some(&r1)) => (
                         MvNeighbor {
@@ -5723,15 +5742,15 @@ impl FrameDecoder {
                     _ => (MvNeighbor::NONE, MvNeighbor::NONE),
                 }
             }
-        };
-        let (a0, a1) = get2(pbx - 1, pby);
-        let (b0, b1) = get2(pbx, pby - 1);
-        let (mut c0, mut c1) = get2(pbx + pwb, pby - 1);
+        }
+        let (a0, a1) = get2(self, w4, h4, pbx - 1, pby);
+        let (b0, b1) = get2(self, w4, h4, pbx, pby - 1);
+        let (mut c0, mut c1) = get2(self, w4, h4, pbx + pwb, pby - 1);
         if !c0.available {
             // The C fallback is position-driven (topright unavailable ⇒
             // topleft), so both lists fall back together — same decision the
             // two per-list gathers made independently.
-            let t = get2(pbx - 1, pby - 1);
+            let t = get2(self, w4, h4, pbx - 1, pby - 1);
             c0 = t.0;
             c1 = t.1;
         }
@@ -5830,7 +5849,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         self.col_zero_slow(bx, by)
     }
@@ -5861,7 +5880,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         let Some(col) = self.refs1.first() else {
             return false;
@@ -5885,7 +5904,7 @@ impl FrameDecoder {
                 },
                 None => return false,
             };
-            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+            return cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1);
         }
         if col.long_term || col.w4 == 0 {
             return false;
@@ -5905,7 +5924,7 @@ impl FrameDecoder {
             },
             None => return false,
         };
-        cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1
+        cref == 0 && (-1..=1).contains(&cmv.0) && (-1..=1).contains(&cmv.1)
     }
 
     /// Implicit bi-prediction weights `(w0, w1)` from POC distances (spec
@@ -5922,7 +5941,11 @@ impl FrameDecoder {
         // (refi0, refi1) pair of the slice's lists; a lookup outside that table
         // (lists changed since, or an index past a list) computes as before.
         let (i, j) = (refi0 as usize, refi1 as usize);
-        let (n0, n1) = (self.refs.len(), self.refs1.len());
+        // H-05: a reference list holds at most 32 entries (7.4.3: at most 32
+        // active refs), so the bounded lengths make `n0 * n1` and `i * n1 + j`
+        // provably overflow-free. Were a list ever longer, the table-size test
+        // fails and the exact derivation below runs instead.
+        let (n0, n1) = (self.refs.len().min(32), self.refs1.len().min(32));
         if i < n0 && j < n1 && self.iw_tab.len() == n0 * n1 {
             if let Some(&(w0, w1)) = self.iw_tab.get(i * n1 + j) {
                 return (w0 != i16::MIN).then_some((w0 as i32, w1 as i32));
@@ -9303,7 +9326,9 @@ fn cabac_unary(e: &mut Eng, data: &[u8], ctx: &mut Ctx, c: usize, off: usize) ->
             break;
         }
     }
-    sym
+    // `<= 512` by the cap above; the `min` (a no-op) hands callers that range,
+    // so `sym + 1` there needs no overflow test (H-05).
+    sym.min(512)
 }
 
 /// k-th order Exp-Golomb in bypass (`DecodeExpBypassCabac`). Out of line (it is the
@@ -9523,20 +9548,25 @@ fn residual_block_eng<const RP: usize, const N: usize>(
     let _lg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EntLvl);
     let mut m = sig;
     while m != 0 {
-        let i = 63 - m.leading_zeros() as usize;
-        m &= !(1u64 << i);
+        // `m != 0`, so leading_zeros is in 0..=63 and `63 - lz == lz ^ 63`: the
+        // XOR form has no borrow for the overflow-checked build to test (H-05).
+        let i = (m.leading_zeros() ^ 63) as usize;
+        m &= !1u64.wrapping_shl(i as u32);
         // One refill test per coefficient too: this bin and the sign take at
         // most 7 bits, and the escape arm tests for itself.
         let mut level = 1 + e.decision_held(ctx, one + c1) as i32;
         if level == 2 {
-            level += cabac_ueg_level(e, data, ctx, abs + c2) as i32;
+            // OVERFLOW (H-05): `cabac_ueg_level` returns at most 12 + 2^17
+            // (a 12-bin prefix and a 16-bit EG0 suffix), so `level` stays below
+            // 2^18 and neither the add nor the negation below can wrap.
+            level = level.wrapping_add(cabac_ueg_level(e, data, ctx, abs + c2) as i32);
             c2 = (c2 + 1).min(maxc2);
             c1 = 0;
         } else if c1 != 0 {
             c1 = (c1 + 1).min(4);
         }
         if e.decode_bypass_sign() != 0 {
-            level = -level;
+            level = level.wrapping_neg();
         }
         e.top_up(data);
         // `out` is `[i32; N]` and every recorded position is <= maxpos < N, so

@@ -219,6 +219,33 @@ const MIN_BITS: u32 = 23;
 /// reach 1024, so the mask folds away. Entries 460.. are never read.
 pub type Ctx = [u8; 1024];
 
+// OVERFLOW-CHECKED BUILDS (hardening gate H-05). The register arithmetic below
+// is spelled `wrapping_*` and its shift counts masked, because every one of
+// these operations is exact by the invariants documented on the fields and
+// the overflow test the checked profile would add to each bin (several per
+// bin, ~150M bins per 1080p clip) proved nothing the invariants do not:
+//
+// (Shifts use `wrapping_shl`, whose amount masking is exactly what the
+// unchecked build does anyway: zero cost there, no shift test when checked.)
+//
+// * `range` is in `256..=510` between bins (renorm restores it), so
+//   `range - lps` (`lps <= 240`) and `range - 2` cannot borrow, and
+//   `leading_zeros(range) - 23` (range in `2..=510` after the subtraction) is
+//   the renorm count in `0..=7`;
+// * `cnt` stays in `REFILL_AT - 8 ..= 40` (refill when below `REFILL_AT`,
+//   each bin consumes at most 7), so `cnt - n` and `cnt + 32` stay tiny, and
+//   the refill insert shift `OFF - 32 - cnt` is in `2..=9`;
+// * on a conforming stream `codIOffset < codIRange <= 510`, so `low < 2^50`
+//   and the sign-trick subtraction `scaled - low - 1` stays far inside i64;
+//   `low -= scaled & mask` subtracts only on the LPS path, where
+//   `low >= scaled` is exactly what selected it.
+//
+// A NON-conforming stream can break the offset invariant (a 9-bit initial
+// offset of 510/511 is forbidden by 9.3.1.2 but representable), after which
+// these registers are garbage whatever the arithmetic does; the wrapping
+// forms keep that garbage a wrong picture, which is the decoder's contract on
+// hostile input (fuzzed panic-free), instead of a panic.
+
 impl Engine {
     /// The registers of a slice (or post-I_PCM) start at `byte`: range 510, an
     /// empty window with the marker at bit 63, so the first refill drops the
@@ -345,7 +372,8 @@ impl Engine {
         #[cfg(feature = "profile")]
         bin_census::TERMINATES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tr("T", self);
-        self.range -= 2 << OFF;
+        // `range` holds at least 256 << OFF here, so this cannot borrow.
+        self.range = self.range.wrapping_sub(2 << OFF);
         if self.low >= self.range {
             true
         } else {
@@ -686,6 +714,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         // Sweep QP, init model, and many random scripts: every code path
         // (LPS/MPS transitions across all 64 states, bypass, terminate, renorm).

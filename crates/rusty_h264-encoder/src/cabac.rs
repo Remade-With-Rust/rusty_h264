@@ -204,8 +204,8 @@ impl Burst<'_> {
         if bin != (s & 1) as u32 {
             let shift = self.enc.tab.shift[at];
             *slot = self.enc.tab.next[s as usize][1];
-            self.low = (self.low + range as u64) << (shift & 63);
-            self.range = lps << (shift & 31);
+            self.low = self.low.wrapping_add(range as u64).wrapping_shl(shift as u32);
+            self.range = lps.wrapping_shl(shift as u32);
             self.shifted(shift as i32);
         } else {
             *slot = self.enc.tab.next[s as usize][0];
@@ -383,15 +383,19 @@ impl CabacEncoder {
         #[cfg(feature = "prometheus-telemetry")]
         crate::telemetry::record(ctx_idx as u16, s >> 1, s & 1, bin as u8);
         let at = lps_index(s, self.range);
+        // OVERFLOW (H-05): spelled `wrapping_*` because each step is exact by the
+        // field invariants: `range` is in 256..=510 between symbols and lps <= 240,
+        // the renorm shift is at most 6, and `queue` is negative between symbols and
+        // grows by at most 7 before the slow path rebases it, so `low` < 2^50.
         let lps = self.tab.lps[at] as u32;
-        let range = self.range - lps;
+        let range = self.range.wrapping_sub(lps);
         if bin != (s & 1) as u32 {
             // LPS: the range becomes `lps` (>= 6), renormalised in one shift.
             let shift = self.tab.shift[at];
             *slot = self.tab.next[s as usize][1];
-            self.low = (self.low + range as u64) << (shift & 63);
-            self.range = lps << (shift & 31);
-            self.queue += shift as i32;
+            self.low = self.low.wrapping_add(range as u64).wrapping_shl(shift as u32);
+            self.range = lps.wrapping_shl(shift as u32);
+            self.queue = self.queue.wrapping_add(shift as i32);
             if self.queue >= self.trigger {
                 self.slow();
             }
@@ -401,7 +405,7 @@ impl CabacEncoder {
             if range < 256 {
                 self.low <<= 1;
                 self.range = range << 1;
-                self.queue += 1;
+                self.queue = self.queue.wrapping_add(1);
                 if self.queue >= self.trigger {
                     self.slow();
                 }
@@ -413,11 +417,12 @@ impl CabacEncoder {
 
     /// EncodeBypass (§9.3.4.3.2) — code one equiprobable bin (no context).
     pub fn encode_bypass(&mut self, bin: u32) {
+        // Same invariants as `encode_decision` (H-05): nothing here can wrap.
         self.low <<= 1;
         if bin != 0 {
-            self.low += self.range as u64;
+            self.low = self.low.wrapping_add(self.range as u64);
         }
-        self.queue += 1;
+        self.queue = self.queue.wrapping_add(1);
         if self.queue >= self.trigger {
             self.slow();
         }
@@ -748,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "1.0 s native: exhaustive engine sweep, hours under Miri; native on every PR")]
     fn byte_engine_matches_spec_engine() {
         // Short streams (0..=40 symbols) put the flush inside the spec's
         // initial outstanding run; long ones exercise carries through runs of
@@ -834,6 +840,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "0.19 s native: bulk engine round-trip, hours under Miri; native on every PR")]
     fn engine_roundtrip_many() {
         for &qp in &[0, 12, 26, 37, 51] {
             for &(idc, is_i) in &[(0u32, true), (0, false), (1, false), (2, false)] {

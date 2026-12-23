@@ -156,6 +156,14 @@ fn intra_cost_scalar(sy: &[u8], cw: usize, bx0: usize, by0: usize, bs: usize) ->
 pub(crate) static SATD_CALLS: rusty_h264_common::atomic::AtomicU64 =
     rusty_h264_common::atomic::AtomicU64::new(0);
 
+/// Counted only under the `profile` feature: in a shipped build a shared atomic
+/// here is contended across the per-GOP encoder threads.
+#[inline(always)]
+fn count_satd_calls(_n: u64) {
+    #[cfg(feature = "profile")]
+    SATD_CALLS.fetch_add(_n, core::sync::atomic::Ordering::Relaxed);
+}
+
 fn mc_satd(
     sy: &[u8],
     cw: usize,
@@ -166,6 +174,11 @@ fn mc_satd(
     bs: usize,
     mv: (i32, i32),
 ) -> i64 {
+    // H-05: bounded geometry (`geom`), so the window tests and offsets below
+    // carry no overflow tests. `bs` is a block size (8 or 16).
+    use crate::{geom, MAX_SAMPLE_DIM};
+    let (cw, ch) = (geom(cw, MAX_SAMPLE_DIM), geom(ch, MAX_SAMPLE_DIM));
+    let (bx0, by0, bs) = (geom(bx0, MAX_SAMPLE_DIM), geom(by0, MAX_SAMPLE_DIM), geom(bs, 16));
     // H-35: the diamond below only ever probes FULL-PEL vectors (`dx * 4` in
     // quarter-pel units), so nearly every call can read the reference IN PLACE and
     // hand both planes to the vendored asm SATD — instead of copying a bs×bs block
@@ -271,7 +284,7 @@ fn inter_cost(
     // content-invariant (16–18 /MB/frame on flat AND busy clips) and why mb-tree's
     // relative cost was WORST on the static content it helps most (+18.8% akiyo).
     if best == 0 {
-        SATD_CALLS.fetch_add(calls, core::sync::atomic::Ordering::Relaxed);
+        count_satd_calls(calls);
         return (0, best_mv);
     }
     if seed != (0, 0) {
@@ -328,7 +341,7 @@ fn inter_cost(
         }
         step >>= 1;
     }
-    SATD_CALLS.fetch_add(calls + ring_calls, core::sync::atomic::Ordering::Relaxed);
+    count_satd_calls(calls + ring_calls);
     (best.min(i32::MAX as i64) as i32, best_mv)
 }
 
@@ -937,6 +950,7 @@ mod tests {
     /// full-res, 8 half-res), on random, saturated, flat and checkerboard
     /// content at odd strides and offsets.
     #[test]
+    #[cfg_attr(miri, ignore = "0.23 s native: randomised SIMD sweep, hours under Miri; the kernels run under Miri in rusty_h264-accel")]
     fn intra_cost_kernels_match_scalar() {
         let mut st = 0x6c07_8965u32;
         let mut next = move || {
@@ -1047,6 +1061,7 @@ mod tests {
     /// they are set before the first call) so the golden pins the ARITHMETIC,
     /// not a veto's early-out zeros.
     #[test]
+    #[cfg_attr(miri, ignore = "21 ms native: ~20 min under Miri; native on every PR")]
     fn gop_qp_offsets_golden() {
         std::env::set_var("RFF_MBTREE_GRAIN", "0");
         std::env::set_var("RFF_MBTREE_RESMIN", "0");
