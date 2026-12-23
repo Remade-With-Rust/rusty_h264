@@ -53,11 +53,13 @@ pub fn avg_2d(
     if w == 0 || h == 0 {
         return;
     }
-    assert!(
-        (h - 1) * d_stride + w <= dst.len()
-            && (h - 1) * a_stride + w <= a.len()
-            && (h - 1) * b_stride + w <= b.len()
-    );
+    // Bounded like a stride (see `rows::stride`), and the products in 64 bits: neither
+    // they nor the sums can wrap.
+    let bound = crate::rows::stride;
+    let (d_stride, a_stride, b_stride, w, h) = (bound(d_stride), bound(a_stride), bound(b_stride), bound(w), bound(h));
+    let last = (h as u64).wrapping_sub(1) & 0xFFFF_FFFF;
+    let fits = |len: usize, stride: usize| last * stride as u64 + w as u64 <= len as u64;
+    assert!(fits(dst.len(), d_stride) && fits(a.len(), a_stride) && fits(b.len(), b_stride));
     #[cfg(target_arch = "x86_64")]
     if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
         crate::census::AVG_2D.wide();

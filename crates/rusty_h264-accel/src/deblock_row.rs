@@ -184,11 +184,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn luma_h_edge(e: *mut u8, s: usize, a: __m256i, b: __m256i, t: __m256i) {
-        let up = |k: usize| e.sub(k * s);
+        let up = |k: usize| crate::rows::before(e, k, s);
         let pair = |p: *const u8, q: *const u8| {
             _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(p.cast())), _mm_loadu_si128(q.cast()), 1)
         };
-        let (p2, p1, p0) = (pair(up(3), e.add(2 * s)), pair(up(2), e.add(s)), pair(up(1), e));
+        let (p2, p1, p0) = (pair(up(3), crate::rows::at(e, 2, s)), pair(up(2), e.add(s)), pair(up(1), e));
         if let Some((n1, n0)) = luma(p2, p1, p0, a, b, t) {
             _mm_storeu_si128(up(2).cast(), _mm256_castsi256_si128(n1));
             _mm_storeu_si128(up(1).cast(), _mm256_castsi256_si128(n0));
@@ -207,8 +207,8 @@ mod x86 {
         let base = e.sub(4);
         // [row i | row i + 8], the eight samples in the upper half of each lane.
         let r: [__m256i; 8] = core::array::from_fn(|i| {
-            let lo = _mm_castpd_si128(_mm_loadh_pd(_mm_setzero_pd(), base.add(i * s).cast()));
-            let hi = _mm_loadu_si128(base.add((i + 8) * s).sub(8).cast());
+            let lo = _mm_castpd_si128(_mm_loadh_pd(_mm_setzero_pd(), crate::rows::at(base, i, s).cast()));
+            let hi = _mm_loadu_si128(crate::rows::at(base, i + 8, s).sub(8).cast());
             _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1)
         });
         let b01 = _mm256_unpackhi_epi8(r[0], r[1]);
@@ -242,14 +242,14 @@ mod x86 {
             let put4 = |d: *mut u8, x: __m128i| {
                 d.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(x));
                 d.add(s).cast::<i32>().write_unaligned(_mm_extract_epi32::<1>(x));
-                d.add(2 * s).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(x));
-                d.add(3 * s).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(x));
+                crate::rows::at(d, 2, s).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(x));
+                crate::rows::at(d, 3, s).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(x));
             };
             let d = e.sub(2);
             put4(d, _mm_unpacklo_epi16(pl, ql));
-            put4(d.add(4 * s), _mm_unpackhi_epi16(pl, ql));
-            put4(d.add(8 * s), _mm_unpacklo_epi16(ph, qh));
-            put4(d.add(12 * s), _mm_unpackhi_epi16(ph, qh));
+            put4(crate::rows::at(d, 4, s), _mm_unpackhi_epi16(pl, ql));
+            put4(crate::rows::at(d, 8, s), _mm_unpacklo_epi16(ph, qh));
+            put4(crate::rows::at(d, 12, s), _mm_unpackhi_epi16(ph, qh));
         }
     }
 
@@ -260,7 +260,7 @@ mod x86 {
         let both = |u: *const u8, v: *const u8| {
             _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(u.cast())), v.cast()))
         };
-        let (p1, p0) = (both(u.sub(2 * s), v.sub(2 * s)), both(u.sub(s), v.sub(s)));
+        let (p1, p0) = (both(crate::rows::before(u, 2, s), crate::rows::before(v, 2, s)), both(u.sub(s), v.sub(s)));
         let (q0, q1) = (both(u, v), both(u.add(s), v.add(s)));
         if let Some((p0, q0)) = chroma(p1, p0, q0, q1, a, b, t) {
             _mm_storel_epi64(u.sub(s).cast(), p0);
@@ -276,7 +276,7 @@ mod x86 {
     unsafe fn chroma_v_edge(u: *mut u8, v: *mut u8, s: usize, a: __m128i, b: __m128i, t: __m128i) {
         // Four 4-byte rows, one per dword.
         let four = |p: *const u8| {
-            let g = |k: usize| p.add(k * s).cast::<i32>().read_unaligned();
+            let g = |k: usize| crate::rows::at(p, k, s).cast::<i32>().read_unaligned();
             let x = _mm_cvtsi32_si128(g(0));
             let x = _mm_insert_epi32::<1>(x, g(1));
             let x = _mm_insert_epi32::<2>(x, g(2));
@@ -299,7 +299,7 @@ mod x86 {
         if let Some((p0, q0)) = chroma(p1, p0, q0, q1, a, b, t) {
             macro_rules! put {
                 ($p:expr, $x:expr, $($r:literal)*) => {$(
-                    $p.sub(1).add($r * s).cast::<u16>().write_unaligned(_mm_extract_epi16::<$r>($x) as u16);
+                    crate::rows::at($p, $r, s).sub(1).cast::<u16>().write_unaligned(_mm_extract_epi16::<$r>($x) as u16);
                 )*};
             }
             let (cb, cr) = (_mm_unpacklo_epi8(p0, q0), _mm_unpackhi_epi8(p0, q0));
@@ -360,7 +360,7 @@ mod x86 {
                 continue;
             }
             let qp = *f.qp.get_unchecked(x) as usize;
-            let qp_left = if on & 1 != 0 { *f.qp.get_unchecked(x - 1) as usize } else { qp };
+            let qp_left = if on & 1 != 0 { *f.qp.get_unchecked(x.wrapping_sub(1)) as usize } else { qp };
             let qp_up = if on & 16 != 0 { *f.qp_above.get_unchecked(x) as usize } else { qp };
 
             // ---- luma ----
@@ -393,18 +393,18 @@ mod x86 {
                         let a = _mm256_set1_epi8(at.a.alpha_less_1 as i8);
                         let b = _mm256_set1_epi8(at.beta.wrapping_sub(1) as i8);
                         let t = _mm256_shuffle_epi8(_mm256_set1_epi32(tc[$first + (k & 3)] as i32), spread);
-                        $weak(y0.add(16 * x + $step * k), sy, a, b, t);
+                        $weak(y0.add((x << 4).wrapping_add($step.wrapping_mul(k))), sy, a, b, t);
                         at = inner;
                     }
                 }};
             }
-            let e = y0.add(16 * x);
+            let e = y0.add(x << 4);
             // The strong filters start at the first sample they read.
-            luma_edges!(0, qp_left, 4, luma_v_edge, |alpha, beta| {
+            luma_edges!(0, qp_left, 4usize, luma_v_edge, |alpha, beta| {
                 sse2::luma_eq4_h_avx2(e.sub(4), sy, alpha, beta)
             });
-            luma_edges!(4, qp_up, 4 * sy, luma_h_edge, |alpha, beta| {
-                sse2::luma_eq4_v_avx2(e.sub(4 * sy), sy, alpha, beta)
+            luma_edges!(4, qp_up, sy << 2, luma_h_edge, |alpha, beta| {
+                sse2::luma_eq4_v_avx2(crate::rows::before(e, 4, sy), sy, alpha, beta)
             });
 
             // ---- chroma: the edges of luma edges 0 and 2 ----
@@ -440,19 +440,19 @@ mod x86 {
                         let a = _mm_set1_epi8(at.a.alpha_less_1 as i8);
                         let b = _mm_set1_epi8(at.beta.wrapping_sub(1) as i8);
                         let t = _mm_shuffle_epi8(_mm_cvtsi32_si128(tc[$first + (k & 3)] as i32), spread);
-                        let o = 8 * x + $step * k;
+                        let o = (x << 3).wrapping_add($step.wrapping_mul(k));
                         $weak(u0.add(o), v0.add(o), sc, a, b, t);
                         at = inner;
                     }
                 }};
             }
-            let (cb, cr) = (u0.add(8 * x), v0.add(8 * x));
+            let (cb, cr) = (u0.add(x << 3), v0.add(x << 3));
             // Edge 2 of the luma is sample 4 of the chroma: 2 samples per luma edge.
-            chroma_edges!(0, qp_left, 2, chroma_v_edge, |alpha, beta| {
+            chroma_edges!(0, qp_left, 2usize, chroma_v_edge, |alpha, beta| {
                 sse2::chroma_h_pair::<true>(cb.sub(2), cr.sub(2), sc, alpha, beta, &[0; 4])
             });
-            chroma_edges!(4, qp_up, 2 * sc, chroma_h_edge, |alpha, beta| {
-                sse2::chroma_v_pair::<true>(cb.sub(2 * sc), cr.sub(2 * sc), sc, alpha, beta, &[0; 4])
+            chroma_edges!(4, qp_up, sc << 1, chroma_h_edge, |alpha, beta| {
+                sse2::chroma_v_pair::<true>(crate::rows::before(cb, 2, sc), crate::rows::before(cr, 2, sc), sc, alpha, beta, &[0; 4])
             });
         }
     }

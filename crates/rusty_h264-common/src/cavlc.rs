@@ -753,7 +753,7 @@ fn residual_block<const MAX: usize, const N: usize, const LIMIT: i32>(
     };
     let packed = lut
         .entry
-        .get((win >> (24 - lut.width)) as usize)
+        .get(win.wrapping_shr(24u32.wrapping_sub(lut.width)) as usize)
         .copied()
         .unwrap_or(0);
     let len = (packed & 0x1F) as u32;
@@ -768,7 +768,7 @@ fn residual_block<const MAX: usize, const N: usize, const LIMIT: i32>(
         return Ok(0);
     }
     // sign bits follow the token in the same window: 1 = negative.
-    let signs = (win >> (24 - len - trailing_ones as u32)) & ((1u32 << trailing_ones) - 1);
+    let signs = win.wrapping_shr(24u32.wrapping_sub(len).wrapping_sub(trailing_ones as u32)) & ((1u32 << trailing_ones) - 1);
     c.skip(len + trailing_ones as u32)?;
     // Scalars across the call boundary (see `Cursor::from_parts`).
     let (data, pos) = c.into_parts();
@@ -831,20 +831,22 @@ fn decode_coded_body<const MAX: usize, const N: usize, const LIMIT: i32>(
         } else {
             0
         };
-        let mut level_code = (level_prefix.min(15) << suffix_length) as i32 + level_suffix as i32;
+        // `level_prefix <= 32` (`read_level_prefix`) and `suffix_length <= 6`: the suffix is
+        // below 2^29 and the escape below adds at most that, so nothing here can wrap.
+        let mut level_code = (level_prefix.min(15).wrapping_shl(suffix_length) as i32).wrapping_add(level_suffix as i32);
         if level_prefix >= 15 && suffix_length == 0 {
-            level_code += 15;
+            level_code = level_code.wrapping_add(15);
         }
         if level_prefix >= 16 {
             level_code += (1 << (level_prefix - 3)) - 4096;
         }
         if k == trailing_ones && trailing_ones < 3 {
-            level_code += 2;
+            level_code = level_code.wrapping_add(2);
         }
         let level = if level_code % 2 == 0 {
-            (level_code + 2) >> 1
+            level_code.wrapping_add(2) >> 1
         } else {
-            (-level_code - 1) >> 1
+            !level_code >> 1
         };
         // Residual coefficients are 16-bit (spec 8.5; ffmpeg stores int16). Only
         // the extended escape (prefix >= 16) can leave that range: prefix <= 15
@@ -857,7 +859,8 @@ fn decode_coded_body<const MAX: usize, const N: usize, const LIMIT: i32>(
         if suffix_length == 0 {
             suffix_length = 1;
         }
-        if level.abs() > (3 << (suffix_length - 1)) && suffix_length < 6 {
+        // 1..=6 here.
+        if level.abs() > 3i32.wrapping_shl(suffix_length.wrapping_sub(1)) && suffix_length < 6 {
             suffix_length += 1;
         }
     }

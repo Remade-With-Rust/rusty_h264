@@ -833,10 +833,10 @@ pub(crate) mod sse2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn transpose16x8(base: *const u8, stride: usize) -> [__m256i; 4] {
-        let lower = base.add(8 * stride);
+        let lower = crate::rows::at(base, 8, stride);
         let y: [__m256i; 8] = core::array::from_fn(|i| {
-            let a = _mm_loadl_epi64(base.add(i * stride) as *const __m128i);
-            let b = _mm_loadu_si128(lower.add(i * stride) as *const __m128i);
+            let a = _mm_loadl_epi64(crate::rows::at(base, i, stride) as *const __m128i);
+            let b = _mm_loadu_si128(crate::rows::at(lower, i, stride) as *const __m128i);
             _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b)
         });
         let t0 = _mm256_unpacklo_epi8(y[0], y[1]);
@@ -887,14 +887,14 @@ pub(crate) mod sse2 {
         let put4 = |d: *mut u8, x: __m128i| {
             d.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(x));
             d.add(stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<1>(x));
-            d.add(2 * stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(x));
-            d.add(3 * stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(x));
+            crate::rows::at(d, 2, stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<2>(x));
+            crate::rows::at(d, 3, stride).cast::<i32>().write_unaligned(_mm_extract_epi32::<3>(x));
         };
         let d = base.add(2);
         put4(d, _mm256_castsi256_si128(r03));
-        put4(d.add(4 * stride), _mm256_castsi256_si128(r47));
-        put4(d.add(8 * stride), _mm256_extracti128_si256::<1>(r03));
-        put4(d.add(12 * stride), _mm256_extracti128_si256::<1>(r47));
+        put4(crate::rows::at(d, 4, stride), _mm256_castsi256_si128(r47));
+        put4(crate::rows::at(d, 8, stride), _mm256_extracti128_si256::<1>(r03));
+        put4(crate::rows::at(d, 12, stride), _mm256_extracti128_si256::<1>(r47));
     }
 
     /// AVX2 where the CPU has it and the window leaves room for its 16-byte row
@@ -968,7 +968,7 @@ pub(crate) mod sse2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn luma_eq4_v_avx2(base: *mut u8, stride: usize, alpha: i32, beta: i32) {
-        let r = |k: usize| base.add(k * stride);
+        let r = |k: usize| crate::rows::at(base, k, stride);
         let ld = |k: usize| _mm256_cvtepu8_epi16(_mm_loadu_si128(r(k) as *const __m128i));
         let o = eq4_core256(ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6), ld(7), alpha, beta);
         for (k, v) in o.into_iter().enumerate() {
@@ -1010,9 +1010,9 @@ pub(crate) mod sse2 {
             _mm_storeh_pd(d.add(stride) as *mut f64, _mm_castsi128_pd(x));
         };
         for (k, w) in rows.into_iter().enumerate() {
-            let d = base.add(2 * k * stride);
+            let d = crate::rows::at(base, 2 * k, stride);
             put2(d, _mm256_castsi256_si128(w));
-            put2(d.add(8 * stride), _mm256_extracti128_si256::<1>(w));
+            put2(crate::rows::at(d, 8, stride), _mm256_extracti128_si256::<1>(w));
         }
     }
 
@@ -1085,8 +1085,8 @@ pub(crate) mod sse2 {
         u: *mut u8, v: *mut u8, stride: usize, alpha: i32, beta: i32, tc: &[i8; 4],
     ) {
         let ld = |k: usize| {
-            let a = _mm_loadl_epi64(u.add(k * stride) as *const __m128i);
-            _mm256_cvtepu8_epi16(_mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(a), v.add(k * stride) as *const f64)))
+            let a = _mm_loadl_epi64(crate::rows::at(u, k, stride) as *const __m128i);
+            _mm256_cvtepu8_epi16(_mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(a), crate::rows::at(v, k, stride) as *const f64)))
         };
         let (p1, p0, q0, q1) = (ld(0), ld(1), ld(2), ld(3));
         let (np0, nq0) = if EQ4 {
@@ -1099,7 +1099,7 @@ pub(crate) mod sse2 {
         let (wu, wv) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
         for (p, x) in [(u, wu), (v, wv)] {
             _mm_storel_epi64(p.add(stride) as *mut __m128i, x);
-            _mm_storeh_pd(p.add(2 * stride) as *mut f64, _mm_castsi128_pd(x));
+            _mm_storeh_pd(crate::rows::at(p, 2, stride) as *mut f64, _mm_castsi128_pd(x));
         }
     }
 
@@ -1113,7 +1113,7 @@ pub(crate) mod sse2 {
     ) {
         // Four 4-byte rows from `p`, one per dword.
         let ld4 = |p: *const u8| {
-            let g = |k: usize| p.add(k * stride).cast::<i32>().read_unaligned();
+            let g = |k: usize| crate::rows::at(p, k, stride).cast::<i32>().read_unaligned();
             let x = _mm_cvtsi32_si128(g(0));
             let x = _mm_insert_epi32::<1>(x, g(1));
             let x = _mm_insert_epi32::<2>(x, g(2));
@@ -1126,7 +1126,7 @@ pub(crate) mod sse2 {
             0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
         );
         let top = _mm256_shuffle_epi8(two(ld4(u), ld4(v)), cols);
-        let bot = _mm256_shuffle_epi8(two(ld4(u.add(4 * stride)), ld4(v.add(4 * stride))), cols);
+        let bot = _mm256_shuffle_epi8(two(ld4(crate::rows::at(u, 4, stride)), ld4(crate::rows::at(v, 4, stride))), cols);
         let (p, q) = (_mm256_unpacklo_epi32(top, bot), _mm256_unpackhi_epi32(top, bot));
         let z = _mm256_setzero_si256();
         let (p1, p0) = (_mm256_unpacklo_epi8(p, z), _mm256_unpackhi_epi8(p, z));
@@ -1144,7 +1144,7 @@ pub(crate) mod sse2 {
         let w = _mm256_shuffle_epi8(packus256(np0, nq0), pair);
         macro_rules! put {
             ($p:expr, $x:expr, $($r:literal)*) => {$(
-                $p.add($r * stride + 1).cast::<u16>().write_unaligned(_mm_extract_epi16::<$r>($x) as u16);
+                crate::rows::at($p, $r, stride).add(1).cast::<u16>().write_unaligned(_mm_extract_epi16::<$r>($x) as u16);
             )*};
         }
         let (wu, wv) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));

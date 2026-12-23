@@ -139,7 +139,7 @@ pub fn bi_weight(p: &mut [u8], q: &[u8], w0: i32, w1: i32) {
     #[cfg(target_arch = "x86_64")]
     if (w0.wrapping_add(128) as u32) <= 255
         && (w1.wrapping_add(128) as u32) <= 255
-        && w0 + w1 == 64
+        && w0.wrapping_add(w1) == 64
         && (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
     {
         done = n & !15;
@@ -163,11 +163,14 @@ pub fn bi_weight_onto(p: &mut [u8], ps: usize, q: &[u8], qs: usize, w: usize, h:
     if h == 0 {
         return;
     }
+    // Bounded strides (see `rows::stride`): no product below can wrap.
+    let (ps, qs) = (crate::rows::stride(ps), crate::rows::stride(qs));
     #[cfg(target_arch = "x86_64")]
     if (w0.wrapping_add(128) as u32) <= 255
         && (w1.wrapping_add(128) as u32) <= 255
-        && w0 + w1 == 64
+        && w0.wrapping_add(w1) == 64
         && h & 1 == 0
+        && h <= 16
         && matches!(w, 4 | 8 | 16)
         && (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
     {

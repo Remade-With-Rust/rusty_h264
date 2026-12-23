@@ -55,6 +55,8 @@ pub fn mc_chroma_to(
     fy: u8,
     avg: bool,
 ) -> bool {
+    // Bounded strides (see `rows::stride`): no product below can wrap.
+    let (ss, ds) = (crate::rows::stride(ss), crate::rows::stride(ds));
     #[cfg(target_arch = "x86_64")]
     if (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
         && matches!(w, 2 | 4 | 8)
@@ -148,10 +150,10 @@ mod avx2 {
                     if n == 0 {
                         break;
                     }
-                    u = u.add(2 * ss);
-                    v = v.add(2 * ss);
-                    pu = pu.add(2 * ds);
-                    pv = pv.add(2 * ds);
+                    u = crate::rows::at(u, 2, ss);
+                    v = crate::rows::at(v, 2, ss);
+                    pu = crate::rows::at(pu, 2, ds);
+                    pv = crate::rows::at(pv, 2, ds);
                 }
             };
         }
@@ -176,7 +178,7 @@ mod avx2 {
             let w = _mm256_set1_epi16(pair((8 - fy) * 8, fy * 8));
             rows!({
                 let r1 = row8(u.add(ss), v.add(ss));
-                let r2 = row8(u.add(2 * ss), v.add(2 * ss));
+                let r2 = row8(crate::rows::at(u, 2, ss), crate::rows::at(v, 2, ss));
                 let a = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r0, r1), w);
                 let b = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(r1, r2), w);
                 r0 = r2;
@@ -189,7 +191,7 @@ mod avx2 {
         r0 = _mm256_shuffle_epi8(r0, ab);
         rows!({
             let r1 = _mm256_shuffle_epi8(row8(u.add(ss), v.add(ss)), ab);
-            let r2 = _mm256_shuffle_epi8(row8(u.add(2 * ss), v.add(2 * ss)), ab);
+            let r2 = _mm256_shuffle_epi8(row8(crate::rows::at(u, 2, ss), crate::rows::at(v, 2, ss)), ab);
             let a = _mm256_add_epi16(_mm256_maddubs_epi16(r0, w0), _mm256_maddubs_epi16(r1, w1));
             let b = _mm256_add_epi16(_mm256_maddubs_epi16(r1, w0), _mm256_maddubs_epi16(r2, w1));
             r0 = r2;
@@ -248,8 +250,8 @@ mod avx2 {
         let mut n = h / 2;
         loop {
             let r1 = row(u.add(ss), v.add(ss));
-            u = u.add(2 * ss);
-            v = v.add(2 * ss);
+            u = crate::rows::at(u, 2, ss);
+            v = crate::rows::at(v, 2, ss);
             let r2 = row(u, v);
             put4::<W, A>(pu, pv, ds, packus128_vex(tap(r0, r1), tap(r1, r2)));
             r0 = r2;
@@ -257,8 +259,8 @@ mod avx2 {
             if n == 0 {
                 break;
             }
-            pu = pu.add(2 * ds);
-            pv = pv.add(2 * ds);
+            pu = crate::rows::at(pu, 2, ds);
+            pv = crate::rows::at(pv, 2, ds);
         }
     }
 }

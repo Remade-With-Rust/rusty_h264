@@ -174,7 +174,7 @@ fn refill_window(low: u64, data: &[u8], p: usize) -> u64 {
     // the four index checks -- `p + 4` may wrap in release, so LLVM cannot
     // derive `p + 3 < len` from it. The range `get` is two compares and zero
     // panic paths; keep it.
-    let v = match data.get(p..p + 4) {
+    let v = match data.get(p..p.wrapping_add(4)) {
         Some(c) => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
         None => refill_tail(data, p),
     };
@@ -269,7 +269,7 @@ impl Engine {
     pub fn top_up(&mut self, data: &[u8]) {
         if self.low as u32 == 0 {
             self.low = refill_window(self.low, data, self.byte_pos);
-            self.byte_pos += 4;
+            self.byte_pos = self.byte_pos.wrapping_add(4);
         }
     }
 

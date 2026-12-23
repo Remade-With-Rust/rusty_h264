@@ -8,6 +8,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::geom::Ix;
+
 /// Median of three values (`a + b + c − min − max`).
 #[inline]
 pub fn median3(a: i32, b: i32, c: i32) -> i32 {
@@ -2027,14 +2029,16 @@ pub fn mc_into(
     {
         #[cfg(feature = "profile")]
         mcstats::record(w, h, mv.0 & 3, mv.1 & 3);
-        let (ls, cs, cpad) = (r.w + 2 * r.pad, r.w / 2 + r.pad, r.pad / 2);
+        // Picture sizes and positions inside them: far below any wrap ([`Ix`]).
+        let (w0, h0, pad) = (Ix(r.w), Ix(r.h), Ix(r.pad));
+        let (ls, cs, cpad) = ((w0 + pad * 2).0, (Ix(r.w / 2) + pad).0, Ix(r.pad / 2));
         // The window's first row and column in the padded plane. A negative one wraps to
         // a huge value and fails the comparison, as does a window past the far edge.
-        let wx = (x + r.pad).wrapping_add_signed((mv.0 >> 2) as isize).wrapping_sub(2);
-        let wy = (y + r.pad).wrapping_add_signed((mv.1 >> 2) as isize).wrapping_sub(2);
-        if wx <= (r.w + 2 * r.pad).wrapping_sub(w + 5) && wy <= (r.h + 2 * r.pad).wrapping_sub(h + 5) {
-            let cx = (x / 2 + cpad).wrapping_add_signed((mv.0 >> 3) as isize);
-            let cy = (y / 2 + cpad).wrapping_add_signed((mv.1 >> 3) as isize);
+        let wx = (Ix(x) + pad).0.wrapping_add_signed((mv.0 >> 2) as isize).wrapping_sub(2);
+        let wy = (Ix(y) + pad).0.wrapping_add_signed((mv.1 >> 2) as isize).wrapping_sub(2);
+        if wx <= ls.wrapping_sub((Ix(w) + 5).0) && wy <= (h0 + pad * 2).0.wrapping_sub((Ix(h) + 5).0) {
+            let cx = (Ix(x / 2) + cpad).0.wrapping_add_signed((mv.0 >> 3) as isize);
+            let cy = (Ix(y / 2) + cpad).0.wrapping_add_signed((mv.1 >> 3) as isize);
             let (sy, sc) = (wy.wrapping_mul(ls).wrapping_add(wx), cy.wrapping_mul(cs).wrapping_add(cx));
             if let (Some(sy), Some(su), Some(sv)) = (r.y.get(sy..), r.u.get(sc..), r.v.get(sc..)) {
                 let (fx, fy) = (mv.0 as u8, mv.1 as u8);

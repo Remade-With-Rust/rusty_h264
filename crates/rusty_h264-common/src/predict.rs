@@ -1082,6 +1082,11 @@ pub fn intra8x8_pred(
         }
     };
 
+    // The two filters of every directional mode, over samples of at most 14 bits: a
+    // sum of four such and a rounding term is nowhere near wrapping an `i32`.
+    let three = |a: i32, b: i32, c: i32| a.wrapping_add(b.wrapping_mul(2)).wrapping_add(c).wrapping_add(2) >> 2;
+    let two = |a: i32, b: i32| a.wrapping_add(b).wrapping_add(1) >> 1;
+
     let mut p = [0i32; 64];
     match mode {
         0 => {
@@ -1099,14 +1104,15 @@ pub fn intra8x8_pred(
             }
         }
         2 => {
-            let st: i32 = ft[0..8].iter().sum();
-            let sl: i32 = fl[0..8].iter().sum();
+            // Sixteen samples at most: nowhere near an `i32`.
+            let sum = |s: &[i32]| s.iter().fold(0i32, |a, &b| a.wrapping_add(b));
+            let (st, sl) = (sum(&ft[0..8]), sum(&fl));
             let v = if avail_top && avail_left {
-                (st + sl + 8) >> 4
+                st.wrapping_add(sl).wrapping_add(8) >> 4
             } else if avail_top {
-                (st + 4) >> 3
+                st.wrapping_add(4) >> 3
             } else if avail_left {
-                (sl + 4) >> 3
+                sl.wrapping_add(4) >> 3
             } else {
                 128
             };
@@ -1116,9 +1122,9 @@ pub fn intra8x8_pred(
             for y in 0..8 {
                 for x in 0..8 {
                     p[y * 8 + x] = if x == 7 && y == 7 {
-                        (ft[14] + 3 * ft[15] + 2) >> 2
+                        three(ft[14], ft[15], ft[15])
                     } else {
-                        (ft[x + y] + 2 * ft[x + y + 1] + ft[x + y + 2] + 2) >> 2
+                        three(ft[x + y], ft[x + y + 1], ft[x + y + 2])
                     };
                 }
             }
@@ -1127,11 +1133,11 @@ pub fn intra8x8_pred(
             for y in 0..8i32 {
                 for x in 0..8i32 {
                     p[(y * 8 + x) as usize] = if x > y {
-                        (ttf(x - y - 2) + 2 * ttf(x - y - 1) + ttf(x - y) + 2) >> 2
+                        three(ttf(x - y - 2), ttf(x - y - 1), ttf(x - y))
                     } else if x < y {
-                        (llf(y - x - 2) + 2 * llf(y - x - 1) + llf(y - x) + 2) >> 2
+                        three(llf(y - x - 2), llf(y - x - 1), llf(y - x))
                     } else {
-                        (ft[0] + 2 * fc + fl[0] + 2) >> 2
+                        three(ft[0], fc, fl[0])
                     };
                 }
             }
@@ -1142,14 +1148,14 @@ pub fn intra8x8_pred(
                     let zvr = 2 * x - y;
                     let k = x - (y >> 1);
                     p[(y * 8 + x) as usize] = if zvr >= 0 && zvr % 2 == 0 {
-                        (ttf(k - 1) + ttf(k) + 1) >> 1
+                        two(ttf(k - 1), ttf(k))
                     } else if zvr >= 0 {
-                        (ttf(k - 2) + 2 * ttf(k - 1) + ttf(k) + 2) >> 2
+                        three(ttf(k - 2), ttf(k - 1), ttf(k))
                     } else if zvr == -1 {
-                        (fl[0] + 2 * fc + ft[0] + 2) >> 2
+                        three(fl[0], fc, ft[0])
                     } else {
                         let j = y - 2 * x;
-                        (llf(j - 1) + 2 * llf(j - 2) + llf(j - 3) + 2) >> 2
+                        three(llf(j - 1), llf(j - 2), llf(j - 3))
                     };
                 }
             }
@@ -1160,14 +1166,14 @@ pub fn intra8x8_pred(
                     let zhd = 2 * y - x;
                     let k = y - (x >> 1);
                     p[(y * 8 + x) as usize] = if zhd >= 0 && zhd % 2 == 0 {
-                        (llf(k - 1) + llf(k) + 1) >> 1
+                        two(llf(k - 1), llf(k))
                     } else if zhd >= 0 {
-                        (llf(k - 2) + 2 * llf(k - 1) + llf(k) + 2) >> 2
+                        three(llf(k - 2), llf(k - 1), llf(k))
                     } else if zhd == -1 {
-                        (fl[0] + 2 * fc + ft[0] + 2) >> 2
+                        three(fl[0], fc, ft[0])
                     } else {
                         let j = x - 2 * y;
-                        (ttf(j - 1) + 2 * ttf(j - 2) + ttf(j - 3) + 2) >> 2
+                        three(ttf(j - 1), ttf(j - 2), ttf(j - 3))
                     };
                 }
             }
@@ -1177,9 +1183,9 @@ pub fn intra8x8_pred(
                 for x in 0..8 {
                     let k = x + (y >> 1);
                     p[y * 8 + x] = if y % 2 == 0 {
-                        (ft[k] + ft[k + 1] + 1) >> 1
+                        two(ft[k], ft[k + 1])
                     } else {
-                        (ft[k] + 2 * ft[k + 1] + ft[k + 2] + 2) >> 2
+                        three(ft[k], ft[k + 1], ft[k + 2])
                     };
                 }
             }
@@ -1191,11 +1197,11 @@ pub fn intra8x8_pred(
                     let zhu = x + 2 * y;
                     let k = y + (x >> 1);
                     p[y * 8 + x] = if zhu < 13 && zhu % 2 == 0 {
-                        (fl[k] + fl[k + 1] + 1) >> 1
+                        two(fl[k], fl[k + 1])
                     } else if zhu < 13 {
-                        (fl[k] + 2 * fl[k + 1] + fl[k + 2] + 2) >> 2
+                        three(fl[k], fl[k + 1], fl[k + 2])
                     } else if zhu == 13 {
-                        (fl[6] + 3 * fl[7] + 2) >> 2
+                        three(fl[6], fl[7], fl[7])
                     } else {
                         fl[7]
                     };

@@ -92,7 +92,8 @@ fn in_place<const N: usize>(rec: &mut [u8], off: usize, stride: usize, f: impl F
 pub fn flat_add_4x4_at(rval: i32, rec: &mut [u8], off: usize, stride: usize) {
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(off + 3 * stride + 4 <= rec.len());
+        let stride = crate::rows::stride(stride);
+        assert!(rec.len().checked_sub(off).is_some_and(|room| 3 * stride + 4 <= room));
         crate::census::FLAT_ADD_4X4.base();
         // SAFETY: the 4x4 window was just tested. The kernel reads two rows before it
         // stores them, so source and destination may be the same block.
@@ -112,7 +113,8 @@ pub fn flat_add_4x4_at(rval: i32, rec: &mut [u8], off: usize, stride: usize) {
 pub fn flat_add_8x8_at(dc: [i32; 4], rec: &mut [u8], off: usize, stride: usize) {
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(off + 7 * stride + 8 <= rec.len());
+        let stride = crate::rows::stride(stride);
+        assert!(rec.len().checked_sub(off).is_some_and(|room| 7 * stride + 8 <= room));
         // SAFETY: the 8x8 window was just tested; SSE2 is part of x86-64.
         unsafe { x86::flat_add_8x8_ptr(dc, rec.as_mut_ptr().add(off), stride) };
     }
@@ -252,7 +254,7 @@ mod x86 {
                 (_mm_unpackhi_epi64(add, add), _mm_unpackhi_epi64(sub, sub))
             };
             for r in 0..2 {
-                let x = p.add((half * 4 + r * 2) * stride);
+                let x = crate::rows::at(p, half * 4 + r * 2, stride);
                 let y = x.add(stride);
                 let v = _mm_loadh_pd(_mm_load_sd(x as *const f64), y as *const f64);
                 let v = _mm_subs_epu8(_mm_adds_epu8(_mm_castpd_si128(v), a), s);

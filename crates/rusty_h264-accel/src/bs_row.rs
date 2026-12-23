@@ -186,7 +186,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn four_rows(p: *const u8, s: usize) -> __m128i {
-        let at = |k: usize| p.add(k * s).cast::<i32>().read_unaligned();
+        let at = |k: usize| crate::rows::at(p, k, s).cast::<i32>().read_unaligned();
         let v = _mm_cvtsi32_si128(at(0));
         let v = _mm_insert_epi32(v, at(1), 1);
         let v = _mm_insert_epi32(v, at(2), 2);
@@ -197,7 +197,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn vectors(p: *const (i16, i16), s: usize) -> [__m256i; 2] {
-        let at = |k: usize| _mm_loadu_si128(p.add(k * s).cast());
+        let at = |k: usize| _mm_loadu_si128(crate::rows::at(p, k, s).cast());
         [
             _mm256_inserti128_si256(_mm256_castsi128_si256(at(0)), at(1), 1),
             _mm256_inserti128_si256(_mm256_castsi128_si256(at(2)), at(3), 1),
@@ -297,7 +297,7 @@ mod x86 {
         let mut left_nz = _mm_setzero_si128();
         for (x, bottom) in above.iter_mut().enumerate() {
             debug_assert!(x < n);
-            let p = start + 4 * x;
+            let p = start.wrapping_add(x << 2);
             let t8 = *g.t8.get_unchecked(x);
             let mut keep = edges;
             edges = rest;
@@ -320,7 +320,7 @@ mod x86 {
             let uncoded = _mm256_cmpeq_epi8(_mm256_or_si256(nc, nn), zero);
 
             let mv0 = vectors(g.mv0.as_ptr().add(p), s);
-            let nb0 = around(mv0, left_mv0, g.mv0.as_ptr().add(p - up));
+            let nb0 = around(mv0, left_mv0, g.mv0.as_ptr().add(p.wrapping_sub(up)));
             left_mv0 = mv0;
             let (r0, t0) = pictures(g.ref0.as_ptr().add(p), s, up, ids0);
             let (c0, n0) = pairs(r0, left_r0, t0);
@@ -330,7 +330,7 @@ mod x86 {
             let mut same = _mm256_and_si256(_mm256_cmpeq_epi8(c0, n0), _mm256_or_si256(near(mv0, nb0), none0));
             if L1 {
                 let mv1 = vectors(g.mv1.as_ptr().add(p), s);
-                let nb1 = around(mv1, left_mv1, g.mv1.as_ptr().add(p - up));
+                let nb1 = around(mv1, left_mv1, g.mv1.as_ptr().add(p.wrapping_sub(up)));
                 left_mv1 = mv1;
                 let (r1, t1) = pictures(g.ref1.as_ptr().add(p), s, up, ids1);
                 let (c1, n1) = pairs(r1, left_r1, t1);

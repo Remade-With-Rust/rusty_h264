@@ -13,6 +13,7 @@
 
 use super::{WeightTable, DQ8_FLAT, DQ_FLAT_SCAN, ZERO_CAC, ZERO_LUMA_SCAN};
 use crate::{Ref, RefFrame, LPAD};
+use rusty_h264_common::geom::Ix;
 use rusty_h264_common::inter::{bi_weight_onto, mc_into, weight_rows, PlanesMut, RefPlanes};
 use rusty_h264_common::predict::{add_4x4_dc_at, add_4x4_scan_at, add_8x8_at, add_8x8_dc4_at, LUMA_4X4_SCAN_XY};
 use rusty_h264_common::transform::{
@@ -54,7 +55,7 @@ fn with_planes(rf: &RefFrame, f: impl FnOnce(&RefPlanes)) {
 /// `rf` into `pic`; with `avg`, averaged onto the prediction already there.
 #[inline(never)]
 fn block(rf: &RefFrame, pic: &mut PlanesMut, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), avg: bool) {
-    let (at_y, at_c) = (y * pic.ls + x, y / 2 * pic.cs + x / 2);
+    let (at_y, at_c) = ((Ix(y) * pic.ls + x).0, (Ix(y / 2) * pic.cs + x / 2).0);
     with_planes(rf, |r| mc_into(r, pic, x, y, at_y, at_c, w, h, mv, avg));
 }
 
@@ -65,7 +66,7 @@ fn block_weighted(rf: &RefFrame, pic: &mut PlanesMut, x: usize, y: usize, w: usi
     let (mut sy, mut su, mut sv) = ([0u8; 256], [0u8; 64], [0u8; 64]);
     let mut stage = PlanesMut { y: &mut sy, u: &mut su, v: &mut sv, ls: 16, cs: 8 };
     with_planes(rf, |r| mc_into(r, &mut stage, x, y, 0, 0, w, h, mv, false));
-    let (at_y, at_c) = (y * pic.ls + x, y / 2 * pic.cs + x / 2);
+    let (at_y, at_c) = ((Ix(y) * pic.ls + x).0, (Ix(y / 2) * pic.cs + x / 2).0);
     bi_weight_onto(&mut pic.y[at_y..], pic.ls, &sy, 16, w, h, w0, w1);
     bi_weight_onto(&mut pic.u[at_c..], pic.cs, &su, 8, w / 2, h / 2, w0, w1);
     bi_weight_onto(&mut pic.v[at_c..], pic.cs, &sv, 8, w / 2, h / 2, w0, w1);
@@ -78,9 +79,9 @@ fn block_weighted(rf: &RefFrame, pic: &mut PlanesMut, x: usize, y: usize, w: usi
 fn weight(wt: &WeightTable, refi: usize, pic: &mut PlanesMut, x: usize, y: usize, w: usize, h: usize) {
     let (lw, lo) = wt.luma_wo(0, refi);
     if (lw, lo) != (1 << wt.luma_log2_denom, 0) {
-        weight_rows(&mut pic.y[y * pic.ls + x..], pic.ls, w, h, lw, lo, wt.luma_log2_denom);
+        weight_rows(&mut pic.y[(Ix(y) * pic.ls + x).0..], pic.ls, w, h, lw, lo, wt.luma_log2_denom);
     }
-    let at = y / 2 * pic.cs + x / 2;
+    let at = (Ix(y / 2) * pic.cs + x / 2).0;
     for cc in 0..2 {
         let (cw, co) = wt.chroma_wo(0, refi, cc);
         if (cw, co) != (1 << wt.chroma_log2_denom, 0) {
@@ -136,9 +137,9 @@ pub(super) fn motion_key(mv: (i16, i16), refi: usize) -> u64 {
 pub(super) fn p_macroblock(refs: &[Ref], wt: Option<&WeightTable>, pic: &mut PlanesMut, mbx: usize, mby: usize, k: &[u64; 16]) {
     let _ms = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecMcStage);
     let mut rect = |x4: usize, y4: usize, w: usize, h: usize| {
-        let m = k[(y4 * 4 + x4) & 15];
+        let m = k[(Ix(y4) * 4 + x4).0 & 15];
         let mv = (m as i16 as i32, (m >> 16) as i16 as i32);
-        p_part(refs, wt, pic, (m >> 32) as usize, mbx * 16 + x4 * 4, mby * 16 + y4 * 4, w, h, mv);
+        p_part(refs, wt, pic, (m >> 32) as usize, (Ix(mbx) * 16 + Ix(x4) * 4).0, (Ix(mby) * 16 + Ix(y4) * 4).0, w, h, mv);
     };
     // A half or the whole can only be uniform if its quadrants are: decide those first,
     // then compare the four quadrants by their first block.
@@ -162,7 +163,7 @@ pub(super) fn p_macroblock(refs: &[Ref], wt: Option<&WeightTable>, pic: &mut Pla
         }
     }
     for (x, y) in [(0, 0), (2, 0), (0, 2), (2, 2)] {
-        let [a, b, c, d] = quad(y * 4 + x);
+        let [a, b, c, d] = quad((Ix(y) * 4 + x).0);
         if (a ^ b) | (a ^ c) | (a ^ d) == 0 {
             rect(x, y, 8, 8);
         } else if a == b && c == d {
@@ -217,7 +218,7 @@ pub(super) fn b_region(
 /// sum carries into the next.
 #[inline(always)]
 fn nonzero_bytes(v: [u8; 8]) -> u64 {
-    (u64::from_le_bytes(v) + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080
+    u64::from_le_bytes(v).wrapping_add(0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080
 }
 
 /// Adds an inter macroblock's residual to the prediction already in the picture.
@@ -242,7 +243,7 @@ pub(super) fn add_residual(
 ) {
     let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecResidAdd);
     let (ls, cs) = (pic.ls, pic.cs);
-    let at = (mb_y * ls + mb_x) * 16;
+    let at = ((Ix(mb_y) * ls + mb_x) * 16).0;
     let half = |k: usize| nonzero_bytes(core::array::from_fn(|i| nnzs[k + i]));
     let coded = [half(0), half(8)];
     if let Some(l8) = luma8 {
@@ -253,7 +254,7 @@ pub(super) fn add_residual(
                     Some(s) => dequantize_8x8_dq(levels, &Dequant8Qp::build(qp, &s[1])),
                     None => dequantize_8x8_dq(levels, &DQ8_FLAT[(qp as usize).min(51)]),
                 };
-                add_8x8_at(&deq, pic.y, at + ((b8 >> 1) * ls + (b8 & 1)) * 8, ls);
+                add_8x8_at(&deq, pic.y, (Ix(at) + (Ix(b8 >> 1) * ls + (b8 & 1)) * 8).0, ls);
             }
         }
     } else if coded != [0, 0] {
@@ -262,13 +263,13 @@ pub(super) fn add_residual(
         let dq = dequant_scan(scaling, qp, 3, &mut own);
         for (first, mut left) in [(0, coded[0]), (8, coded[1])] {
             while left != 0 {
-                let blk = first + (left.trailing_zeros() >> 3) as usize;
+                let blk = first | (left.trailing_zeros() >> 3) as usize;
                 left &= left - 1;
                 let (bx, by) = LUMA_4X4_SCAN_XY[blk & 15];
-                let (scan, off) = (&scans[blk & 15], at + (by * ls + bx) * 4);
+                let (scan, off) = (&scans[blk & 15], (Ix(at) + (Ix(by) * ls + bx) * 4).0);
                 if nnzs[blk & 15] == 1 && scan[0] != 0 {
                     // DC only: the transform of one coefficient is flat.
-                    add_4x4_dc_at((dequant_first(scan[0], dq) + 32) >> 6, pic.y, off, ls);
+                    add_4x4_dc_at(round6(dequant_first(scan[0], dq)), pic.y, off, ls);
                 } else {
                     add_4x4_scan_at::<false>(scan, dq, 0, pic.y, off, ls);
                 }
@@ -278,7 +279,7 @@ pub(super) fn add_residual(
     if cbp_chroma == 0 {
         return;
     }
-    let at = (mb_y * cs + mb_x) * 8;
+    let at = ((Ix(mb_y) * cs + mb_x) * 8).0;
     for c in 0..2 {
         let plane = if c == 0 { &mut *pic.u } else { &mut *pic.v };
         let dc = match scaling {
@@ -302,10 +303,17 @@ pub(super) fn dequant_scan<'a>(scaling: Option<&[[i32; 16]; 6]>, qp: u8, list: u
     }
 }
 
+/// The inverse transform's last step on a lone DC. A damaged stream can carry any level,
+/// so this wraps as the transform's own sums do.
+#[inline(always)]
+fn round6(d: i32) -> i32 {
+    d.wrapping_add(32) >> 6
+}
+
 /// The first coefficient of a scan, dequantized.
 #[inline]
 pub(super) fn dequant_first(level: i32, dq: &DequantQp) -> i32 {
-    level.wrapping_mul(dq.ls[0]).wrapping_add(dq.add) >> dq.sr
+    level.wrapping_mul(dq.ls[0]).wrapping_add(dq.add).wrapping_shr(dq.sr as u32)
 }
 
 /// Adds the four 4x4 residuals of an 8x8 block whose first coefficients `dc` were coded
@@ -325,16 +333,16 @@ pub(super) fn add_8x8_of_4x4<'a>(
     if n == [0; 4] {
         // DC alone: four flat residuals, one pass over the 8x8 block.
         if *dc != [0; 4] {
-            add_8x8_dc4_at(dc.map(|d| (d + 32) >> 6), plane, at, stride);
+            add_8x8_dc4_at(dc.map(round6), plane, at, stride);
         }
         return;
     }
     for k in 0..4 {
-        let off = at + ((k >> 1) * stride + (k & 1)) * 4;
+        let off = (Ix(at) + (Ix(k >> 1) * stride + (k & 1)) * 4).0;
         if n[k] != 0 {
             add_4x4_scan_at::<true>(ac(k), dq, dc[k], plane, off, stride);
         } else if dc[k] != 0 {
-            add_4x4_dc_at((dc[k] + 32) >> 6, plane, off, stride);
+            add_4x4_dc_at(round6(dc[k]), plane, off, stride);
         }
     }
 }

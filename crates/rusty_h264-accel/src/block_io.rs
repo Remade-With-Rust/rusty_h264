@@ -18,7 +18,7 @@ pub fn column<const N: usize>(plane: &[u8], off: usize, stride: usize) -> [u8; N
     assert!(window(plane.len(), off, stride, N, 1));
     // SAFETY: the last row's sample was just shown to be inside the plane, and every
     // other row lies before it.
-    core::array::from_fn(|r| unsafe { *plane.get_unchecked(off + r * stride) })
+    core::array::from_fn(|r| unsafe { *plane.get_unchecked(off.wrapping_add(r.wrapping_mul(stride))) })
 }
 
 /// Stores the `N * N` block `src` (packed rows) at `off`. Panics if `src` is shorter
@@ -32,7 +32,7 @@ pub fn put_block<const N: usize>(src: &[u8], plane: &mut [u8], off: usize, strid
     unsafe {
         let (s, d) = (src.as_ptr(), plane.as_mut_ptr().add(off));
         for r in 0..N {
-            core::ptr::copy_nonoverlapping(s.add(r * N), d.add(r * stride), N);
+            core::ptr::copy_nonoverlapping(s.add(r * N), crate::rows::at(d, r, stride), N);
         }
     }
 }

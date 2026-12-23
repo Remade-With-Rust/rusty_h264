@@ -71,6 +71,11 @@ pub(crate) mod rows {
         /// # Safety
         /// As [`pointer::add`]: the result must stay inside the allocation.
         unsafe fn plus(self, n: usize) -> Self;
+        /// `self.sub(n)`.
+        ///
+        /// # Safety
+        /// As [`pointer::sub`]: the result must stay inside the allocation.
+        unsafe fn minus(self, n: usize) -> Self;
     }
     impl<T> Ptr for *const T {
         #[inline(always)]
@@ -78,12 +83,22 @@ pub(crate) mod rows {
             // SAFETY: forwarded contract of `pointer::add`.
             unsafe { self.add(n) }
         }
+        #[inline(always)]
+        unsafe fn minus(self, n: usize) -> Self {
+            // SAFETY: forwarded contract of `pointer::sub`.
+            unsafe { self.sub(n) }
+        }
     }
     impl<T> Ptr for *mut T {
         #[inline(always)]
         unsafe fn plus(self, n: usize) -> Self {
             // SAFETY: forwarded contract of `pointer::add`.
             unsafe { self.add(n) }
+        }
+        #[inline(always)]
+        unsafe fn minus(self, n: usize) -> Self {
+            // SAFETY: forwarded contract of `pointer::sub`.
+            unsafe { self.sub(n) }
         }
     }
 
@@ -101,6 +116,33 @@ pub(crate) mod rows {
         );
         // SAFETY: in-allocation by the caller's contract (module docs).
         unsafe { p.plus(k.wrapping_mul(stride)) }
+    }
+
+    /// `p - k * stride` elements: [`at`], upwards.
+    ///
+    /// # Safety
+    /// The result must lie inside the allocation `p` points into.
+    #[inline(always)]
+    pub(crate) unsafe fn before<P: Ptr>(p: P, k: usize, stride: usize) -> P {
+        debug_assert!(k.checked_mul(stride).is_some_and(|o| o <= isize::MAX as usize));
+        // SAFETY: in-allocation by the caller's contract.
+        unsafe { p.minus(k.wrapping_mul(stride)) }
+    }
+
+    /// The widest stride [`stride`] passes on: 134 million samples, a thousand times
+    /// the widest picture H.264 allows. Twenty such rows still fit a 32-bit `usize`.
+    const MAX_STRIDE: usize = (1 << 27) - 1;
+
+    /// `s`, bounded for the compiler. The entry points whose row counts are at most 16
+    /// use the result for the bounds test AND for the kernel, so the test's products
+    /// cannot wrap into a false "fits" in any build, and no overflow test is left in
+    /// one that asks for them. A larger stride is a caller's mistake: it panics in a
+    /// debug build and addresses other rows of the same buffers, still inside them,
+    /// otherwise.
+    #[inline(always)]
+    pub(crate) fn stride(s: usize) -> usize {
+        debug_assert!(s <= MAX_STRIDE, "stride {s}");
+        s & MAX_STRIDE
     }
 
     /// `len >= K * stride + tail`, decided without forming `K * stride`: exact,

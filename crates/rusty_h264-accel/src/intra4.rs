@@ -255,7 +255,7 @@ unsafe fn block_avx2(mode: u8, p: *mut u8, stride: usize, a: *const u8, right: b
     // neighbours are the blocks just decoded, and a load across two stores still in
     // flight has to wait for both.
     let four = |p: *const u8| (p as *const i32).read_unaligned();
-    let left = |r: usize| *p.add(r * stride).sub(1) as i32;
+    let left = |r: usize| *crate::rows::at(p, r, stride).sub(1) as i32;
     let n = _mm_insert_epi32::<1>(_mm_cvtsi32_si128(four(a.add(1))), four(a.add(5)));
     let n = _mm_insert_epi8::<9>(_mm_insert_epi8::<8>(n, *a as i32), left(0));
     let n = _mm_insert_epi8::<11>(_mm_insert_epi8::<10>(n, left(1)), left(2));
@@ -286,7 +286,7 @@ unsafe fn block_avx2(mode: u8, p: *mut u8, stride: usize, a: *const u8, right: b
 #[target_feature(enable = "sse4.1")]
 unsafe fn put4(p: *mut u8, stride: usize, v: std::arch::x86_64::__m128i) {
     use std::arch::x86_64::*;
-    let at = |r: usize| p.add(r * stride) as *mut i32;
+    let at = |r: usize| crate::rows::at(p, r, stride) as *mut i32;
     at(0).write_unaligned(_mm_cvtsi128_si32(v));
     at(1).write_unaligned(_mm_extract_epi32::<1>(v));
     at(2).write_unaligned(_mm_extract_epi32::<2>(v));

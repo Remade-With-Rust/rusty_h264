@@ -77,6 +77,8 @@ fn scalar_to(t: &[u8], ts: usize, dst: &mut [u8], ds: usize, w: usize, h: usize,
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn mc_luma_to(t: &[u8], ts: usize, dst: &mut [u8], ds: usize, w: usize, h: usize, fx: u8, fy: u8, avg: bool) -> bool {
+    // Bounded strides (see `rows::stride`): no product below can wrap.
+    let (ts, ds) = (crate::rows::stride(ts), crate::rows::stride(ds));
     #[cfg(target_arch = "x86_64")]
     if (cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2"))
         && matches!(w, 4 | 8 | 16)
@@ -123,8 +125,8 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub unsafe fn run<const W: usize, const A: bool>(s: *const u8, ts: usize, d: *mut u8, ds: usize, h: usize, fx: u8, fy: u8) {
-        let g = s.add(2 * ts + 2); // the block's integer sample
-        let row = s.add(2 * ts); // its row, at the first horizontal tap
+        let g = crate::rows::at(s, 2, ts).add(2); // the block's integer sample
+        let row = crate::rows::at(s, 2, ts); // its row, at the first horizontal tap
         let col = s.add(2); // its column, at the first vertical tap
         match fy << 2 | fx {
             0b00_00 => copy::<W, A>(g, ts, d, ds, h),
@@ -245,10 +247,10 @@ mod avx2 {
         let (mut g, mut d) = (g, d);
         for _ in 0..h / 4 {
             for r in 0..4 {
-                put1::<W, A>(d.add(r * ds), get1::<W>(g.add(r * ts)));
+                put1::<W, A>(crate::rows::at(d, r, ds), get1::<W>(crate::rows::at(g, r, ts)));
             }
-            g = g.wrapping_add(4 * ts);
-            d = d.wrapping_add(4 * ds);
+            g = g.wrapping_add(ts << 2);
+            d = d.wrapping_add(ds << 2);
         }
     }
 
@@ -264,9 +266,9 @@ mod avx2 {
                 o = _mm256_avg_epu8(o, two(f, f.add(ts)));
             }
             put2::<W, A>(d, ds, o);
-            s = s.wrapping_add(2 * ts);
-            f = f.wrapping_add(2 * ts);
-            d = d.wrapping_add(2 * ds);
+            s = s.wrapping_add(ts << 1);
+            f = f.wrapping_add(ts << 1);
+            d = d.wrapping_add(ds << 1);
         }
     }
 
@@ -308,12 +310,12 @@ mod avx2 {
         unsafe fn new(s: *const u8, ts: usize) -> Self {
             let z = _mm256_setzero_si256();
             if W == 16 {
-                let w = [Self::wide(s), Self::wide(s.add(ts)), Self::wide(s.add(2 * ts)), Self::wide(s.add(3 * ts)), Self::wide(s.add(4 * ts))];
-                Column { s: s.add(5 * ts), ts, w, last: _mm_setzero_si128() }
+                let w = [Self::wide(s), Self::wide(s.add(ts)), Self::wide(crate::rows::at(s, 2, ts)), Self::wide(crate::rows::at(s, 3, ts)), Self::wide(crate::rows::at(s, 4, ts))];
+                Column { s: crate::rows::at(s, 5, ts), ts, w, last: _mm_setzero_si128() }
             } else {
-                let r: [__m128i; 5] = [Self::narrow(s), Self::narrow(s.add(ts)), Self::narrow(s.add(2 * ts)), Self::narrow(s.add(3 * ts)), Self::narrow(s.add(4 * ts))];
+                let r: [__m128i; 5] = [Self::narrow(s), Self::narrow(s.add(ts)), Self::narrow(crate::rows::at(s, 2, ts)), Self::narrow(crate::rows::at(s, 3, ts)), Self::narrow(crate::rows::at(s, 4, ts))];
                 let w = [Self::pairs(r[0], r[1], r[2]), Self::pairs(r[2], r[3], r[4]), z, z, z];
-                Column { s: s.add(5 * ts), ts, w, last: r[4] }
+                Column { s: crate::rows::at(s, 5, ts), ts, w, last: r[4] }
             }
         }
 
@@ -323,7 +325,7 @@ mod avx2 {
         #[target_feature(enable = "avx2")]
         unsafe fn next2(&mut self) -> (__m256i, __m256i) {
             let (p, q) = (self.s, self.s.add(self.ts));
-            self.s = self.s.wrapping_add(2 * self.ts);
+            self.s = self.s.wrapping_add(self.ts << 1);
             if W == 16 {
                 let [a, b, c, d, e] = self.w;
                 let (f, g) = (Self::wide(p), Self::wide(q));
@@ -376,8 +378,8 @@ mod avx2 {
                     o = _mm256_avg_epu8(o, two(f, f.add(ts)));
                 }
                 put2::<W, A>(d, ds, o);
-                f = f.wrapping_add(2 * ts);
-                d = d.wrapping_add(2 * ds);
+                f = f.wrapping_add(ts << 1);
+                d = d.wrapping_add(ds << 1);
             }
         }
     }
@@ -401,7 +403,7 @@ mod avx2 {
         // `x` holds the filtered rows before the next ones. 16 wide: x[k] is row r + k.
         // Narrow: x[k] holds rows r + k and r + k + 1 in its lanes; the odd pairs are
         // filtered, the even ones put together from their neighbours, and x[4] is unused.
-        let row = |r: usize| s.add(r * ts);
+        let row = |r: usize| crate::rows::at(s, r, ts);
         let between = |a: __m256i, b: __m256i| _mm256_permute2x128_si256::<0x21>(a, b);
         let mut x: [__m256i; 5];
         if W == 16 {
@@ -422,7 +424,7 @@ mod avx2 {
                     let g = htap::<W>(n, n.add(ts));
                     (between(e, g), g, g)
                 };
-                n = n.wrapping_add(2 * ts);
+                n = n.wrapping_add(ts << 1);
                 let r0 = ctap(a, b, c, e, f, g);
                 let r1 = if W == 16 { ctap(b, c, e, f, g, i) } else { r0 };
                 let mut o = join::<W>(r0, r1);
@@ -437,7 +439,7 @@ mod avx2 {
                 };
                 o = fin::<W>(o);
                 put2::<W, A>(d, ds, o);
-                d = d.wrapping_add(2 * ds);
+                d = d.wrapping_add(ds << 1);
                 x = [c, e, f, g, i];
             }
         }

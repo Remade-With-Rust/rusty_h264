@@ -127,7 +127,8 @@ pub fn idct8x8_add(
 pub fn idct8x8_add_at(coeffs: &[i32; 64], rec: &mut [u8], off: usize, stride: usize) {
     #[cfg(target_arch = "x86_64")]
     if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
-        assert!(off + 7 * stride + 8 <= rec.len());
+        let stride = crate::rows::stride(stride);
+        assert!(rec.len().checked_sub(off).is_some_and(|room| 7 * stride + 8 <= room));
         crate::census::IDCT8X8_ADD.wide();
         // SAFETY: AVX2 is present, the 8x8 window was just tested, `coeffs` is a fixed
         // array. Each row is read before it is stored, so source and destination may be
@@ -281,7 +282,7 @@ mod x86 {
             );
             let p16 = _mm_cvtepu8_epi16(_mm_loadl_epi64(crate::rows::at(pp, r, p_stride) as *const __m128i));
             let s = _mm_adds_epi16(r16, p16);
-            _mm_storel_epi64(rp.add(r * r_stride) as *mut __m128i, packus128_vex(s, s));
+            _mm_storel_epi64(crate::rows::at(rp, r, r_stride) as *mut __m128i, packus128_vex(s, s));
         }
     }
 }

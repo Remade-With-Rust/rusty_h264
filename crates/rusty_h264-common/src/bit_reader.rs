@@ -58,7 +58,8 @@ impl<'a> BitReader<'a> {
 
     /// Total number of bits in the buffer.
     pub fn bit_len(&self) -> usize {
-        self.data.len() * 8
+        // A buffer of 2^61 bytes does not exist.
+        self.data.len().wrapping_mul(8)
     }
 
     /// `more_rbsp_data()` (spec §7.2): true while the read position is before the
@@ -113,7 +114,7 @@ impl<'a> BitReader<'a> {
             return Err(OutOfData);
         };
         let bit = (byte >> (7 - (self.pos % 8))) & 1;
-        self.pos += 1;
+        self.pos = self.pos.wrapping_add(1);
         Ok(bit == 1)
     }
 
@@ -179,10 +180,12 @@ impl<'a> BitReader<'a> {
     /// that `read_bit`'s per-bit bounds check provided.
     #[inline]
     pub fn skip_bits(&mut self, n: u32) -> Result<(), OutOfData> {
-        if self.pos + n as usize > self.bit_len() {
+        // As in [`Cursor::skip`].
+        let np = self.pos.wrapping_add(n as usize);
+        if np > self.bit_len() {
             return Err(OutOfData);
         }
-        self.pos += n as usize;
+        self.pos = np;
         Ok(())
     }
 
@@ -329,14 +332,16 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     pub fn peek(&self, n: u32) -> u32 {
         debug_assert!(n <= 24);
-        self.peek24() >> (24 - n)
+        // `n <= 24`; the wrapping forms only drop the tests of that.
+        self.peek24().wrapping_shr(24u32.wrapping_sub(n))
     }
 
     /// Consume `n` bits; rejects a run past the end of the buffer.
     #[inline(always)]
     pub fn skip(&mut self, n: u32) -> Result<(), OutOfData> {
-        let np = self.pos + n as usize;
-        if np > self.data.len() * 8 {
+        // `pos` is at most the buffer's length in bits, `n` at most 32: no wrap.
+        let np = self.pos.wrapping_add(n as usize);
+        if np > self.data.len().wrapping_mul(8) {
             return Err(OutOfData);
         }
         self.pos = np;

@@ -1585,8 +1585,10 @@ pub fn inverse_quant_chroma_dc_weighted(levels: &[i32; 4], qp: u8, w00: i32) -> 
 
 /// 2×2 Hadamard for a chroma DC block (its own inverse up to scale).
 pub fn hadamard_2x2(dc: &[i32; 4]) -> [i32; 4] {
-    let (a, b, c, d) = (dc[0], dc[1], dc[2], dc[3]);
-    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+    use core::num::Wrapping as W;
+    // Sums of four 16-bit levels, or of four transform DCs below 2^20.
+    let (a, b, c, d) = (W(dc[0]), W(dc[1]), W(dc[2]), W(dc[3]));
+    [(a + b + c + d).0, (a - b + c - d).0, (a + b - c - d).0, (a - b - c + d).0]
 }
 
 /// Forward transform + quantization of a chroma DC block (4 coeffs, spec §8.5.11).
@@ -1613,11 +1615,13 @@ pub fn inverse_quant_chroma_dc(levels: &[i32; 4], qp: u8) -> [i32; 4] {
     let _g = crate::prof::scope(crate::prof::Stage::Dequant);
     let g = hadamard_2x2(levels);
     let m = (qp % 6) as usize;
-    let shift = (qp / 6) as i32;
-    let level_scale = 16 * NORM_ADJUST[m][0];
+    let shift = u32::from(qp / 6);
+    // Below 2^18 times 16 * 29, then up to 8 bits: wraps only on a damaged stream, and
+    // then as every build without overflow checks does.
+    let level_scale = NORM_ADJUST[m][0] << 4;
     let mut out = [0i32; 4];
     for (o, &gv) in out.iter_mut().zip(g.iter()) {
-        *o = ((gv * level_scale) << shift) >> 5;
+        *o = gv.wrapping_mul(level_scale).wrapping_shl(shift) >> 5;
     }
     out
 }
