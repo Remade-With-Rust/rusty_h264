@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the call waiting for ever.
 - A slice that fails part way no longer leaves its modes for the next one, and a block
   whose reference picture is missing is zero.
+- Macroblocks that a damaged stream decodes a second time are deblocked by their new
+  motion, the same in every build.
 
 ### Changed
 

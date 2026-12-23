@@ -346,6 +346,9 @@ pub struct FrameDecoder {
     pic_ids: Option<[[u8; 16]; 2]>,
     /// Rows packed so far when the last one derived came from records, else behind.
     pk_rows: usize,
+    /// Macroblocks of a row whose strengths were already derived have changed since. The
+    /// rows below come from freshly built records.
+    redecoded: bool,
     /// Two-row rolling window of packed records (prev = row r-1, cur = row r).
     pk_prev: Vec<rusty_h264_common::deblock::MbPack>,
     pk_cur: Vec<rusty_h264_common::deblock::MbPack>,
@@ -1000,6 +1003,7 @@ impl FrameDecoder {
             bs_above: pool.bs_above,
             pic_ids: None,
             pk_rows: 0,
+            redecoded: false,
             pk_prev: {
                 let mut v = pool.pk_prev;
                 v.clear();
@@ -1449,6 +1453,17 @@ impl FrameDecoder {
     fn open_slice_uneven(&mut self, first: usize, covered: usize, failed: bool, lists: usize) {
         let (mbw, w4) = (self.mb_w.max(1), self.mb_w * 4);
         let row = |mb: usize, k: usize| (mb / mbw * 4 + k) * w4 + mb % mbw * 4;
+        if failed || first < covered {
+            // From here on macroblocks were left half decoded, or are decoded a second
+            // time: what was noted about them, and about rows already derived, is void.
+            let from = first.min(covered);
+            self.mb_kind[from..].fill(rusty_h264_common::deblock::MB_KIND_UNSET);
+            self.mb_umot[from..].fill(false);
+            if from < self.bs_rows * mbw {
+                self.redecoded = true;
+                self.pk_rows = usize::MAX;
+            }
+        }
         for mb in covered..first {
             for a in (0..4).flat_map(|k| row(mb, k)..row(mb, k) + 4) {
                 if !self.coded_y[a] {
@@ -1595,9 +1610,27 @@ impl FrameDecoder {
         if !self.derive_bs_row_direct(r) {
             self.derive_bs_row_from_records(r);
         }
+        #[cfg(test)]
+        self.check_bs_row(r);
         if self.any_idc2 && self.slice_bounds.len() > 1 {
             self.cut_slice_edges(r);
         }
+    }
+
+    /// However row `r` was derived, records built from scratch give the same strengths.
+    #[cfg(test)]
+    fn check_bs_row(&mut self, r: usize) {
+        let rows = r.saturating_sub(1) * self.mb_w..(r + 1) * self.mb_w;
+        let (keep, pk_rows) = (self.bs_frame[rows.clone()].to_vec(), self.pk_rows);
+        let (prev, cur) = (self.pk_prev.clone(), self.pk_cur.clone());
+        self.pk_rows = usize::MAX;
+        self.derive_bs_row_from_records(r);
+        let row = |b: &[rusty_h264_common::deblock::MbBs]| {
+            b[b.len() - self.mb_w..].iter().map(|m| (m.v, m.h)).collect::<Vec<_>>()
+        };
+        assert_eq!(row(&keep), row(&self.bs_frame[rows.clone()]), "strengths of row {r}");
+        self.bs_frame[rows].copy_from_slice(&keep);
+        (self.pk_prev, self.pk_cur, self.pk_rows) = (prev, cur, pk_rows);
     }
 
     /// The whole row in one kernel, straight from the grids. `false`: not done, because
@@ -1609,7 +1642,7 @@ impl FrameDecoder {
             return false;
         };
         // Without a list the indexes name nothing; only an all-intra picture has none.
-        if self.ref_poc0.is_empty() && self.motion_live[0] {
+        if self.redecoded || self.ref_poc0.is_empty() && self.motion_live[0] {
             return false;
         }
         let two = !self.ref_poc1.is_empty();
@@ -8072,7 +8105,7 @@ impl FrameDecoder {
         self.cur_qp = qp;
         // ---- Recon: motion-compensate from the committed grids, then add the
         // residual (the SAME helper the B path uses).
-        let nrefs = self.refs.len() - 1;
+        let nrefs = self.refs.len().saturating_sub(1);
         let w4r = (Ix(mbw) * 4).0;
         let mut k = [0u64; 16];
         for (by, k) in k.chunks_exact_mut(4).enumerate() {
@@ -8118,7 +8151,7 @@ impl FrameDecoder {
                 self.coded_y[r..r + 4].fill(true);
             }
         }
-        let nrefs = self.refs.len() - 1;
+        let nrefs = self.refs.len().saturating_sub(1);
         let k = core::array::from_fn(|i| motion_key(j.gmv[i], (j.gref[i] as usize).min(nrefs)));
         // The identity test is made once: an x264 stream carries a
         // pred_weight_table in EVERY P slice, identity outside fades.
@@ -9900,7 +9933,7 @@ impl PixelCtx {
     /// Predicts a P macroblock into the picture from the motion its job carries
     /// (E2: the worker owns no syntax grids).
     fn p_mc(&mut self, mbx: usize, mby: usize, gmv: &[(i16, i16); 16], gref: &[u8; 16]) {
-        let nrefs = self.refs.len() - 1;
+        let nrefs = self.refs.len().saturating_sub(1);
         let k = core::array::from_fn(|i| motion_key(gmv[i], (gref[i] as usize).min(nrefs)));
         let wt = self.weights.as_ref().filter(|_| !self.weights_l0id);
         p_macroblock(&self.refs, wt, &mut picture!(self), mbx, mby, &k);
@@ -11567,6 +11600,39 @@ mod tests {
 
     fn fd(qp: u8, offset: i32) -> FrameDecoder {
         FrameDecoder::new(1, 1, qp, offset, Vec::new(), 1, false, false, true)
+    }
+
+    /// Slices that decode macroblocks a second time, as in a damaged stream: the row
+    /// kernel and the per-macroblock records still agree on every strength (checked in
+    /// `derive_bs_row`), and nothing panics.
+    #[test]
+    fn strengths_agree_on_damaged_streams() {
+        let streams: [&[u8]; 6] = [
+            include_bytes!("../../../tests/conformance_data/midrow_slices.264"),
+            include_bytes!("../../../tests/conformance_data/filter_per_slice.264"),
+            include_bytes!("../../../tests/conformance_data/long_term_multislice.264"),
+            include_bytes!("../../../tests/conformance_data/direct_from_list1.264"),
+            include_bytes!("../../../tests/conformance_data/order_reset.264"),
+            include_bytes!("../../../tests/cabac_data/cabac_mslice_idc2.264"),
+        ];
+        let mut x = 1u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as usize % n
+        };
+        for s in streams {
+            for _ in 0..if cfg!(miri) { 1 } else { 60 } {
+                let mut b = s.to_vec();
+                for _ in 0..1 + next(3) {
+                    let at = 40 + next(b.len() - 40);
+                    b[at] ^= 1 << next(8);
+                }
+                let mut d = crate::Decoder::new();
+                for unit in crate::split_access_units(&b) {
+                    let _ = d.decode(unit);
+                }
+            }
+        }
     }
 
     #[test]

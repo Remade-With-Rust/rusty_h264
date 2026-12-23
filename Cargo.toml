@@ -60,7 +60,7 @@ codegen-units = 1
 # becoming a wrong picture.
 #
 # This was `false` until 1.0.0 because it cost 10% of decoding and 17% to 24% of
-# encoding (1.225x and 1.281x when first measured). It now costs +0.3% to +1.1% of
+# encoding (1.225x and 1.281x when first measured). It now costs +0.3% to +1.0% of
 # the instructions of a decode and +0.2% to +0.4% of an encode (callgrind, nine decodes
 # and six encodes, output byte-identical), because the hot paths no longer ask for
 # a test they do not need:

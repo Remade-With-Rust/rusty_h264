@@ -33,7 +33,7 @@ byte-identical), three clips each unless noted:
 | Decode, CAVLC | -30% to -36% |
 | Decode, CABAC Main | -37% to -40% |
 | Decode, High | -38% to -41% |
-| Encode, `fast` | -39% to -46% |
+| Encode, `fast` | -40% to -47% |
 | Encode, `balanced` (two clips) | -30%, -33% |
 | Encode, `quality` (one clip) | -48% |
 
@@ -60,7 +60,7 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
     (RUSTSEC-2024-0384 left with `minifb`); `pin-project-lite` 0.2.17, yanked
     upstream, left the lock the same way.
   - Every GitHub Action pinned to a commit SHA (was tags).
-  - **Overflow checks are on in the release profile.** They cost +0.3% to +1.1% of the
+  - **Overflow checks are on in the release profile.** They cost +0.3% to +1.0% of the
     instructions of a decode and +0.2% to +0.4% of an encode; a month ago it was 10%, and 17%
     to 24%. Indices, proved ranges and values out of the bitstream are now spelled as
     such in the hot paths (`geom::Ix`, `exact::Ex`, `wrapping_*`), and everything else
@@ -88,6 +88,9 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
 - **`rusty_h264-decoder`:** a slice that fails part way no longer leaves its modes for the
   next one, and a block whose reference picture is missing is zero instead of whatever
   the recycled buffer held. Only damaged streams are affected.
+- **`rusty_h264-decoder`:** macroblocks that a damaged stream decodes a second time are
+  deblocked by their new motion. Notes from the first pass were still used, so the SIMD
+  and the pure Rust build could differ by a few samples.
 - **`rusty_h264-decoder`: B-direct colocated-zero test on an `i16::MIN`
   motion vector.** `mv.abs() <= 1` wrapped (release) or panicked
   (overflow-checked) on a vector of -32768; it is now a range test. No
