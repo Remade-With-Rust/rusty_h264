@@ -19,14 +19,14 @@ criteria = "safe-to-deploy"
 user-id = 55123 # rust-lang-owner
 start = "2024-10-26"
 end = "2027-12-05"
-notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). rust-lang/libm (compiler-builtins family); rust-lang-owner is trusted by isrg, mozilla and bytecode-alliance (imported). Optional dependency (`libm` feature, no_std float maths)."
+notes = "Proposed by the 2026-12-04 1.0 hardening audit; accepted by the owner 2026-12-23 (residual-risk register R-007 in docs/plans/use-protection-please.md). rust-lang/libm (compiler-builtins family); rust-lang-owner is trusted by isrg, mozilla and bytecode-alliance (imported). Optional dependency (`libm` feature, no_std float maths)."
 
 [[trusted.once_cell]]
 criteria = "safe-to-deploy"
 user-id = 2699 # Alex Kladov (matklad)
 start = "2019-05-07"
 end = "2027-12-05"
-notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). matklad's once_cell; imported audits already cover every delta from 1.12.0 up to the locked version, so this trust stands in for the one missing full audit of the 1.12.0 base."
+notes = "Proposed by the 2026-12-04 1.0 hardening audit; accepted by the owner 2026-12-23 (residual-risk register R-007 in docs/plans/use-protection-please.md). matklad's once_cell; imported audits already cover every delta from 1.12.0 up to the locked version, so this trust stands in for the one missing full audit of the 1.12.0 base."
 
 [[trusted.portable-atomic]]
 criteria = "safe-to-deploy"
@@ -54,14 +54,14 @@ criteria = "safe-to-deploy"
 user-id = 7211 # Lokathor (Lokathor)
 start = "2020-04-29"
 end = "2027-12-05"
-notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's safe_arch, the intrinsic layer under `wide`. Google has audited exactly 0.7.4 under its ub-risk-1 criterion (imported, but not mappable to safe-to-deploy)."
+notes = "Proposed by the 2026-12-04 1.0 hardening audit; accepted by the owner 2026-12-23 (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's safe_arch, the intrinsic layer under `wide`. Google has audited exactly 0.7.4 under its ub-risk-1 criterion (imported, but not mappable to safe-to-deploy)."
 
 [[trusted.wide]]
 criteria = "safe-to-deploy"
 user-id = 7211 # Lokathor (Lokathor)
 start = "2019-09-21"
 end = "2027-12-05"
-notes = "PROPOSED by the 2026-12-04 1.0 hardening audit; awaiting owner acceptance (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's wide, the portable SIMD layer of rusty_h264-common. Google has audited exactly 0.7.33 under its ub-risk-2 criterion (imported, but not mappable to safe-to-deploy)."
+notes = "Proposed by the 2026-12-04 1.0 hardening audit; accepted by the owner 2026-12-23 (residual-risk register R-007 in docs/plans/use-protection-please.md). Lokathor's wide, the portable SIMD layer of rusty_h264-common. Google has audited exactly 0.7.33 under its ub-risk-2 criterion (imported, but not mappable to safe-to-deploy)."
 
 [[trusted.windows-sys]]
 criteria = "safe-to-deploy"

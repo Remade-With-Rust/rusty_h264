@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 1.0.0 hardening pass (use-protection-please, deep re-audit; see
   `docs/plans/use-protection-please.md`). The v1.0 gates are closed with
   evidence except two that cannot close on day one: 30 days of continuous
-  fuzzing (H-27), a time-bounded waiver, and the residual-risk register (H-41),
-  both PROPOSED and awaiting the owner's acceptance:
+  fuzzing (H-27), waived until 2027-01-31, and the residual-risk register (H-41),
+  both accepted by the owner on 2026-12-23:
   - Overflow checks are on in the workspace's release profile, for about 1% or less.
   - `cargo vet`: 20/20 crates of the shipped closure certified, 0 exemptions
     (was 15 audited / 88 exempted); enforced per PR.

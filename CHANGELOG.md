@@ -50,7 +50,7 @@ On the clock, on a machine that was also doing other work, decoding took 0.68 to
     the separate `bench/` workspace, so the codec workspace's lock is exactly
     the shipped closure; every remaining crate is covered by an audit or a
     trust entry, and a `vet` job enforces it per PR. Four trust entries without
-    an owner precedent are marked PROPOSED.
+    an owner precedent were accepted by the owner on 2026-12-23.
   - **Miri on every published crate**, per PR (was `-common` only). The first
     run of `rusty_h264-accel` found two real faults, fixed in 0.18.1.
   - **Continuous fuzzing**: `fuzz-campaign.yml` runs each decoder entry point
