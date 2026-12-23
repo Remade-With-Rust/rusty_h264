@@ -88,7 +88,7 @@ impl SatdGrid<'_> {
             // sides <= 16) fit the kernel's tables. The kernel initialises rows `0..n`
             // of the table, which is what setting `n` afterwards claims.
             unsafe {
-                let rf = self.rf.as_ptr().add(self.y0 * self.rs + self.x0);
+                let rf = self.rf.as_ptr().add(self.offset(0, 0));
                 out.min = x86::bounds(
                     self.src.as_ptr(), self.ss, rf, self.rs, self.n, self.w, self.h,
                     out.lb.as_mut_ptr() as *mut u16,
@@ -167,17 +167,17 @@ mod x86 {
         for v in vecs..L / 16 {
             for r in 0..rows - 1 {
                 let z = _mm256_setzero_si256();
-                _mm256_store_si256(sum.add(L * r + 16 * v) as *mut __m256i, z);
-                _mm256_store_si256(dif.add(L * r + 16 * v) as *mut __m256i, z);
+                _mm256_store_si256(crate::rows::at(sum, r, L).add(16 * v) as *mut __m256i, z);
+                _mm256_store_si256(crate::rows::at(dif, r, L).add(16 * v) as *mut __m256i, z);
             }
         }
         for v in 0..vecs {
             let p = rf.add(32 * v);
             let mut above = cells(p, rs);
             for r in 1..rows {
-                let below = cells(p.add(2 * r * rs), rs);
-                let s = sum.add(L * (r - 1) + 16 * v) as *mut __m256i;
-                let d = dif.add(L * (r - 1) + 16 * v) as *mut __m256i;
+                let below = cells(crate::rows::at(p, r << 1, rs), rs);
+                let s = crate::rows::at(sum, r - 1, L).add(16 * v) as *mut __m256i;
+                let d = crate::rows::at(dif, r - 1, L).add(16 * v) as *mut __m256i;
                 _mm256_store_si256(s, _mm256_add_epi16(above, below));
                 _mm256_store_si256(d, _mm256_sub_epi16(above, below));
                 above = below;
@@ -186,7 +186,7 @@ mod x86 {
         let wide = if n > 16 { 2 } else { 1 };
         for j in 0..n {
             for v in 0..2 {
-                let o = lb.add(j * N + 16 * v) as *mut __m256i;
+                let o = crate::rows::at(lb, j, N).add(16 * v) as *mut __m256i;
                 _mm256_storeu_si256(o, _mm256_setzero_si256());
             }
         }
@@ -194,7 +194,7 @@ mod x86 {
         for by in 0..h / 4 {
             // The source's own cells for this row of blocks.
             for r in 0..4 {
-                core::ptr::copy_nonoverlapping(src.add((4 * by + r) * ss), buf.as_mut_ptr().add(16 * r), w);
+                core::ptr::copy_nonoverlapping(crate::rows::at(src, 4 * by + r, ss), buf.as_mut_ptr().add(16 * r), w);
             }
             let cell = |r: usize, c: usize| {
                 let k = 32 * r + 2 * c;
@@ -206,9 +206,10 @@ mod x86 {
                 let (s0, s1) = (_mm256_set1_epi16(a + c), _mm256_set1_epi16(b + d));
                 let (d0, d1) = (_mm256_set1_epi16(a - c), _mm256_set1_epi16(b - d));
                 for j in 0..n {
-                    let ps = sum.add(L * (j + 2 * by) + 2 * bx);
-                    let pd = dif.add(L * (j + 2 * by) + 2 * bx);
-                    let out = lb.add(j * N);
+                    let row = j.wrapping_add(by << 1); // below `rows`, 40 at most
+                    let ps = crate::rows::at(sum, row, L).add(2 * bx);
+                    let pd = crate::rows::at(dif, row, L).add(2 * bx);
+                    let out = crate::rows::at(lb, j, N);
                     for v in 0..wide {
                         let far = |s: __m256i, p: *const i16| {
                             _mm256_abs_epi16(_mm256_sub_epi16(
@@ -233,7 +234,7 @@ mod x86 {
         let tail = _mm256_xor_si256(tail, full); // lanes past the last point
         let mut m = full;
         for j in 0..n {
-            let p = lb.add(j * N) as *const __m256i;
+            let p = crate::rows::at(lb, j, N) as *const __m256i;
             if wide == 2 {
                 m = _mm256_min_epu16(m, _mm256_loadu_si256(p));
             }
@@ -244,7 +245,7 @@ mod x86 {
         let least = _mm_cvtsi128_si32(_mm_minpos_epu16(m)) as u16;
         let keep = u32::MAX >> (N - n);
         for j in 0..n {
-            let row = &*(lb.add(j * N) as *const [u16; N]);
+            let row = &*(crate::rows::at(lb, j, N) as *const [u16; N]);
             let hit = row_mask(row, least) & keep;
             if hit != 0 {
                 return (hit.trailing_zeros() as usize, j);

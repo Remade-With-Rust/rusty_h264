@@ -191,12 +191,15 @@ fn estimate_luma_weights(
         // `x < w == row.len()` lets LLVM discharge the indexing, where the
         // multiplied form re-proved bounds per sample.
         let row = &frame.y[y * frame.width..][..w];
-        // every 4th sample = the first of each 4-chunk. OVERFLOW (H-05): `sc`
+        // every 4th sample. OVERFLOW (H-05): `sc`
         // sums at most one sample per pixel of a frame below
         // `MAX_FRAME_PIXELS` (< 2^26), so it stays below 2^34.
-        for c in row.chunks(4) {
-            sc = sc.wrapping_add(c[0] as u64);
-            cur.push(c[0]);
+        let mut x = 0;
+        while x < w {
+            let p = row[x];
+            sc = sc.wrapping_add(p as u64);
+            cur.push(p);
+            x = x.wrapping_add(4); // `w` is a frame width
         }
         y += 4;
     }
@@ -211,9 +214,12 @@ fn estimate_luma_weights(
             while y < h {
                 let row = &r.y[y * cw..][..w]; // w <= cw by construction
                 // same sampling and bound as `sc` above (H-05)
-                for c in row.chunks(4) {
-                    sr = sr.wrapping_add(c[0] as u64);
-                    rbuf.push(c[0]);
+                let mut x = 0;
+                while x < w {
+                    let p = row[x];
+                    sr = sr.wrapping_add(p as u64);
+                    rbuf.push(p);
+                    x = x.wrapping_add(4);
                 }
                 y += 4;
             }
@@ -231,7 +237,8 @@ fn estimate_luma_weights(
             let (mut sad_u, mut sad_w) = (0u64, 0u64);
             for (&c, &rr) in cur.iter().zip(rbuf.iter()) {
                 let (c, rr) = (c as i32, rr as i32);
-                let rw = (((rr * lw + 32) >> 6) + lo).clamp(0, 255);
+                // `lw` is 1..=127 and `lo` one signed byte
+                let rw = (rr.wrapping_mul(lw).wrapping_add(32) >> 6).wrapping_add(lo).clamp(0, 255);
                 // one |difference| <= 255 per sample (H-05: < 2^34, as `sc`)
                 sad_u = sad_u.wrapping_add(c.abs_diff(rr) as u64);
                 sad_w = sad_w.wrapping_add(c.abs_diff(rw) as u64);
@@ -1728,8 +1735,9 @@ impl Encoder {
                     let mut s = 0u64;
                     let mut i = 0;
                     while i < f.y.len() {
-                        s += f.y[i] as u64;
-                        i += 64;
+                        // (`i` is below the plane's length, `s` below 2^8 times it.)
+                        s = s.wrapping_add(f.y[i] as u64);
+                        i = i.wrapping_add(64);
                     }
                     let c = f.y.len().div_ceil(64) as u64;
                     means[x] = s as f64 / c.max(1) as f64;

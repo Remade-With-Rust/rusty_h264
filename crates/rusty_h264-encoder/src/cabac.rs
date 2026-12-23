@@ -184,7 +184,8 @@ impl Burst<'_> {
     /// Account `n` more pending bits.
     #[inline(always)]
     fn shifted(&mut self, n: i32) {
-        self.queue += n;
+        // INVARIANT: `queue` is in -33..0 between symbols and `n` in 0..=16.
+        self.queue = self.queue.wrapping_add(n);
         if self.queue >= self.enc.trigger {
             (self.low, self.queue) = self.enc.drain(self.low, self.queue);
         }
@@ -200,7 +201,8 @@ impl Burst<'_> {
         crate::telemetry::record(ctx_idx as u16, s >> 1, s & 1, bin as u8);
         let at = lps_index(s, self.range);
         let lps = self.enc.tab.lps[at] as u32;
-        let range = self.range - lps;
+        // INVARIANT: `range` >= 256 between symbols and no table entry exceeds 240.
+        let range = self.range.wrapping_sub(lps);
         if bin != (s & 1) as u32 {
             let shift = self.enc.tab.shift[at];
             *slot = self.enc.tab.next[s as usize][1];
@@ -224,7 +226,8 @@ impl Burst<'_> {
     #[inline(always)]
     pub(crate) fn bypass(&mut self, val: u32, n: u32) {
         debug_assert!(n <= 16 && val >> n == 0);
-        self.low = (self.low << (n & 63)) + self.range as u64 * val as u64;
+        // At most 43 + 16 bits pending (above), and `range val` below 2^25.
+        self.low = (self.low << (n & 63)).wrapping_add((self.range as u64).wrapping_mul(val as u64));
         self.shifted(n as i32);
     }
 
@@ -343,10 +346,12 @@ impl CabacEncoder {
                 return;
             }
         }
-        let sh = (self.queue + 10) as u32;
-        let chunk = self.low >> sh;
-        self.low &= (1u64 << sh) - 1;
-        self.queue -= 32;
+        // `queue` is a small non-negative count here: `low` holds no more than 64 bits.
+        debug_assert!((0..=53).contains(&self.queue));
+        let sh = self.queue.wrapping_add(10) as u32;
+        let chunk = self.low.wrapping_shr(sh);
+        self.low &= 1u64.wrapping_shl(sh).wrapping_sub(1);
+        self.queue = self.queue.wrapping_sub(32);
         if chunk >> 32 != 0 {
             self.carry();
         }
@@ -443,7 +448,7 @@ impl CabacEncoder {
     /// EncodeFlush (§9.3.4.6) to close the stream. After `end == true` call
     /// [`into_bytes`](Self::into_bytes).
     pub fn encode_terminate(&mut self, end: bool) {
-        self.range -= 2;
+        self.range = self.range.wrapping_sub(2); // 256..=510 between calls
         if !end {
             if self.range < 256 {
                 self.low <<= 1;

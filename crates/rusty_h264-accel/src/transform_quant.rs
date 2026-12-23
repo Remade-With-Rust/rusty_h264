@@ -75,7 +75,7 @@ const SUBBLOCKS: [(usize, usize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
 /// `dct` receives 64 coefficients, block-major in `SUBBLOCKS` order.
 pub fn dct_four_t4_scalar(dct: &mut [i16], src: &[u8], stride_src: usize, pred: &[u8], stride_pred: usize) {
     assert!(dct.len() >= 64);
-    assert!(src.len() >= 7 * stride_src + 8 && pred.len() >= 7 * stride_pred + 8);
+    assert!(crate::rows::fit2((src.len(), stride_src), (pred.len(), stride_pred), 7, 8));
     for (k, (ox, oy)) in SUBBLOCKS.iter().enumerate() {
         let mut m = [0i32; 16];
         for dy in 0..4 {
@@ -97,7 +97,7 @@ pub fn idct_four_t4_rec_scalar(
     rec: &mut [u8], stride_rec: usize, pred: &[u8], stride_pred: usize, dct: &[i16],
 ) {
     assert!(dct.len() >= 64);
-    assert!(rec.len() >= 7 * stride_rec + 8 && pred.len() >= 7 * stride_pred + 8);
+    assert!(crate::rows::fit2((rec.len(), stride_rec), (pred.len(), stride_pred), 7, 8));
     for (k, (ox, oy)) in SUBBLOCKS.iter().enumerate() {
         let mut m = [0i32; 16];
         for i in 0..16 {
@@ -323,7 +323,7 @@ pub fn tq_scalar_forced() -> bool {
 /// order). See [`dct_four_t4_scalar`] for the reference semantics.
 pub fn dct_four_t4(dct: &mut [i16], src: &[u8], stride_src: usize, pred: &[u8], stride_pred: usize) {
     assert!(dct.len() >= 64);
-    assert!(src.len() >= 7 * stride_src + 8 && pred.len() >= 7 * stride_pred + 8);
+    assert!(crate::rows::fit2((src.len(), stride_src), (pred.len(), stride_pred), 7, 8));
     if tq_scalar_forced() {
         return dct_four_t4_scalar(dct, src, stride_src, pred, stride_pred);
     }
@@ -343,7 +343,7 @@ pub fn idct_four_t4_rec(
     rec: &mut [u8], stride_rec: usize, pred: &[u8], stride_pred: usize, dct: &[i16],
 ) {
     assert!(dct.len() >= 64);
-    assert!(rec.len() >= 7 * stride_rec + 8 && pred.len() >= 7 * stride_pred + 8);
+    assert!(crate::rows::fit2((rec.len(), stride_rec), (pred.len(), stride_pred), 7, 8));
     if abl_recon() {
         for r in 0..8 {
             rec[r * stride_rec..r * stride_rec + 8]
@@ -560,7 +560,7 @@ mod x86 {
             let round = _mm_set1_epi32(32);
             for (dy, m) in [b0, b1, b2, b3].into_iter().enumerate() {
                 let v = _mm_srai_epi32(_mm_add_epi32(m, round), 6);
-                let pp = crate::rows::at(pred.as_ptr(), oy + dy, ps).add(*ox);
+                let pp = crate::rows::at(pred.as_ptr(), oy | dy, ps).add(*ox);
                 let p32 = {
                     let p8 = _mm_cvtsi32_si128((pp as *const i32).read_unaligned());
                     _mm_unpacklo_epi16(_mm_unpacklo_epi8(p8, zero), zero)
@@ -570,7 +570,7 @@ mod x86 {
                 let p16 = _mm_packs_epi32(sum, sum);
                 let p8 = packus128(p16, p16);
                 let out = _mm_cvtsi128_si32(p8) as u32;
-                (crate::rows::at(rec.as_mut_ptr(), oy + dy, rs).add(*ox) as *mut u32).write_unaligned(out);
+                (crate::rows::at(rec.as_mut_ptr(), oy | dy, rs).add(*ox) as *mut u32).write_unaligned(out);
             }
         }
     }
@@ -886,7 +886,7 @@ mod arm {
             let round = vdupq_n_s32(32);
             for (dy, m) in [b0, b1, b2, b3].into_iter().enumerate() {
                 let v = vshrq_n_s32::<6>(vaddq_s32(m, round));
-                let pp = crate::rows::at(pred.as_ptr(), oy + dy, ps).add(*ox);
+                let pp = crate::rows::at(pred.as_ptr(), oy | dy, ps).add(*ox);
                 let pw = pp.cast::<u32>().read_unaligned();
                 let p8 = vreinterpret_u8_u32(vset_lane_u32::<0>(pw, vdup_n_u32(0)));
                 let p32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(p8))));
@@ -895,7 +895,7 @@ mod arm {
                 let p16 = vqmovn_s32(sum);
                 let out8 = vqmovun_s16(vcombine_s16(p16, p16));
                 let out = vget_lane_u32::<0>(vreinterpret_u32_u8(out8));
-                crate::rows::at(rec.as_mut_ptr(), oy + dy, rs).add(*ox).cast::<u32>().write_unaligned(out);
+                crate::rows::at(rec.as_mut_ptr(), oy | dy, rs).add(*ox).cast::<u32>().write_unaligned(out);
             }
         }
     }

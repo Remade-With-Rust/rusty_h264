@@ -199,7 +199,7 @@ mod x86 {
     pub unsafe fn satd4_x9(src: *const u8, ss: usize, preds: &[[u8; 16]; 9]) -> [i32; 9] {
         // One source row in all four blocks' lanes.
         let row = |r: usize| {
-            _mm256_cvtepu8_epi16(_mm_set1_epi32((src.add(r * ss) as *const i32).read_unaligned()))
+            _mm256_cvtepu8_epi16(_mm_set1_epi32((crate::rows::at(src, r, ss) as *const i32).read_unaligned()))
         };
         let s = [row(0), row(1), row(2), row(3)];
         // Four packed predictions, 4x4 dword-transposed into their rows.
@@ -262,8 +262,8 @@ mod x86 {
     pub unsafe fn satd8_x9(src: *const u8, ss: usize, preds: &[[u8; 64]; 9]) -> [i32; 9] {
         // Source rows (r | r + 4), widened once.
         let row = |r: usize| {
-            let a = _mm_loadl_epi64(src.add(r * ss) as *const __m128i);
-            let b = _mm_loadl_epi64(src.add((r + 4) * ss) as *const __m128i);
+            let a = _mm_loadl_epi64(crate::rows::at(src, r, ss) as *const __m128i);
+            let b = _mm_loadl_epi64(crate::rows::at(src, r + 4, ss) as *const __m128i);
             _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(a, b))
         };
         let s = [row(0), row(1), row(2), row(3)];

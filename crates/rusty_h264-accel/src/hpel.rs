@@ -72,12 +72,21 @@ pub fn hpel_fused(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut [u8], c:
     }
 }
 
+/// The six-tap filter `a - 5b + 20c + 20d - 5e + f`. Its inputs are samples or its own
+/// output over samples (within 2^15), so the result stays below 2^21.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn tap6([a, b, c, d, e, f]: [i32; 6]) -> i32 {
+    let (af, be, cd) = (a.wrapping_add(f), b.wrapping_add(e), c.wrapping_add(d));
+    af.wrapping_sub(be.wrapping_mul(5)).wrapping_add(cd.wrapping_mul(20))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut [u8], c: &mut [u8]) {
     use std::arch::x86_64::*;
     use crate::pack::packus256;
-    let cl = |i: isize, hi: usize| i.clamp(0, hi as isize - 1) as usize;
+    let cl = |i: isize, hi: usize| i.clamp(0, (hi as isize).wrapping_sub(1)) as usize;
     // Vertical 6-tap intermediates for this row: vt[j] covers column j-2 (clamped),
     // j in 0..pw+5. i16, exact (see module notes). +16 slack so the last vector
     // load of the centre pass never reads past the buffer.
@@ -88,29 +97,27 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
 
     for y in 0..ph {
         let (ym2, ym1, y0, yp1, yp2, yp3) = (
-            cl(y as isize - 2, ph) * pw,
-            cl(y as isize - 1, ph) * pw,
-            y * pw,
-            cl(y as isize + 1, ph) * pw,
-            cl(y as isize + 2, ph) * pw,
-            cl(y as isize + 3, ph) * pw,
+            crate::rows::off(cl((y as isize).wrapping_sub(2), ph), pw),
+            crate::rows::off(cl((y as isize).wrapping_sub(1), ph), pw),
+            crate::rows::off(y, pw),
+            crate::rows::off(cl((y as isize).wrapping_add(1), ph), pw),
+            crate::rows::off(cl((y as isize).wrapping_add(2), ph), pw),
+            crate::rows::off(cl((y as isize).wrapping_add(3), ph), pw),
         );
         // -- vertical pass: vt[j] = 6-tap over rows at column (j-2 clamped) --
         let vt_scalar = |f: &[u8], x: usize| -> i16 {
-            (f[ym2 + x] as i32 - 5 * f[ym1 + x] as i32 + 20 * f[y0 + x] as i32
-                + 20 * f[yp1 + x] as i32
-                - 5 * f[yp2 + x] as i32
-                + f[yp3 + x] as i32) as i16
+            let t = |row: usize| f[row.wrapping_add(x)] as i32;
+            tap6([t(ym2), t(ym1), t(y0), t(yp1), t(yp2), t(yp3)]) as i16
         };
         for j in 0..2 {
             vt[j] = vt_scalar(f, 0);
         }
         // Interior: j in 2..pw+2 maps to direct column x = j-2 in 0..pw.
-        let mut x = 0usize;
-        while x + 16 <= pw {
+        let mut x = 0usize; // never above `pw`, a plane width
+        while x.wrapping_add(16) <= pw {
             // 16 u8 -> 16 i16 lanes per row tap.
             let ld = |base: usize| {
-                _mm256_cvtepu8_epi16(_mm_loadu_si128(f.as_ptr().add(base + x) as *const __m128i))
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(f.as_ptr().add(base).add(x) as *const __m128i))
             };
             let (a, b, cc, d, e, g) = (ld(ym2), ld(ym1), ld(y0), ld(yp1), ld(yp2), ld(yp3));
             let af = _mm256_add_epi16(a, g);
@@ -121,51 +128,51 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
                 af,
                 _mm256_mullo_epi16(five, _mm256_sub_epi16(_mm256_slli_epi16(cd, 2), be)),
             );
-            _mm256_storeu_si256(vt.as_mut_ptr().add(2 + x) as *mut __m256i, s);
-            x += 16;
+            _mm256_storeu_si256(vt.as_mut_ptr().add(x).add(2) as *mut __m256i, s);
+            x = x.wrapping_add(16);
         }
         while x < pw {
-            vt[2 + x] = vt_scalar(f, x);
-            x += 1;
+            vt[x.wrapping_add(2)] = vt_scalar(f, x);
+            x = x.wrapping_add(1);
         }
-        for j in pw + 2..pw + 5 {
-            vt[j] = vt_scalar(f, pw - 1);
+        for j in pw.wrapping_add(2)..pw.wrapping_add(5) {
+            vt[j] = vt_scalar(f, pw.wrapping_sub(1));
         }
 
         // -- V plane: clip((vt[x+2] + 16) >> 5) --
         let mut x = 0usize;
-        while x + 16 <= pw {
-            let s = _mm256_loadu_si256(vt.as_ptr().add(2 + x) as *const __m256i);
+        while x.wrapping_add(16) <= pw {
+            let s = _mm256_loadu_si256(vt.as_ptr().add(x).add(2) as *const __m256i);
             let r = _mm256_srai_epi16(_mm256_add_epi16(s, rnd16), 5);
             let p = packus256(r, r); // saturate i16 -> u8 == clip_u8
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
-                v.as_mut_ptr().add(y0 + x) as *mut __m128i,
+                v.as_mut_ptr().add(y0).add(x) as *mut __m128i,
                 _mm256_castsi256_si128(p),
             );
-            x += 16;
+            x = x.wrapping_add(16);
         }
         while x < pw {
-            let s = vt[2 + x] as i32;
-            v[y0 + x] = ((s + 16) >> 5).clamp(0, 255) as u8;
-            x += 1;
+            let s = vt[x.wrapping_add(2)] as i32;
+            v[y0.wrapping_add(x)] = (s.wrapping_add(16) >> 5).clamp(0, 255) as u8;
+            x = x.wrapping_add(1);
         }
 
         // -- H plane: horizontal 6-tap of the source row (column-clamped halo) --
         let h_scalar = |f: &[u8], x: usize| -> u8 {
-            let t = |k: isize| f[y0 + cl(x as isize + k, pw)] as i32;
-            let s = t(-2) - 5 * t(-1) + 20 * t(0) + 20 * t(1) - 5 * t(2) + t(3);
-            ((s + 16) >> 5).clamp(0, 255) as u8
+            let t = |k: isize| f[y0.wrapping_add(cl((x as isize).wrapping_add(k), pw))] as i32;
+            let s = tap6([t(-2), t(-1), t(0), t(1), t(2), t(3)]);
+            (s.wrapping_add(16) >> 5).clamp(0, 255) as u8
         };
         for x in 0..2.min(pw) {
-            h[y0 + x] = h_scalar(f, x);
+            h[y0.wrapping_add(x)] = h_scalar(f, x);
         }
         let mut x = 2usize;
         // Direct taps need x-2 >= 0 and x+15+3 <= pw-1.
-        while x + 16 + 3 <= pw {
+        while x.wrapping_add(16 + 3) <= pw {
             let ld = |off: isize| {
                 _mm256_cvtepu8_epi16(_mm_loadu_si128(
-                    f.as_ptr().add(y0 + x).offset(off) as *const __m128i
+                    f.as_ptr().add(y0).add(x).offset(off) as *const __m128i
                 ))
             };
             let (a, b, cc, d, e, g) = (ld(-2), ld(-1), ld(0), ld(1), ld(2), ld(3));
@@ -180,21 +187,21 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
             let p = packus256(r, r);
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
-                h.as_mut_ptr().add(y0 + x) as *mut __m128i,
+                h.as_mut_ptr().add(y0).add(x) as *mut __m128i,
                 _mm256_castsi256_si128(p),
             );
-            x += 16;
+            x = x.wrapping_add(16);
         }
         while x < pw {
-            h[y0 + x] = h_scalar(f, x);
-            x += 1;
+            h[y0.wrapping_add(x)] = h_scalar(f, x);
+            x = x.wrapping_add(1);
         }
 
         // -- C plane: horizontal 6-tap over vt, i32 accumulation --
         // c[x] uses vt[x..x+6]; vt has pw+5 valid entries (+16 slack for the loads).
         let mut x = 0usize;
-        while x + 16 <= pw {
-            let ld = |off: usize| _mm256_loadu_si256(vt.as_ptr().add(x + off) as *const __m256i);
+        while x.wrapping_add(16) <= pw {
+            let ld = |off: usize| _mm256_loadu_si256(vt.as_ptr().add(x).add(off) as *const __m256i);
             let (a, b, cc, d, e, g) = (ld(0), ld(1), ld(2), ld(3), ld(4), ld(5));
             let af = _mm256_add_epi16(a, g); // <= 21420, i16-exact
             let be = _mm256_add_epi16(b, e);
@@ -218,18 +225,16 @@ unsafe fn hpel_fused_avx2(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
             let p = packus256(r16, r16);
             let p = _mm256_permute4x64_epi64(p, 0b11011000);
             _mm_storeu_si128(
-                c.as_mut_ptr().add(y0 + x) as *mut __m128i,
+                c.as_mut_ptr().add(y0).add(x) as *mut __m128i,
                 _mm256_castsi256_si128(p),
             );
-            x += 16;
+            x = x.wrapping_add(16);
         }
         while x < pw {
-            let s = vt[x] as i32 - 5 * vt[x + 1] as i32 + 20 * vt[x + 2] as i32
-                + 20 * vt[x + 3] as i32
-                - 5 * vt[x + 4] as i32
-                + vt[x + 5] as i32;
-            c[y0 + x] = ((s + 512) >> 10).clamp(0, 255) as u8;
-            x += 1;
+            let t = &vt[x..][..6];
+            let s = tap6(core::array::from_fn(|k| t[k] as i32));
+            c[y0.wrapping_add(x)] = (s.wrapping_add(512) >> 10).clamp(0, 255) as u8;
+            x = x.wrapping_add(1);
         }
     }
 }
@@ -311,7 +316,7 @@ unsafe fn hpel_fused_neon(f: &[u8], pw: usize, ph: usize, h: &mut [u8], v: &mut 
         while x + 8 + 3 <= pw {
             let ld = |off: isize| {
                 vreinterpretq_s16_u16(vmovl_u8(vld1_u8(
-                    f.as_ptr().add(y0 + x).offset(off),
+                    f.as_ptr().add(y0).add(x).offset(off),
                 )))
             };
             let (a, b, cc, d, e, g) = (ld(-2), ld(-1), ld(0), ld(1), ld(2), ld(3));

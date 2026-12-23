@@ -75,8 +75,7 @@ pub fn fwd_quant_8x8(
     qbits: u32,
     out: &mut [i32; 64],
 ) -> u32 {
-    assert!(ss <= src.len() && src.len() >= 7 * ss + 8);
-    assert!(ps <= pred.len() && pred.len() >= 7 * ps + 8);
+    assert!(crate::rows::fit2((src.len(), ss), (pred.len(), ps), 7, 8));
     assert!((16..=24).contains(&qbits) && f >= 0 && f < 1 << qbits);
     #[cfg(target_arch = "x86_64")]
     if cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") {
@@ -172,8 +171,8 @@ mod x86 {
     ) -> u32 {
         let d = |r: usize| {
             _mm_sub_epi16(
-                _mm_cvtepu8_epi16(_mm_loadl_epi64(src.add(r * ss) as *const __m128i)),
-                _mm_cvtepu8_epi16(_mm_loadl_epi64(pred.add(r * ps) as *const __m128i)),
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(crate::rows::at(src, r, ss) as *const __m128i)),
+                _mm_cvtepu8_epi16(_mm_loadl_epi64(crate::rows::at(pred, r, ps) as *const __m128i)),
             )
         };
         let rows = [d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7)];

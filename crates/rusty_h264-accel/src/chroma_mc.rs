@@ -95,10 +95,10 @@ unsafe fn mc_chroma_w8_ssse3(
     };
     let mut ab = pair(sp);
     for y in 0..height {
-        let cd = pair(sp.add((y + 1) * src_stride));
+        let cd = pair(crate::rows::at(sp, y + 1, src_stride));
         let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
         let r = _mm_mulhrs_epi16(v, k512);
-        _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, packus128(r, r));
+        _mm_storel_epi64(crate::rows::at(dp, y, dst_stride) as *mut __m128i, packus128(r, r));
         ab = cd;
     }
 }
@@ -126,14 +126,14 @@ unsafe fn mc_chroma_w8_sse2(
     let dp = dst.as_mut_ptr();
     let ld = |r: *const u8| -> __m128i { _mm_unpacklo_epi8(_mm_loadl_epi64(r as *const __m128i), z) };
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
-        let r1 = sp.add((y + 1) * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
+        let r1 = crate::rows::at(sp, y + 1, src_stride);
         let v = _mm_add_epi16(
             _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
             _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
         );
         let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
-        _mm_storel_epi64(dp.add(y * dst_stride) as *mut __m128i, packus128(r, r));
+        _mm_storel_epi64(crate::rows::at(dp, y, dst_stride) as *mut __m128i, packus128(r, r));
     }
 }
 
@@ -167,11 +167,11 @@ unsafe fn mc_chroma_w4_ssse3(
     };
     let mut ab = pair(sp);
     for y in 0..height {
-        let cd = pair(sp.add((y + 1) * src_stride));
+        let cd = pair(crate::rows::at(sp, y + 1, src_stride));
         let v = _mm_add_epi16(_mm_maddubs_epi16(ab, wab), _mm_maddubs_epi16(cd, wcd));
         let r = _mm_mulhrs_epi16(v, k512);
         let packed = packus128(r, r);
-        dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+        crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
         ab = cd;
     }
 }
@@ -200,15 +200,15 @@ unsafe fn mc_chroma_w4_sse2(
         _mm_unpacklo_epi8(_mm_cvtsi32_si128(r.cast::<u32>().read_unaligned() as i32), z)
     };
     for y in 0..height {
-        let r0 = sp.add(y * src_stride);
-        let r1 = sp.add((y + 1) * src_stride);
+        let r0 = crate::rows::at(sp, y, src_stride);
+        let r1 = crate::rows::at(sp, y + 1, src_stride);
         let v = _mm_add_epi16(
             _mm_add_epi16(_mm_mullo_epi16(ld(r0), wa), _mm_mullo_epi16(ld(r0.add(1)), wb)),
             _mm_add_epi16(_mm_mullo_epi16(ld(r1), wc), _mm_mullo_epi16(ld(r1.add(1)), wd)),
         );
         let r = _mm_srli_epi16::<6>(_mm_add_epi16(v, k32));
         let packed = packus128(r, r);
-        dp.add(y * dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
+        crate::rows::at(dp, y, dst_stride).cast::<u32>().write_unaligned(_mm_cvtsi128_si32(packed) as u32);
     }
 }
 
@@ -318,8 +318,8 @@ unsafe fn mc_chroma_pair_w8_avx2(
     let mut r0 = row(u, v);
     for _ in 0..height / 2 {
         let r1 = row(u.add(ss), v.add(ss));
-        u = u.add(2 * ss);
-        v = v.add(2 * ss);
+        u = crate::rows::at(u, 2, ss);
+        v = crate::rows::at(v, 2, ss);
         let r2 = row(u, v);
         let o = packus256(tap(r0, r1), tap(r1, r2));
         r0 = r2;
@@ -369,8 +369,8 @@ unsafe fn mc_chroma_pair_w4_sse41(
     let mut r0 = row(u, v);
     for _ in 0..height / 2 {
         let r1 = row(u.add(ss), v.add(ss));
-        u = u.add(2 * ss);
-        v = v.add(2 * ss);
+        u = crate::rows::at(u, 2, ss);
+        v = crate::rows::at(v, 2, ss);
         let r2 = row(u, v);
         // [Cb row y | Cr row y | Cb row y+1 | Cr row y+1]
         let o = packus128(tap(r0, r1), tap(r1, r2));
@@ -459,8 +459,9 @@ pub fn mc_chroma_w8(
     abcd: &[u8; 4],
     height: usize,
 ) {
-    assert!(src_stride >= 9 && src.len() >= height * src_stride + 9);
-    assert!(dst.len() >= (height - 1) * dst_stride + 8);
+    // Row `height` is read as well as the `height` rows written.
+    assert!(src_stride >= 9 && crate::rows::fit2((src.len(), src_stride), (src.len(), src_stride), height, 9));
+    assert!(crate::rows::fit2((dst.len(), dst_stride), (dst.len(), dst_stride), height.wrapping_sub(1), 8));
     #[cfg(target_arch = "x86_64")]
     {
         // `pmaddubsw` / `pmulhrsw` are SSSE3: checked here unless the build already

@@ -62,8 +62,9 @@ impl<'a, const SAD: bool> FullPel<'a, SAD> {
             && pw.max(ph).max(lx).max(ly) <= 1 << 24
             && rs <= 1 << 24
             && ss <= 1 << 24
-            && src.len() >= (h - 1) * ss + w
-            && rf.len() >= (ph - 1) * rs + pw
+            // (`h <= 16`, `ph` and both strides are at most 2^24: no product wraps.)
+            && src.len() >= crate::rows::off(h.wrapping_sub(1), ss).wrapping_add(w)
+            && rf.len() >= crate::rows::off(ph.wrapping_sub(1), rs).wrapping_add(pw)
         {
             return Some(FullPel {
                 tr,
@@ -73,10 +74,11 @@ impl<'a, const SAD: bool> FullPel<'a, SAD> {
                 rs,
                 w,
                 h,
-                qx: 4 * lx as i32,
-                qy: 4 * ly as i32,
-                xmax: (pw - w) as u32,
-                ymax: (ph - h) as u32,
+                // At most 2^26; `pw >= 16 >= w` and `ph >= h`.
+                qx: (lx as i32) << 2,
+                qy: (ly as i32) << 2,
+                xmax: pw.wrapping_sub(w) as u32,
+                ymax: ph.wrapping_sub(h) as u32,
                 pw,
                 ph,
             });
@@ -96,7 +98,8 @@ impl<'a, const SAD: bool> FullPel<'a, SAD> {
         if x > self.xmax || y > self.ymax {
             return None;
         }
-        Some(y as usize * self.rs + x as usize)
+        // INVARIANT: `y < ph` and `rs` are at most 2^24 (`new`).
+        Some(crate::rows::off(y as usize, self.rs).wrapping_add(x as usize))
     }
 
     /// The distortion at `mv`, whose block may lie partly or wholly outside the plane
@@ -138,8 +141,8 @@ impl<'a, const SAD: bool> FullPel<'a, SAD> {
             let y = (self.qy >> 2).saturating_add(mv.1 >> 2) as isize;
             // Every row is one 16-byte load from inside the plane, its samples then
             // picked by an index vector clamped to the plane's columns.
-            let x0 = x.clamp(0, self.pw as isize - 16);
-            let shift = (x - x0).clamp(-16, 16) as i8;
+            let x0 = x.clamp(0, (self.pw as isize).wrapping_sub(16)); // 16 <= pw <= 2^24
+            let shift = x.wrapping_sub(x0).clamp(-16, 16) as i8;
             let mut block = [0u8; 256];
             // SAFETY: `new` proved AVX2, the source block, `pw >= 16` and
             // `rf.len() >= (ph - 1) * rs + pw`; the rows read are clamped to `0..ph` and
@@ -172,8 +175,14 @@ impl<'a, const SAD: bool> FullPel<'a, SAD> {
         #[cfg(target_arch = "x86_64")]
         {
             let s = (step >> 2) as usize;
-            let mid = lo + s * self.rs;
-            let at = [mid + 2 * s, mid, lo + s + 2 * s * self.rs, lo + s];
+            // All four are offsets of blocks inside the plane, below 2^48.
+            let (mid, top) = (lo.wrapping_add(crate::rows::off(s, self.rs)), lo.wrapping_add(s));
+            let at = [
+                mid.wrapping_add(2 * s),
+                mid,
+                top.wrapping_add(crate::rows::off(2 * s, self.rs)),
+                top,
+            ];
             // SAFETY: AVX2 and the source block as in `eval`; `step` is a non-negative
             // whole number of samples and both corners of the box are valid positions,
             // so the four positions on its sides are too.
@@ -223,8 +232,9 @@ mod x86 {
         let at = _mm_add_epi8(iota, _mm_set1_epi8(shift));
         let at = _mm_min_epi8(_mm_max_epi8(at, _mm_setzero_si128()), _mm_set1_epi8(15));
         for (k, row) in out.chunks_exact_mut(16).take(h).enumerate() {
-            let line = (y + k as isize).clamp(0, ph - 1) as usize;
-            let v = _mm_loadu_si128(r.add(line * rs) as *const __m128i);
+            // `y` is a sum of two values below 2^30 in size (`eval_edge`), `ph >= 1`.
+            let line = y.wrapping_add(k as isize).clamp(0, ph.wrapping_sub(1)) as usize;
+            let v = _mm_loadu_si128(crate::rows::at(r, line, rs) as *const __m128i);
             _mm_storeu_si128(row.as_mut_ptr() as *mut __m128i, _mm_shuffle_epi8(v, at));
         }
     }
@@ -237,25 +247,31 @@ mod x86 {
         for _ in 0..(if w == 16 { h } else { h / 2 }) / 4 {
             for k in 0..4 {
                 let (a, b) = if w == 16 {
-                    let (a, b) = (s.add(k * ss), r.add(k * rs));
+                    let (a, b) = (crate::rows::at(s, k, ss), crate::rows::at(r, k, rs));
                     (_mm_loadu_si128(a as *const __m128i), _mm_loadu_si128(b as *const __m128i))
                 } else {
-                    let (a, b) = (s.add(2 * k * ss), r.add(2 * k * rs));
+                    let (a, b) = (crate::rows::at(s, 2 * k, ss), crate::rows::at(r, 2 * k, rs));
                     (l8x2(a, a.add(ss)), l8x2(b, b.add(rs)))
                 };
                 acc = _mm_add_epi64(acc, _mm_sad_epu8(a, b));
             }
             let rows = if w == 16 { 4 } else { 8 };
-            s = s.add(rows * ss);
-            r = r.add(rows * rs);
+            s = crate::rows::at(s, rows, ss);
+            r = crate::rows::at(r, rows, rs);
         }
-        (_mm_cvtsi128_si32(acc) + _mm_extract_epi16::<4>(acc)) as u32
+        // Two sums of at most 128 bytes each.
+        _mm_cvtsi128_si32(acc).wrapping_add(_mm_extract_epi16::<4>(acc)) as u32
     }
 
     /// [`sad`] of one source block against four positions.
+    ///
+    /// Out of line: inlined into a search, its pointers were spilled and reloaded every
+    /// row. The positions keep their distance from the first, so one pointer walks all
+    /// four.
+    #[inline(never)]
     #[target_feature(enable = "avx2")]
     pub unsafe fn sad_x4(
-        s: *const u8,
+        mut s: *const u8,
         ss: usize,
         r: [*const u8; 4],
         rs: usize,
@@ -264,25 +280,24 @@ mod x86 {
     ) -> [u32; 4] {
         let (mut a01, mut a23) = (_mm256_setzero_si256(), _mm256_setzero_si256());
         let two = |a: __m128i, b: __m128i| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
-        let (mut s, [mut r0, mut r1, mut r2, mut r3]) = (s, r);
+        let mut p = r[0];
+        let [d1, d2, d3] = [r[1].offset_from(r[0]), r[2].offset_from(r[0]), r[3].offset_from(r[0])];
         let ld = |p: *const u8| _mm_loadu_si128(p as *const __m128i);
         if w == 16 {
             for _ in 0..h {
                 let v = _mm256_broadcastsi128_si256(ld(s));
-                a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(ld(r0), ld(r1))));
-                a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(ld(r2), ld(r3))));
-                s = s.add(ss);
-                (r0, r1, r2, r3) = (r0.add(rs), r1.add(rs), r2.add(rs), r3.add(rs));
+                a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(ld(p), ld(p.offset(d1)))));
+                a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(ld(p.offset(d2)), ld(p.offset(d3)))));
+                (s, p) = (s.add(ss), p.add(rs));
             }
         } else {
             for _ in 0..h / 2 {
                 let v = _mm256_broadcastsi128_si256(l8x2(s, s.add(ss)));
-                let p = |r: *const u8| l8x2(r, r.add(rs));
-                a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(p(r0), p(r1))));
-                a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(p(r2), p(r3))));
-                s = s.add(2 * ss);
-                (r0, r1) = (r0.add(2 * rs), r1.add(2 * rs));
-                (r2, r3) = (r2.add(2 * rs), r3.add(2 * rs));
+                let q = p.add(rs);
+                let two_rows = |d: isize| l8x2(p.offset(d), q.offset(d));
+                a01 = _mm256_add_epi64(a01, _mm256_sad_epu8(v, two(l8x2(p, q), two_rows(d1))));
+                a23 = _mm256_add_epi64(a23, _mm256_sad_epu8(v, two(two_rows(d2), two_rows(d3))));
+                (s, p) = (crate::rows::at(s, 2, ss), crate::rows::at(p, 2, rs));
             }
         }
         // [0a 0b | 1a 1b] and [2a 2b | 3a 3b], each half below 2^16: narrow the 64-bit

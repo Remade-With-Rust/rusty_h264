@@ -17,43 +17,42 @@
 /// contract the asm wrapper had.
 pub fn i16x16_luma_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stride: usize) {
     assert!(pred.len() >= 256);
-    assert!(base > stride && base + 15 * stride <= rec.len());
+    // OVERFLOW (H-05): `stride < base`, and `base` lies inside `rec`, so the row
+    // offsets `k * stride` (`k` <= 15) stay below 2^63 for any slice that fits an
+    // address space. Every access below is still bounds checked.
+    let row = |k: usize| base.wrapping_add(crate::rows::off(k, stride));
+    assert!(base > stride && base < rec.len() && row(15) <= rec.len());
+    let above = &rec[base.wrapping_sub(stride).wrapping_sub(1)..][..17]; // corner, then the top row
     match mode {
         0 => {
-            let top = &rec[base - stride..base - stride + 16];
+            let top = &above[1..17];
             for y in 0..16 {
                 pred[y * 16..y * 16 + 16].copy_from_slice(top);
             }
         }
         1 => {
             for y in 0..16 {
-                let l = rec[base - 1 + y * stride];
+                let l = rec[row(y).wrapping_sub(1)];
                 pred[y * 16..y * 16 + 16].fill(l);
             }
         }
         2 => {
-            let mut sum = 16u32;
+            let mut sum = 16u32; // plus 32 samples: at most 8176
             for i in 0..16 {
-                sum += rec[base - stride + i] as u32;
-                sum += rec[base - 1 + i * stride] as u32;
+                sum = sum.wrapping_add(above[1 + i] as u32);
+                sum = sum.wrapping_add(rec[row(i).wrapping_sub(1)] as u32);
             }
             pred[..256].fill((sum >> 5) as u8);
         }
         _ => {
             // Spec §8.3.3.4. p[x,-1] = rec[base - stride + x], p[-1,y] = left,
             // p[-1,-1] = rec[base - stride - 1].
-            let px = |x: isize| -> i32 {
-                if x < 0 {
-                    rec[base - stride - 1] as i32
-                } else {
-                    rec[base - stride + x as usize] as i32
-                }
-            };
+            let px = |x: isize| -> i32 { above[x.wrapping_add(1) as usize] as i32 };
             let py = |y: isize| -> i32 {
                 if y < 0 {
-                    rec[base - stride - 1] as i32
+                    above[0] as i32
                 } else {
-                    rec[base - 1 + y as usize * stride] as i32
+                    rec[row(y as usize).wrapping_sub(1)] as i32
                 }
             };
             // OVERFLOW (H-05): samples are 0..=255, so |h|, |v| <= 255 * 36 =
@@ -68,8 +67,8 @@ pub fn i16x16_luma_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stri
                 v = v.wrapping_add((i + 1).wrapping_mul(py(8 + i as isize) - py(6 - i as isize)));
             }
             let a = 16 * (px(15) + py(15));
-            let b = (5 * h + 32) >> 6;
-            let c = (5 * v + 32) >> 6;
+            let b = h.wrapping_mul(5).wrapping_add(32) >> 6;
+            let c = v.wrapping_mul(5).wrapping_add(32) >> 6;
             debug_assert!(b.abs() <= 717 && c.abs() <= 717 && (0..=8160).contains(&a));
             for y in 0..16i32 {
                 let row = a.wrapping_add(c.wrapping_mul(y - 7)).wrapping_add(16);
@@ -87,26 +86,23 @@ pub fn i16x16_luma_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stri
 /// caller's scalar, exactly the old wrapper's contract.
 pub fn chroma8x8_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stride: usize) {
     assert!(pred.len() >= 64);
-    assert!(base > stride && base + 7 * stride <= rec.len());
+    // Bounds and OVERFLOW (H-05) as in `i16x16_luma_pred`.
+    let row = |k: usize| base.wrapping_add(crate::rows::off(k, stride));
+    assert!(base > stride && base < rec.len() && row(7) <= rec.len());
+    let above = &rec[base.wrapping_sub(stride).wrapping_sub(1)..][..9];
     if mode == 2 {
-        let top = &rec[base - stride..base - stride + 8];
+        let top = &above[1..9];
         for y in 0..8 {
             pred[y * 8..y * 8 + 8].copy_from_slice(top);
         }
     } else {
         // Spec §8.3.4.4 (chroma plane).
-        let px = |x: isize| -> i32 {
-            if x < 0 {
-                rec[base - stride - 1] as i32
-            } else {
-                rec[base - stride + x as usize] as i32
-            }
-        };
+        let px = |x: isize| -> i32 { above[x.wrapping_add(1) as usize] as i32 };
         let py = |y: isize| -> i32 {
             if y < 0 {
-                rec[base - stride - 1] as i32
+                above[0] as i32
             } else {
-                rec[base - 1 + y as usize * stride] as i32
+                rec[row(y as usize).wrapping_sub(1)] as i32
             }
         };
         // OVERFLOW (H-05): |h|, |v| <= 255 * 10 = 2550, |b|, |c| <=
@@ -119,8 +115,8 @@ pub fn chroma8x8_pred(mode: u8, pred: &mut [u8], rec: &[u8], base: usize, stride
             v = v.wrapping_add((i + 1).wrapping_mul(py(4 + i as isize) - py(2 - i as isize)));
         }
         let a = 16 * (px(7) + py(7));
-        let b = (17 * h + 16) >> 5;
-        let c = (17 * v + 16) >> 5;
+        let b = h.wrapping_mul(17).wrapping_add(16) >> 5;
+        let c = v.wrapping_mul(17).wrapping_add(16) >> 5;
         debug_assert!(b.abs() <= 1355 && c.abs() <= 1355 && (0..=8160).contains(&a));
         for y in 0..8i32 {
             let row = a.wrapping_add(c.wrapping_mul(y - 3)).wrapping_add(16);
