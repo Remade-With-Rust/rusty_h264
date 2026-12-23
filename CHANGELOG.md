@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is loosely
 based on [Keep a Changelog](https://keepachangelog.com/); this project uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - unreleased (publishes when the 1.0 release PR merges)
+## [1.0.0] - 2026-12-23
 
 All five published crates (`rusty_h264`, `-common`, `-decoder`, `-encoder`,
 `-accel`) move to 1.0.0 together. Decoding takes 30% to 41% fewer instructions than
